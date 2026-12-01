@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Body, Request, status
+from fastapi import APIRouter, Body, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 
 from app.dependencies.group_auth import require_authenticated_uid
@@ -63,6 +63,33 @@ def dispatch_push(request: Request, payload: PushDispatchRequest = Body(...)):
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content=get_successful_response({"sent": sent}),
+        )
+    except HTTPException as exc:
+        return JSONResponse(status_code=exc.status_code, content=get_unsuccessful_response(exc.detail))
+    except Exception as exc:
+        return JSONResponse(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            content=get_unsuccessful_response(exc),
+        )
+
+
+@pushRouter.post(
+    "/test",
+    description="Send a test push to the caller's own devices only, and report what each one answered",
+)
+def send_test_push(request: Request):
+    try:
+        uid = require_authenticated_uid(request)
+        devices = push_service.send_push_report(
+            uid,
+            title="Prueba de avisos",
+            body="Si ves esto con la app cerrada, tus avisos funcionan.",
+            data={"navigateToUrl": "/notifications", "type": "PUSH_TEST"},
+        )
+        sent = sum(1 for device in devices if device["status"] == "sent")
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=get_successful_response({"sent": sent, "devices": devices}),
         )
     except HTTPException as exc:
         return JSONResponse(status_code=exc.status_code, content=get_unsuccessful_response(exc.detail))

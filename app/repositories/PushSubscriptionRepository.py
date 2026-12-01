@@ -53,9 +53,9 @@ def delete_subscription(uid: str, token: Optional[str] = None) -> int:
     return result.deleted_count
 
 
-def find_tokens_by_uid(uid: str) -> List[str]:
-    cursor = db[COLLECTION].find({"uid": uid}, {"token": 1})
-    return [doc["token"] for doc in cursor if doc.get("token")]
+def find_subscriptions_by_uid(uid: str) -> List[Dict[str, Any]]:
+    cursor = db[COLLECTION].find({"uid": uid}, {"_id": 0, "token": 1, "userAgent": 1, "lastSeenAt": 1})
+    return [doc for doc in cursor if doc.get("token")]
 
 
 def delete_tokens(tokens: List[str]) -> int:

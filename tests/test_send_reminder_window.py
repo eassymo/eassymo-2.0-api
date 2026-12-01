@@ -1,4 +1,4 @@
-"""POST /partRequest/{id}/send-reminder: stores get an hour to answer a new request before the buyer can nudge them."""
+"""POST /partRequest/{id}/send-reminder: stores get 15 minutes to answer a new request, and an hour after each reminder."""
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -16,20 +16,20 @@ def _send(created_at):
         return svc.send_seller_reminder("pr-1", ["g1", "g2", "g3"], "Taller"), fanout
 
 
-def test_refused_in_the_first_hour():
+def test_refused_in_the_first_15_minutes():
     with pytest.raises(HTTPException) as exc:
         _send(datetime.now(timezone.utc) - timedelta(minutes=10))
     assert exc.value.status_code == 409
-    assert exc.value.detail == "Podrás enviar un recordatorio una hora después de crear la solicitud."
+    assert exc.value.detail == "Podrás enviar un recordatorio 15 minutos después de crear la solicitud."
 
 
 def test_refused_with_a_string_date_too():
     with pytest.raises(HTTPException):
-        _send((datetime.now(timezone.utc) - timedelta(minutes=59)).isoformat())
+        _send((datetime.now(timezone.utc) - timedelta(minutes=14)).isoformat())
 
 
-def test_sent_after_the_hour():
-    sent, fanout = _send(datetime.now(timezone.utc) - timedelta(minutes=61))
+def test_sent_after_15_minutes():
+    sent, fanout = _send(datetime.now(timezone.utc) - timedelta(minutes=16))
     assert sent == 3
     fanout.assert_called_once()
 

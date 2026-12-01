@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import time
+from datetime import date
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Union
 
 import requests
@@ -77,9 +78,11 @@ Reglas estrictas:
   Si el cliente solo dice una palabra genérica ("filtro", "foco") déjala tal cual: NO elijas por él.
 - Si el cliente solo dice la marca ("toyota 2012 filtro de aceite"), make es la marca y model queda null.
   Nunca elijas un modelo por él.
-- year solo si el cliente lo escribió: con cuatro dígitos o en palabras completas ("dos mil quince" -> "2015").
-  Un año de dos dígitos o a medias ("08", "doce") NO lo conviertas: deja year null y agrega uncertainties[]
-  en vehicle.year preguntando el año.
+- year solo si el cliente lo escribió: con cuatro dígitos, en palabras completas ("dos mil quince" -> "2015")
+  o con dos dígitos junto al auto ("Stratus 98" -> "1998", "jetta 05" -> "2005", "modelo 15" -> "2015").
+  Dos dígitos hasta {two_digit_pivot} son 20xx; arriba de {two_digit_pivot} son 19xx. Ese año NO es duda: no lo
+  pongas en uncertainties ni pidas confirmarlo. Un año a medias en palabras ("doce") NO lo conviertas: deja year
+  null y agrega uncertainties[] en vehicle.year preguntando el año.
 - El relleno no es una pieza ni un auto: saludos, "ok", "jaja", "gracias", "luego te aviso", emojis, precios o
   preguntas ("cuánto sale"). Si el mensaje es solo relleno, intent "not_commercial" y lines [].
   Si el cliente pide algo que no es una refacción de auto (ej. "una cafetera"), no lo inventes como pieza:
@@ -108,6 +111,12 @@ Devuelve JSON con esta forma:
   "warnings": []
 }}
 """
+
+
+def system_prompt(today: Optional[date] = None) -> str:
+    """The extraction prompt with this year's two-digit pivot ("27" in 2026: 27 -> 2027, 28 -> 1928)."""
+    pivot = f"{((today or date.today()).year + 1) % 100:02d}"
+    return SYSTEM_PROMPT.replace("{two_digit_pivot}", pivot)
 
 
 ANSWER_SYSTEM_PROMPT = """Eres el asistente de Eassymo POS que lee la respuesta de un vendedor a las
@@ -276,7 +285,7 @@ class LlmExtractionService:
                 "additional_requests y deja en lines únicamente las de este auto.\n\n"
             )
         return self._complete([
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt()},
             {
                 "role": "user",
                 "content": USER_PROMPT_TEMPLATE.format(

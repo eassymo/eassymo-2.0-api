@@ -67,6 +67,38 @@ def publish_inbox_event(uid: str, payload: Dict[str, Any]) -> str | None:
     return event_id
 
 
+CHAT_UNREAD_SIGNAL_KEY = "chat-unread"
+
+
+def signal_chat_unread(uids: Iterable[str]) -> bool:
+    """Tell each user their unread chats changed so open apps refetch the Mensajes badge.
+
+    One node per user (``events/inbox/{uid}/chat-unread``), overwritten with a fresh nonce on every
+    change, so nothing piles up in RTDB and the existing inbox read rule covers it. Returns True on success.
+    """
+    unique_uids: set[str] = set()
+    for uid in uids:
+        safe_uid = _safe_segment("signal_chat_unread uid", str(uid) if uid is not None else "")
+        if safe_uid:
+            unique_uids.add(safe_uid)
+
+    if not unique_uids:
+        return False
+
+    def _write():
+        updates = {
+            f"events/inbox/{uid}/{CHAT_UNREAD_SIGNAL_KEY}": {
+                "eventType": "chat.unread.changed",
+                "nonce": _new_event_id(),
+                "at": _server_timestamp(),
+            }
+            for uid in unique_uids
+        }
+        get_database_reference("/").update(updates)
+
+    return _safe_publish(f"signal_chat_unread uids={len(unique_uids)}", _write)
+
+
 def publish_chat_event(
     entity_type: ChatEntityType,
     entity_id: str,

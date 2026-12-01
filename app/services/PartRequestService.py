@@ -2117,6 +2117,7 @@ def find_grouped_by_parent_request_uid(
             status_code=500, detail=f'Error while finding part requests grouped by parent_request_uid: {e}')
 
 
+FIRST_REMINDER_AFTER = timedelta(minutes=15)
 REMINDER_AFTER = timedelta(hours=1)
 
 
@@ -2138,12 +2139,12 @@ def send_seller_reminder(part_request_id: str, pending_group_ids: List[str], sto
     if not part_request_data:
         raise HTTPException(status_code=404, detail="Part request not found")
 
-    # Stores get an hour to answer before the buyer can nudge them, after creating the request and after each
-    # reminder (the monitor shows the wait).
+    # Stores get 15 minutes to answer a new request and an hour after each reminder before the buyer can nudge
+    # them (the monitor shows the wait).
     now = datetime.now(ZoneInfo("UTC"))
     created = _created_at_utc(part_request_data.get("createdAt"))
-    if created and now - created < REMINDER_AFTER:
-        raise HTTPException(status_code=409, detail="Podrás enviar un recordatorio una hora después de crear la solicitud.")
+    if created and now - created < FIRST_REMINDER_AFTER:
+        raise HTTPException(status_code=409, detail="Podrás enviar un recordatorio 15 minutos después de crear la solicitud.")
     last_reminder = _created_at_utc(part_request_data.get("last_reminder_at"))
     if last_reminder and now - last_reminder < REMINDER_AFTER:
         raise HTTPException(status_code=409, detail="Podrás enviar otro recordatorio una hora después del anterior.")

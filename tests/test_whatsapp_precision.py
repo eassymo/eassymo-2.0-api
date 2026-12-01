@@ -33,6 +33,7 @@ from app.services.WhatsappCatalogMapper import (  # noqa: E402
     WhatsappCatalogMapper,
     resolve_part,
     vehicle_is_written,
+    expand_two_digit_year,
     year_is_grounded,
 )
 from app.services.WhatsappIntakeProcessorService import WhatsappIntakeProcessorService  # noqa: E402
@@ -130,11 +131,46 @@ def test_a_year_the_seller_did_not_write_is_asked_not_guessed(aces):
 
 @pytest.mark.parametrize("body,grounded", [
     ("jetta 2015 balatas", True), ("jetta dos mil quince", True), ("sentra dosmil dieciseis", True),
-    ("jetta 20155 balatas", False), ("corolla doce", False), ("jetta 15", False),
+    ("jetta 20155 balatas", False), ("corolla doce", False), ("jetta 15", True), ("jetta modelo 15", True),
+    ("filtro 15 jetta", False),
 ])
 def test_year_grounding(body, grounded):
-    year = "2015" if "jetta" in body else "2012"
-    assert year_is_grounded(year, [body]) is grounded
+    make, model, year = ("Volkswagen", "Jetta", "2015") if "jetta" in body else ("Toyota", "Corolla", "2012")
+    assert year_is_grounded(year, [body], ExtractionVehicle(make=make, model=model)) is grounded
+
+
+@pytest.mark.parametrize("two,full", [("98", "1998"), ("05", "2005"), ("00", "2000"), ("27", "2027"), ("28", "1928")])
+def test_two_digit_year_pivot(two, full):
+    from datetime import date
+    assert expand_two_digit_year(two, today=date(2026, 11, 30)) == full
+
+
+def test_the_prompt_tells_the_model_to_read_two_digit_years():
+    from datetime import date
+    from app.services.LlmExtractionService import system_prompt
+    prompt = system_prompt(date(2026, 11, 30))
+    assert '"Stratus 98" -> "1998"' in prompt and "hasta 27 son 20xx" in prompt
+    assert "{two_digit_pivot}" not in prompt
+
+
+def test_a_two_digit_year_next_to_the_car_is_read_not_asked(aces):
+    """Owner: «Stratus 98» means 1998; the bot must not ask."""
+    strict, _ = aces
+    strict.side_effect = lambda db, term, year: [hit("Chrysler", "Stratus")] if year == "1998" else []
+    body = "Stratus 98 Alternador, bujías y filtro de aire"
+    # The model left the year blank (as the old prompt told it to)...
+    v, status = map_vehicle(proposal("Chrysler", "Stratus", None), [body])
+    assert status == VEHICLE_MATCHED and v.year == "1998" and v.suggestion is None
+    # ...or read it as 1998: both end with the year, no question.
+    v, status = map_vehicle(proposal("Chrysler", "Stratus", "1998"), [body])
+    assert status == VEHICLE_MATCHED and v.year == "1998"
+
+
+def test_a_two_digit_year_the_car_never_had_is_still_flagged(aces):
+    """The catalog lookup is what says a Stratus 2005 → fine, a Stratus 1988 → not recognized."""
+    from app.services.WhatsappCatalogMapper import VEHICLE_UNRECOGNIZED
+    v, status = map_vehicle(proposal("Chrysler", "Stratus", None), ["stratus 88 alternador"])
+    assert v.year == "1988" and status in {VEHICLE_UNRECOGNIZED, VEHICLE_UNCHECKED}
 
 
 def test_a_car_the_seller_never_wrote_is_not_trusted(aces):
@@ -288,6 +324,17 @@ def test_an_unwritten_year_becomes_a_year_question(processor):
     resolved = ExtractionVehicle(make="Toyota", model="Corolla", year=None, suggestion={"year": "2012"})
     processor._apply_resolved_vehicle(p, resolved, VEHICLE_UNCHECKED)
     assert any(u.path == "vehicle.year" and u.suggestion == {"year": "2012"} for u in p.uncertainties)
+
+
+def test_a_resolved_year_drops_the_models_year_question(processor):
+    """«Stratus 98»: the model asked «¿Confirma que es 1998?», the mapper already read 1998."""
+    p = proposal("Chrysler", "Stratus", None)
+    p.uncertainties = [ExtractionUncertainty(
+        path="vehicle.year", reason="El año viene como '98' (dos dígitos). ¿Confirma que es 1998?")]
+    resolved = ExtractionVehicle(make="Chrysler", model="Stratus", year="1998")
+    processor._apply_resolved_vehicle(p, resolved, VEHICLE_MATCHED)
+    assert p.vehicle.year == "1998"
+    assert not [u for u in p.uncertainties if u.path == "vehicle.year"]
 
 
 # ------------------------------------------------------------------ questions and answers -----------------
