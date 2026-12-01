@@ -81,10 +81,19 @@ def find(
     request: Request,
     search_argument: Optional[str] = Query(None, title="search_argument"),
     parent_request_id: Optional[str] = Query(None, title="parent_request_id"),
-    is_callcenter: Optional[bool] = Query(None, title="is_callcenter")
+    is_callcenter: Optional[bool] = Query(None, title="is_callcenter"),
+    near_selected: Optional[bool] = Query(
+        None, title="near_selected",
+        description="Sort by distance from the selected store (adds distance_km) and leave that store out"),
+    limit: Optional[int] = Query(
+        None, title="limit", ge=1, le=50, description="Max results of a near_selected search (default 50)"),
 ):
     try:
         filters = {}
+        if near_selected:
+            filters["near_selected"] = True
+        if limit is not None:
+            filters["limit"] = limit
         groups_found: List[Dict[str, Any]] = []
         if search_argument != None:
             filters["search_argument"] = search_argument

@@ -77,3 +77,16 @@ def edit_group(group_id: str, payload: Dict[str, Any]) -> UpdateResult:
         {"$set": {**payload}},
         return_document=True
     )
+
+def geo_near(near: Dict[str, Any], query: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
+    """Groups matching `query` that have a location, nearest to `near` first, with `distance_meters`."""
+    return list(database.db["groups"].aggregate([
+        {"$geoNear": {
+            "near": near,
+            "distanceField": "distance_meters",
+            "spherical": True,
+            "key": "location",
+            "query": query,
+        }},
+        {"$limit": limit},
+    ]))

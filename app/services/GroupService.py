@@ -19,6 +19,7 @@ from app.dto.group_dto import EditGroupDto
 from bson import ObjectId
 from app.schemas.GeoJsonLocation import GeoJson
 import re
+from bson.errors import InvalidId
 
 GROUP_SEARCH_FIELDS = ("name", "address", "city", "state", "email")
 GROUP_SEARCH_RESULT_LIMIT = 50
@@ -165,22 +166,57 @@ def received_group_ids(part_requests: List[Dict[str, Any]]) -> set:
     return ids
 
 
+def _and(base: Dict[str, Any], condition: Dict[str, Any]) -> Dict[str, Any]:
+    return {"$and": [base, condition]} if base else {"$and": [condition]}
+
+
+def _near_limit(limit: Optional[int]) -> int:
+    if limit is None:
+        return GROUP_SEARCH_RESULT_LIMIT
+    return max(1, min(int(limit), GROUP_SEARCH_RESULT_LIMIT))
+
+
+def _find_near_selected(group_selected: str, search_filters: Dict[str, Any], limit: int) -> List[Dict[str, Any]]:
+    """Matches nearest to the selected store first; matches without a location follow, A–Z."""
+    try:
+        selected = groupRepository.find_by_id(str(group_selected), {"location": 1})
+    except InvalidId:
+        selected = None
+    here = (selected or {}).get("location")
+    if not (here and here.get("coordinates")):
+        return list(groupRepository.find(search_filters).sort("name", 1).limit(limit))
+
+    located = groupRepository.geo_near(here, search_filters, limit)
+    for doc in located:
+        meters = doc.pop("distance_meters", None)
+        doc["distance_km"] = round(meters / 1000, 2) if meters is not None else None
+    room = limit - len(located)
+    if room <= 0:
+        return located
+    unlocated = groupRepository.find(
+        _and(search_filters, {"location.coordinates": {"$exists": False}})
+    ).sort("name", 1).limit(room)
+    return located + list(unlocated)
+
+
 def find(request: Request, filters: Dict[str, Any]) -> List[GroupSchema]:
     try:
         user = request.state._state.get('user')
         groupSelected = request.state._state.get('groupSelected')
 
         search_filters = _compose_group_find_filters(filters)
-        if filters.get("parent_request_id") and groupSelected:
-            # Searching shops to invite to a request: never offer the viewer's own store.
-            not_self = {"_id": {"$ne": _object_id_or_raw(groupSelected)}}
-            search_filters = {"$and": [search_filters, not_self]} if search_filters else {"$and": [not_self]}
+        near_selected = bool(filters.get("near_selected")) and bool(groupSelected)
+        if near_selected or (filters.get("parent_request_id") and groupSelected):
+            # Inviting shops to a request or suggesting clients: never offer the viewer's own store.
+            search_filters = _and(search_filters, {"_id": {"$ne": _object_id_or_raw(groupSelected)}})
 
-        groups_cursor = groupRepository.find(search_filters)
-        if filters.get("search_argument"):
-            groups_cursor = groups_cursor.sort("name", 1).limit(GROUP_SEARCH_RESULT_LIMIT)
-
-        groups_data = list(groups_cursor)
+        if near_selected:
+            groups_data = _find_near_selected(groupSelected, search_filters, _near_limit(filters.get("limit")))
+        else:
+            groups_cursor = groupRepository.find(search_filters)
+            if filters.get("search_argument"):
+                groups_cursor = groups_cursor.sort("name", 1).limit(GROUP_SEARCH_RESULT_LIMIT)
+            groups_data = list(groups_cursor)
 
         parent_request_id = filters.get("parent_request_id")
         received_ids = None
@@ -194,6 +230,10 @@ def find(request: Request, filters: Dict[str, Any]) -> List[GroupSchema]:
 
         for group_data in groups_data:
             group = GroupSchema(**group_data)
+            if near_selected:
+                # Client-name suggestions only need the business; skip the per-group invite lookups.
+                groups.append(group)
+                continue
 
             search_filters = {
                 "inviter_user": user.get('uid'),

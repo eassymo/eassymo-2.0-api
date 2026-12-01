@@ -40,6 +40,8 @@ class GroupSchema(BaseModel):
     can_be_invited: Optional[bool] = Field(None)
     already_received: Optional[bool] = Field(
         None, description="Set when searching for a parent request: the group is already subscribed to it")
+    distance_km: Optional[float] = Field(
+        None, description="Set by a near_selected search: km from the viewer's selected store")
     is_callcenter: Optional[bool] = Field(False)
     is_commissioner: Optional[bool] = Field(False, description="Makrs if the group will be of type commission")
     reputation: Optional[ReputationSummary] = Field(

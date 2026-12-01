@@ -72,3 +72,16 @@ def test_search_requires_every_word_in_some_field_and_escapes_regex():
     assert {"folio_code": {"$regex": "jetta", "$options": "i"}} in first["$or"]
     assert {"vehicle.model": {"$regex": "jetta", "$options": "i"}} in first["$or"]
     assert {"pieces.name": {"$regex": "76D7\\(", "$options": "i"}} in second["$or"]
+
+
+def test_hide_assigned_drops_the_origins_folios_that_belong_to_a_buyer():
+    """Vendiendo · En mostrador: once a draft is assigned to a buyer store it lives in Remotas, not here."""
+    with patch.object(svc.folioRepository, "find", return_value=[]) as find, \
+            patch.object(svc, "_hydrate", side_effect=lambda d: d):
+        svc.list_for_group("group-1", hide_assigned=True)
+    assert find.call_args.args[0] == {
+        "$or": [
+            {"origin_group_id": "group-1", "customer.group_id": {"$in": [None, ""]}},
+            {"participant_shops.group_id": "group-1"},
+        ]
+    }

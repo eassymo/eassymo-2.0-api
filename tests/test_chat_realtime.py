@@ -98,3 +98,60 @@ def test_add_message_publishes_event(mock_find, mock_update, mock_grant, mock_pu
     publish_args = mock_publish.call_args[0]
     assert publish_args[0] == "request"
     assert publish_args[1] == "req-1"
+
+
+@patch("app.services.ChatService._participant_uids_for_entity", return_value=["uid-sender", "uid-seller", "uid-buyer"])
+@patch("app.services.ChatService.realtime_bus.signal_chat_unread", return_value=True)
+@patch("app.services.ChatService.realtime_bus.publish_chat_event", return_value="evt-1")
+@patch("app.services.ChatService.realtime_bus.grant_chat_acl", return_value=True)
+@patch("app.services.ChatService.chatRepository.update_chat")
+@patch("app.services.ChatService.chatRepository.find_by_id")
+def test_add_message_signals_unread_to_everyone_but_the_sender(
+    mock_find, mock_update, mock_grant, mock_publish, mock_signal, mock_participants
+):
+    from app.schemas.Message import Message, MessageType, MessageMetaData
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    mock_find.return_value = {
+        "_id": "507f1f77bcf86cd799439011",
+        "requestId": "req-1",
+        "groupId": "buyer-1",
+        "createdAt": datetime.now(ZoneInfo("UTC")),
+        "updatedAt": datetime.now(ZoneInfo("UTC")),
+        "messages": [],
+    }
+    message = Message(
+        chatId="507f1f77bcf86cd799439011",
+        type=MessageType.TEXT,
+        groupId="seller-1",
+        senderId="uid-sender",
+        content="hello",
+        metaData=MessageMetaData(groupName="G", senderName="S"),
+    )
+
+    chat_service.add_message(message, "uid-sender", "seller-1")
+
+    mock_signal.assert_called_once_with(["uid-seller", "uid-buyer"])
+
+
+@patch("app.services.ChatService.realtime_bus.signal_chat_unread", return_value=True)
+@patch("app.services.ChatService.chatRepository.update_chat")
+@patch("app.services.ChatService.chatRepository.find")
+def test_read_messages_signals_the_reader_so_other_devices_drop_the_badge(mock_find, mock_update, mock_signal):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    mock_find.return_value = [{
+        "_id": "507f1f77bcf86cd799439011",
+        "requestId": "req-1",
+        "groupId": "buyer-1",
+        "createdAt": datetime.now(ZoneInfo("UTC")),
+        "updatedAt": datetime.now(ZoneInfo("UTC")),
+        "messages": [],
+    }]
+
+    assert chat_service.read_messages("req-1", "uid-reader", "request", "buyer-1") is True
+
+    mock_update.assert_called_once()
+    mock_signal.assert_called_once_with(["uid-reader"])

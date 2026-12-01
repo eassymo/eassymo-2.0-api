@@ -1,6 +1,7 @@
 import re
 import unicodedata
 import time
+from datetime import date
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -189,8 +190,67 @@ def _make_in_bodies(make: str, bodies: Sequence[str]) -> bool:
     )
 
 
-def year_from_bodies(bodies: Sequence[str]) -> Optional[str]:
-    """Recover a vehicle year GLM often drops when it arrives as its own bubble."""
+# Words that announce a year right after them: "modelo 98", "año 05".
+_YEAR_CUE_WORDS = {"modelo", "mod", "ano", "anio", "del"}
+
+
+def expand_two_digit_year(two: str, today: Optional[date] = None) -> Optional[str]:
+    """Read a two-digit model year the way sellers mean it: "98" -> 1998, "05" -> 2005.
+
+    Up to next year's last two digits is 20xx (new models come out a year early); above that is 19xx.
+    """
+    if not re.fullmatch(r"\d{2}", two or ""):
+        return None
+    pivot = ((today or date.today()).year + 1) % 100
+    value = int(two)
+    return str((2000 if value <= pivot else 1900) + value)
+
+
+def _vehicle_words(vehicle: Optional[ExtractionVehicle]) -> List[str]:
+    if vehicle is None:
+        return []
+    return [w for value in (vehicle.make, vehicle.model) for w in _tokenize(value or "") if not w.isdigit()]
+
+
+def _names_vehicle(token: str, vehicle_words: Sequence[str]) -> bool:
+    """The token is the car the seller named (allowing typos/shortenings: "stratus", "corola", "chevy")."""
+    if token in _YEAR_CUE_WORDS:
+        return True
+    if len(token) < 3 or token.isdigit():
+        return False
+    return any(
+        token == word
+        or (len(word) >= 3 and token.startswith(word[:4]))
+        or vehicle_fuzzy.token_similarity(token, word) >= 0.75
+        for word in vehicle_words
+    )
+
+
+def two_digit_years(bodies: Sequence[str], vehicle: Optional[ExtractionVehicle]) -> List[str]:
+    """Four-digit years read from two-digit ones written right after the car ("Stratus 98", "modelo 05").
+
+    A lone "15" elsewhere ("filtro 15") is a quantity or a size, not a year, so it is ignored.
+    """
+    vehicle_words = _vehicle_words(vehicle)
+    years: List[str] = []
+    for body in bodies or []:
+        tokens = _tokenize(body)
+        for previous, token in zip(tokens, tokens[1:]):
+            if len(token) != 2 or not token.isdigit() or not _names_vehicle(previous, vehicle_words):
+                continue
+            year = expand_two_digit_year(token)
+            if year and _plausible_vehicle_year(year) and year not in years:
+                years.append(year)
+    return years
+
+
+def year_from_bodies(
+    bodies: Sequence[str], vehicle: Optional[ExtractionVehicle] = None
+) -> Optional[str]:
+    """Recover a vehicle year GLM often drops when it arrives as its own bubble.
+
+    With the vehicle, a two-digit year written after it ("Stratus 98") counts too.
+    """
     standalone: List[str] = []
     mentioned: List[str] = []
     for body in bodies or []:
@@ -208,6 +268,10 @@ def year_from_bodies(bodies: Sequence[str]) -> Optional[str]:
     unique_mentioned = list(dict.fromkeys(mentioned))
     if len(unique_mentioned) == 1:
         return unique_mentioned[0]
+    if not unique_mentioned:
+        short = two_digit_years(bodies, vehicle)
+        if len(short) == 1:
+            return short[0]
     return None
 
 
@@ -636,17 +700,20 @@ def vehicle_search_terms(
 _WORD_YEAR_RE = re.compile(r"\b(dos\s*mil|mil\s*novecientos)\b")
 
 
-def year_is_grounded(year: str, bodies: Sequence[str]) -> bool:
-    """True when the seller really wrote this year: as digits, or spelled out ("dos mil quince").
+def year_is_grounded(
+    year: str, bodies: Sequence[str], vehicle: Optional[ExtractionVehicle] = None
+) -> bool:
+    """True when the seller really wrote this year: as digits, spelled out ("dos mil quince"), or as two
+    digits after the car ("Stratus 98" is 1998).
 
-    A two-digit or spelled-short year ("08", "doce") is a guess the model made, not data.
+    A spelled-short year ("doce") or a stray number is a guess the model made, not data.
     """
     for body in bodies or []:
         if re.search(rf"(?<!\d){re.escape(str(year))}(?!\d)", body or ""):
             return True
         if _WORD_YEAR_RE.search(_normalize_text(body or "")):
             return True
-    return False
+    return str(year) in two_digit_years(bodies, vehicle)
 
 
 def vehicle_is_written(vehicle: ExtractionVehicle, bodies: Sequence[str]) -> bool:
@@ -871,7 +938,7 @@ class WhatsappCatalogMapper:
         vehicle = proposal.vehicle or ExtractionVehicle()
         year = (vehicle.year or "").strip() or None
         if not year:
-            year = year_from_bodies(bodies)
+            year = year_from_bodies(bodies, vehicle)
         if not year:
             return proposal.vehicle, VEHICLE_UNCHECKED
 
@@ -882,8 +949,8 @@ class WhatsappCatalogMapper:
             engine=vehicle.engine,
             vin=vehicle.vin,
         )
-        if ground_year and not year_is_grounded(year, bodies):
-            # The seller never wrote this year (a two-digit "doce", or the model guessed it): ask.
+        if ground_year and not year_is_grounded(year, bodies, vehicle):
+            # The seller never wrote this year (a spelled-short "doce", or the model guessed it): ask.
             resolved.year = None
             resolved.suggestion = {"year": year}
             return resolved, VEHICLE_UNCHECKED

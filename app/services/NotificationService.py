@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
@@ -9,6 +10,8 @@ from uuid import uuid4
 from app.repositories import NotificationRepository as notificationRepository
 from app.schemas.Notification import Notification
 from app.services import push_service, realtime_bus
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_type(value: Any) -> str:
@@ -70,7 +73,7 @@ def _publish_saved(doc: Dict[str, Any]) -> None:
     try:
         push_service.send_push_from_notification(doc)
     except Exception:
-        pass
+        logger.exception("push for notification %s to %s failed", doc.get("uid"), owner)
 
 
 def create(notification: Notification | Dict[str, Any]) -> Dict[str, Any]:

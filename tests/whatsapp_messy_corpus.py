@@ -53,6 +53,8 @@ CASES = [
          vehicle=("Nissan", "Sentra", "2016"), parts=["Filtro De Gasolina"]),
     dict(id="voice-two-digit-year", text="bomba de agua corola doce",
          vehicle=("Toyota", "Corolla", None), parts=["Bomba De Agua"]),
+    dict(id="two-digit-year-after-car", text="Stratus 98 Alternador, bujías y filtro de aire",
+         vehicle=("Dodge", "Stratus", "1998"), parts=["Alternador", "Bujía", "Filtro De Aire"]),
 
     # --- caps, emojis, chatter -------------------------------------------------------------
     dict(id="noise-caps-emoji", text="🚗 URGENTE!!! BALATAS DELANTERAS PARA TSURU 2010 🙏🙏",
@@ -134,7 +136,7 @@ HOLDOUT = [
     dict(id="h-shocks", text="shocks traseros hilux 2015", vehicle=("Toyota", "Hilux", "2015"), parts=["Amortiguadores"]),
     # bad or impossible data: must ask, never force
     dict(id="h-year-typo", text="jetta 20155 balatas", vehicle=("Volkswagen", "Jetta", None), parts=["Balatas"]),
-    dict(id="h-year-short", text="jetta 15 balatas", vehicle=("Volkswagen", "Jetta", None), parts=["Balatas"]),
+    dict(id="h-year-short", text="jetta 15 balatas", vehicle=("Volkswagen", "Jetta", "2015"), parts=["Balatas"]),
     dict(id="h-future-year", text="jetta 2031 balatas", vehicle=None, parts=["Balatas"]),
     dict(id="h-person-is-model", text="soy Rio, necesito filtro de aire para mi tsuru 2010", vehicle=("Nissan", "Tsuru", "2010"), parts=["Filtro De Aire"]),
     dict(id="h-all-caps-short", text="BALATAS!!!!!", vehicle=None, parts=["Balatas"]),

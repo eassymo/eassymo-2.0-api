@@ -110,3 +110,34 @@ def test_grant_chat_acl_returns_false_on_rtdb_error():
         get_ref.return_value = root
 
         assert realtime_bus.grant_chat_acl("request", "r-1", ["u1"]) is False
+
+
+def test_signal_chat_unread_overwrites_one_node_per_user():
+    with patch("app.services.realtime_bus.get_database_reference") as get_ref:
+        root = MagicMock()
+        get_ref.return_value = root
+
+        assert realtime_bus.signal_chat_unread(["u1", "u2", "u1", "bad/uid", ""]) is True
+
+        get_ref.assert_called_once_with("/")
+        updates = root.update.call_args[0][0]
+        assert set(updates) == {"events/inbox/u1/chat-unread", "events/inbox/u2/chat-unread"}
+        signal = updates["events/inbox/u1/chat-unread"]
+        assert signal["eventType"] == "chat.unread.changed"
+        assert signal["nonce"]
+
+
+def test_signal_chat_unread_changes_value_every_time():
+    with patch("app.services.realtime_bus.get_database_reference") as get_ref:
+        root = MagicMock()
+        get_ref.return_value = root
+        realtime_bus.signal_chat_unread(["u1"])
+        realtime_bus.signal_chat_unread(["u1"])
+        first, second = (call[0][0]["events/inbox/u1/chat-unread"] for call in root.update.call_args_list)
+        assert first["nonce"] != second["nonce"]
+
+
+def test_signal_chat_unread_skips_without_valid_uids():
+    with patch("app.services.realtime_bus.get_database_reference") as get_ref:
+        assert realtime_bus.signal_chat_unread(["", "a.b"]) is False
+        get_ref.assert_not_called()

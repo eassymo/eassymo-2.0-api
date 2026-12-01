@@ -419,6 +419,11 @@ class WhatsappIntakeProcessorService:
                 or not resolved_vehicle.make
                 or not resolved_vehicle.model
             ]
+            if resolved_vehicle.year:
+                # The year was read (a two-digit "98" is 1998): the model's question about it is moot.
+                proposal.uncertainties = [
+                    item for item in (proposal.uncertainties or []) if item.path != "vehicle.year"
+                ]
             car = " ".join(
                 x for x in ((suggestion or {}).get("make"), (suggestion or {}).get("model")) if x
             )

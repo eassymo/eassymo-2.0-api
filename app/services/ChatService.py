@@ -211,6 +211,9 @@ def _publish_message_event(chat: Chat, chat_id: ObjectId, message: Message) -> N
             "message": message.toJson(),
         },
     )
+    realtime_bus.signal_chat_unread(
+        [uid for uid in participant_uids if uid != message.senderId]
+    )
 
 
 def insert(chat: Chat):
@@ -337,6 +340,8 @@ def read_messages(id: str, user_uid: str, type: str, group_selected: str):
         chat_id = ObjectId(chat_json["_id"])
         chat_json.pop("_id")
         chatRepository.update_chat(chat_id, chat_json)
+        # The reader's other devices drop this chat from their Mensajes badge.
+        realtime_bus.signal_chat_unread([user_uid])
 
         return True
     except PyMongoError as err:

@@ -99,13 +99,19 @@ def list_for_group(
     page: Optional[int] = None,
     limit: Optional[int] = None,
     search: Optional[str] = None,
+    hide_assigned: bool = False,
 ) -> List[dict]:
+    """The group's folios. `hide_assigned` leaves out the ones it created and assigned to a buyer store: those
+    became part requests the seller quotes from Remotas, and the folio is read-only for the seller from then on."""
     if not group_id:
         raise HTTPException(status_code=400, detail="group_id is required")
     try:
+        own: Dict[str, Any] = {"origin_group_id": group_id}
+        if hide_assigned:
+            own["customer.group_id"] = {"$in": [None, ""]}
         filters: Dict[str, Any] = {
             "$or": [
-                {"origin_group_id": group_id},
+                own,
                 {"participant_shops.group_id": group_id},
             ]
         }
@@ -2362,6 +2368,46 @@ def _load_vehicle_information(vehicle: dict):
         return None
 
 
+def _ensure_folio_group_vehicle(folio: dict, owner_group_id: str, owner_uid: str, folio_id: str) -> str:
+    """The folio's car record id, saving one for the buyer when the folio only has the car as text.
+
+    WhatsApp drafts, and folios whose car step was never opened (no version picked), keep maker, model and year
+    without a `group_vehicle_id`. The buyer's part requests need a real record, or they lose the car name and
+    every such folio falls into one unnamed group. The id is written back to the folio (and to `folio` in place),
+    so every piece and the order embeds share one record.
+    """
+    vehicle = folio.get("vehicle") or {}
+    existing = str(vehicle.get("group_vehicle_id") or "")
+    if existing:
+        return existing
+    maker = (vehicle.get("maker") or "").strip()
+    model = (vehicle.get("model") or "").strip()
+    if not (maker or model):
+        return ""
+
+    from app.repositories import GroupCarRepository as groupCarRepository
+    from app.schemas.GroupVehicle import GroupVehicle
+
+    record = GroupVehicle(
+        year=str(vehicle.get("year") or "").strip(),
+        maker=maker,
+        model=model,
+        subModel=(vehicle.get("version") or "").strip(),
+        engine=(vehicle.get("engine") or "").strip() or None,
+        vin=vehicle.get("vin") or None,
+        licensePlate=vehicle.get("licensePlate") or None,
+        serviceOrder=vehicle.get("serviceOrder") or None,
+        group=str(owner_group_id),
+        user=owner_uid or "",
+        createdAt=_now(),
+    ).toJson()
+    record.pop("_id", None)
+    vehicle_id = str(groupCarRepository.insert(record).inserted_id)
+    folio["vehicle"] = {**vehicle, "group_vehicle_id": vehicle_id}
+    folioRepository.edit(folio_id, {"vehicle.group_vehicle_id": vehicle_id})
+    return vehicle_id
+
+
 def _vehicle_information_schema(raw) -> Optional["GroupVehicle"]:
     """Coerce Mongo dict or GroupVehicle into PartRequest.vehicleInformation."""
     if not raw:
@@ -2490,8 +2536,8 @@ def _ensure_part_request_for_piece(
     unit = piece.get("unitOfMeasure") or "Pieza"
     specific_order_uid = _shared_specific_order_uid(folio)
     sibling_uid = str(folio.get("sibling_uid") or "").strip()
-    vehicle = folio.get("vehicle") or {}
-    vehicle_id = str(vehicle.get("group_vehicle_id") or "")
+    vehicle_id = _ensure_folio_group_vehicle(folio, buyer_group_id, buyer_uid, folio_id)
+    vehicle_information = _load_vehicle_information(folio.get("vehicle") or {})
     order_info = piece.get("order") or {}
     is_ordered = bool(order_info.get("order_doc_id") or order_info.get("option_index") is not None)
     pr_status = (
@@ -2517,6 +2563,9 @@ def _ensure_part_request_for_piece(
         }
         if sibling_uid:
             patch["parent_request_uid"] = sibling_uid
+        if vehicle_information:
+            patch["vehicleId"] = vehicle_id
+            patch["vehicleInformation"] = vehicle_information
         partRequestRepository.edit_part_request(pr_id, patch)
         return pr_id
 
@@ -2540,7 +2589,6 @@ def _ensure_part_request_for_piece(
         "updatedAt": now,
         **_domicilio_delivery_fields(order_info),
     }
-    vehicle_information = _load_vehicle_information(vehicle)
     if vehicle_information:
         pr_payload["vehicleInformation"] = vehicle_information
 

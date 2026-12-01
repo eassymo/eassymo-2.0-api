@@ -41,11 +41,12 @@ def list_folios(
     page: Optional[int] = Query(None, ge=1, description="Page number (1-based); used with limit"),
     limit: Optional[int] = Query(None, ge=1, le=100, description="Folios per page; omit to return all"),
     search: Optional[str] = Query(None, description="Case-insensitive match on folio code, customer, vehicle or piece names"),
+    hide_assigned: bool = Query(False, description="Leave out this group's folios already assigned to a buyer store"),
 ):
     try:
         caller_uid = require_authenticated_uid(request)
         assert_group_membership(caller_uid, str(groupselected))
-        response = folioService.list_for_group(groupselected, page=page, limit=limit, search=search)
+        response = folioService.list_for_group(groupselected, page=page, limit=limit, search=search, hide_assigned=hide_assigned)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
