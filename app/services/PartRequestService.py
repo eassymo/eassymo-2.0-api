@@ -127,14 +127,17 @@ def expand_subscribed_sellers_with_accepted_comisionados(
     return merged
 
 
-_PRIVATE_VEHICLE_FIELDS = ("licensePlate", "plateKey", "serviceOrder")
+# Fields of a garage car that sellers may see in a marketplace request. Everything else
+# (plate, service order, note, photos, hidden/audit fields, keys) stays on the shop's own screens.
+MARKETPLACE_VEHICLE_FIELDS = (
+    "_id", "maker", "model", "year", "subModel", "engine", "vin", "group", "user", "createdAt")
 
 
 def _marketplace_vehicle_snapshot(vehicle: Optional[dict]) -> Optional[dict]:
     """Car snapshot for a marketplace request: sellers see the VIN, never plate or service order."""
     if not vehicle:
         return vehicle
-    return {k: v for k, v in vehicle.items() if k not in _PRIVATE_VEHICLE_FIELDS}
+    return {k: vehicle[k] for k in MARKETPLACE_VEHICLE_FIELDS if k in vehicle}
 
 
 def _vehicle_maker_from_information(vehicle_information: Any) -> Optional[str]:

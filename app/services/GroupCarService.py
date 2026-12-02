@@ -3,7 +3,7 @@ from typing import List
 
 from app.repositories import GroupCarRepository
 from app.schemas.GroupVehicle import GroupVehicle
-from pymongo.errors import PyMongoError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from fastapi import HTTPException
 from app.repositories import PartRequestRepository
 from app.repositories import GarageRequestsRepository
@@ -159,6 +159,10 @@ def patch(group_id: str, vehicle_id: str, changes: dict, by: str, can_change_ide
     if unknown:
         raise _unprocessable("field_not_editable")
 
+    for field in _IDENTITY_FIELDS:
+        if field in changes and _clean(changes[field]) is None:
+            raise _unprocessable("identity_required")
+
     updates: dict = {}
     events: dict = {}
     for field, raw in changes.items():
@@ -194,9 +198,18 @@ def patch(group_id: str, vehicle_id: str, changes: dict, by: str, can_change_ide
 
     updates["updatedAt"] = datetime.now(timezone.utc)
     updates["updatedBy"] = by
-    GroupCarRepository.edit(car["_id"], updates)
+    try:
+        GroupCarRepository.edit(car["_id"], updates)
+    except DuplicateKeyError:
+        owner = GroupCarRepository.find_by_plate_key(group_id, updates.get("plateKey"), exclude_id=str(car["_id"]))
+        raise HTTPException(status_code=409, detail={
+            "code": "plate_taken",
+            "vehicleId": str(owner["_id"]) if owner else None,
+            "label": _car_label(owner) if owner else ""})
     GroupCarEventsRepository.record(str(car["_id"]), group_id, by, "edited", events)
-    snapshot = {f"vehicleInformation.{f}": updates[f] for f in _SNAPSHOT_FIELDS if f in updates}
+    # Clearing the VIN is not synced: requests keep the last VIN they showed sellers.
+    snapshot = {f"vehicleInformation.{f}": updates[f] for f in _SNAPSHOT_FIELDS
+                if updates.get(f) is not None or (f != "vin" and f in updates)}
     if snapshot:
         GarageRequestsRepository.sync_vehicle_snapshot(str(car["_id"]), snapshot)
     return GroupVehicle(**{**car, **updates}).toJson()
@@ -208,7 +221,7 @@ def _check_identity(car: dict, updates: dict, can_change_identity: bool) -> None
     locked_fields += [f for f in _FILL_FIELDS if f in updates and not _is_placeholder(car.get(f))]
     if not locked_fields:
         return
-    if not can_change_identity:
-        raise HTTPException(status_code=403, detail="Missing grant: store.manage_vehicles")
     if GarageRequestsRepository.count_for_vehicle(str(car["_id"])) > 0:
         raise HTTPException(status_code=409, detail={"code": "identity_locked"})
+    if not can_change_identity:
+        raise HTTPException(status_code=403, detail="Missing grant: store.manage_vehicles")
