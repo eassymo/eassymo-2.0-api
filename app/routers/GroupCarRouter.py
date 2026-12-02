@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status, Query, B
 from pydantic import BaseModel
 from app.schemas.GroupVehicle import GroupVehicle
 from app.authz import grant_keys
-from app.services import GroupCarService, GroupCarPhotoService, authz
+from app.services import GroupCarService, GroupCarPhotoService, GarageService, authz
 from fastapi.responses import JSONResponse
 from app.utils.ResponseUtils import get_successful_response
 from fastapi.encoders import jsonable_encoder
@@ -53,6 +53,15 @@ def hide_many(
     group_id: str = Depends(authz.require_grant(grant_keys.STORE_MANAGE_VEHICLES)),
 ):
     return _ok(GroupCarService.hide(group_id, payload.ids, authz.caller_uid(request)))
+
+
+@groupCarRouter.get("/garage", tags=["GroupVehicle"])
+def garage_list(
+    q: Optional[str] = Query(None, description="Plate, VIN or model words; also finds hidden cars"),
+    cursor: Optional[str] = Query(None),
+    group_id: str = Depends(authz.require_grant(grant_keys.REQUESTS_VIEW)),
+):
+    return _ok(GarageService.list(group_id, q, cursor))
 
 
 @groupCarRouter.get("/{id}", tags=["GroupVehicle"])

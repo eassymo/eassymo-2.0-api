@@ -36,3 +36,33 @@ def stats_by_vehicle(vehicle_ids: list) -> dict:
         }},
     ])
     return {row["_id"]: row for row in rows}
+
+
+def requests_for_vehicles(group_id: str, vehicle_ids: list) -> list:
+    """Live part requests (not removed) of these cars of the shop, in one query, with only what the list needs."""
+    ids = [str(v) for v in vehicle_ids if v]
+    if not ids:
+        return []
+    return list(database.db["PartRequests"].find(
+        {"creatorGroup": group_id, "vehicleId": {"$in": ids}, "removed": {"$exists": False}},
+        {"vehicleId": 1, "status": 1, "isActive": 1, "createdAt": 1, "part": 1},
+    ))
+
+
+def offers_for_requests(request_ids: list) -> list:
+    """Offers on these requests, in one query."""
+    ids = [str(r) for r in request_ids if r]
+    if not ids:
+        return []
+    return list(database.db["Offers"].find({"request_id": {"$in": ids}}, {"request_id": 1, "status": 1, "createdAt": 1}))
+
+
+def orders_for_requests(request_ids: list) -> list:
+    """Orders made from these requests, in one query (the order embeds its part request)."""
+    ids = [str(r) for r in request_ids if r]
+    if not ids:
+        return []
+    return list(database.db["Orders"].find(
+        {"$or": [{"part_request._id": {"$in": ids}}, {"part_request.id": {"$in": ids}}]},
+        {"part_request._id": 1, "part_request.id": 1, "status": 1, "updated_at": 1, "created_at": 1},
+    ))
