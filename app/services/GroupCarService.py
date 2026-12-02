@@ -11,13 +11,21 @@ from app.services import group_car_keys
 from bson import ObjectId
 
 
+INSERT_FIELDS = ("year", "maker", "model", "subModel", "engine", "vin", "licensePlate", "serviceOrder")
+
+
 def insert(group_vehicle: GroupVehicle, group_id: str, by: str):
-    """Create a garage car for the selected shop; group and user come from the request, not the payload."""
+    """Create a garage car for the selected shop; group and user come from the request, not the payload.
+
+    Only the fields a new car may carry are kept: photos, cover, conflict flag, audit fields and keys are
+    set by their own routes and never by the client."""
+    body = group_vehicle.toJson()
+    vehicle = {field: body.get(field) for field in INSERT_FIELDS}
+    note = _clean(body.get("note"))
+    if note is not None and len(note) > NOTE_MAX:
+        raise _unprocessable("note_too_long")
+    vehicle["note"] = note
     try:
-        vehicle = group_vehicle.toJson()
-        vehicle.pop('_id')
-        for derived in ("numberOfRequests", "lastRequestAt", "parent_request_id"):
-            vehicle.pop(derived, None)
         vehicle.update(group=group_id, user=by, active=True,
                        createdAt=datetime.now(timezone.utc), hiddenAt=None, hiddenBy=None)
         # Keys are set when the value is well formed; a loose plate or VIN typed at the counter still saves.
@@ -39,6 +47,50 @@ def insert(group_vehicle: GroupVehicle, group_id: str, by: str):
     except PyMongoError as err:
         raise HTTPException(
             status_code=500, detail=f'Error while inserting group vehicle {err}')
+
+
+def lenient_keys(group_id: str, license_plate, vin, exclude_id=None) -> dict:
+    """plateKey/vinKey/plateConflict for writers that must never reject a duplicate plate (mostrador, admin).
+
+    When another car of the shop already holds the plate key the car gets plateKey None and plateConflict True,
+    the same rule as the backfill."""
+    plate = group_car_keys.plate_key(license_plate)
+    conflict = False
+    if plate and GroupCarRepository.find_by_plate_key(group_id, plate, exclude_id=exclude_id) is not None:
+        plate, conflict = None, True
+    return {"plateKey": plate, "vinKey": group_car_keys.vin_key(vin), "plateConflict": conflict}
+
+
+def insert_lenient(group_id: str, vehicle: dict):
+    """Insert a car record with keys; a duplicate plate (found or raced on the unique index) saves it as a conflict."""
+    keys = lenient_keys(group_id, vehicle.get("licensePlate"), vehicle.get("vin"))
+    doc = {**vehicle, "plateKey": keys["plateKey"], "vinKey": keys["vinKey"]}
+    if keys["plateConflict"]:
+        doc["plateConflict"] = True
+    try:
+        return GroupCarRepository.insert(dict(doc))
+    except DuplicateKeyError:
+        if not doc.get("plateKey"):
+            raise
+        return GroupCarRepository.insert({**doc, "plateKey": None, "plateConflict": True})
+
+
+def find_readable(group_id: str, vehicle_id: str):
+    """The shop's own car in full; another shop's car only as the marketplace snapshot, and only when this shop
+    takes part in a live request for it (subscribed seller, commissioner or offer poster). Otherwise 404."""
+    try:
+        own = GroupCarRepository.find_in_group(group_id, vehicle_id)
+        if own is not None:
+            vehicle = GroupVehicle(**own)
+            return _with_request_stats(vehicle, GarageRequestsRepository.stats_by_vehicle([vehicle.id]).get(vehicle.id))
+        car = GroupCarRepository.find_any(vehicle_id)
+        if car is None or not GarageRequestsRepository.shop_participates(str(car["_id"]), group_id):
+            raise HTTPException(status_code=404, detail="Vehicle not found")
+    except PyMongoError as err:
+        raise HTTPException(
+            status_code=500, detail=f'Error while finding group vehicle by id {err}')
+    from app.services.PartRequestService import MARKETPLACE_VEHICLE_FIELDS
+    return {**{k: car[k] for k in MARKETPLACE_VEHICLE_FIELDS if k in car}, "_id": str(car["_id"])}
 
 
 def _latest_request_time(stats: dict):

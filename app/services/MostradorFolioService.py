@@ -2402,7 +2402,9 @@ def _ensure_folio_group_vehicle(folio: dict, owner_group_id: str, owner_uid: str
         createdAt=_now(),
     ).toJson()
     record.pop("_id", None)
-    vehicle_id = str(groupCarRepository.insert(record).inserted_id)
+    # Plate and VIN keys like the Garage; a plate another car of the shop holds is flagged, never refused.
+    from app.services import GroupCarService
+    vehicle_id = str(GroupCarService.insert_lenient(str(owner_group_id), record).inserted_id)
     folio["vehicle"] = {**vehicle, "group_vehicle_id": vehicle_id}
     folioRepository.edit(folio_id, {"vehicle.group_vehicle_id": vehicle_id})
     return vehicle_id

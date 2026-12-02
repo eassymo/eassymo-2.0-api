@@ -8,6 +8,7 @@ from bson.errors import InvalidId
 from fastapi import HTTPException, status
 from firebase_admin import auth
 from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from sqlalchemy.orm import Session
 
@@ -526,11 +527,41 @@ class AdminWriteService:
         if not update_payload:
             raise HTTPException(status_code=400, detail="No valid fields to update")
 
-        updated = db["GroupCars"].find_one_and_update(
-            {"_id": AdminWriteService._object_id(vehicle_id)},
-            {"$set": update_payload},
-            return_document=ReturnDocument.AFTER,
-        )
+        car_id = AdminWriteService._object_id(vehicle_id)
+        operation = {"$set": dict(update_payload)}
+        retry = None
+        if "licensePlate" in update_payload or "vin" in update_payload:
+            from app.services import GroupCarService
+            car = db["GroupCars"].find_one({"_id": car_id})
+            if not car:
+                raise HTTPException(status_code=404, detail="Group vehicle not found")
+            # Keys follow the edit; a plate another car of the shop holds becomes a conflict, never a 409.
+            if "licensePlate" in update_payload:
+                keys = GroupCarService.lenient_keys(
+                    str(car.get("group")), update_payload["licensePlate"], None, exclude_id=str(car["_id"]))
+                operation["$set"]["plateKey"] = keys["plateKey"]
+                if keys["plateConflict"]:
+                    operation["$set"]["plateConflict"] = True
+                else:
+                    operation["$unset"] = {"plateConflict": ""}
+                retry = {**operation, "$set": {**operation["$set"], "plateKey": None, "plateConflict": True}}
+                retry.pop("$unset", None)
+            if "vin" in update_payload:
+                from app.services import group_car_keys
+                operation["$set"]["vinKey"] = group_car_keys.vin_key(update_payload["vin"])
+                if retry:
+                    retry["$set"]["vinKey"] = operation["$set"]["vinKey"]
+
+        try:
+            updated = db["GroupCars"].find_one_and_update(
+                {"_id": car_id}, operation, return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            if not retry:
+                raise
+            updated = db["GroupCars"].find_one_and_update(
+                {"_id": car_id}, retry, return_document=ReturnDocument.AFTER,
+            )
         if not updated:
             raise HTTPException(status_code=404, detail="Group vehicle not found")
         AdminWriteService._log_action(

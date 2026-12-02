@@ -11,6 +11,8 @@ import argparse
 from collections import defaultdict
 from datetime import datetime, timezone
 
+from pymongo.errors import DuplicateKeyError
+
 from app.services.group_car_keys import plate_key, vin_key
 
 _MIN = datetime.min.replace(tzinfo=timezone.utc)
@@ -40,7 +42,7 @@ def resolve_plate_conflicts(cars, newest_request_at):
     """Compute the writes that fill plateKey/vinKey and settle repeated plates.
 
     `newest_request_at` maps str(car id) to the time of the car's newest part request (missing = none).
-    Returns (updates, conflicts): updates are {"_id", "set", "unset"} for cars whose stored fields differ
+    Returns (updates, conflicts): updates are {"_id", "set", "unset", "read"} ("read" is the plate and VIN the keys come from) for cars whose stored fields differ
     (a missing key counts as null), those that free a plate first; conflicts list each repeated plate.
     """
     losers = set()
@@ -71,7 +73,8 @@ def resolve_plate_conflicts(cars, newest_request_at):
         elif "plateConflict" in car:
             unset.append("plateConflict")
         if changes or unset:
-            updates.append({"_id": car["_id"], "set": changes, "unset": unset})
+            updates.append({"_id": car["_id"], "set": changes, "unset": unset,
+                            "read": {"licensePlate": car.get("licensePlate"), "vin": car.get("vin")}})
     # Writes that null a plate go first, so a unique index (if already there) never sees two holders.
     updates.sort(key=lambda u: u["set"].get("plateKey", "x") is not None)
     return updates, conflicts
@@ -119,13 +122,28 @@ def report(cars, updates, conflicts):
 
 
 def apply(db, updates):
+    """Write each update only while the car still has the plate and VIN it was read with.
+
+    A car edited meanwhile is skipped (a re-run picks it up). A unique-index clash on the plate key marks that car
+    as a conflict (plateKey null, plateConflict true) and the run goes on. Returns the counts."""
+    stats = {"applied": 0, "skipped": 0, "conflicted": 0}
     for u in updates:
+        flt = {"_id": u["_id"], "licensePlate": u["read"]["licensePlate"], "vin": u["read"]["vin"]}
         op = {}
         if u["set"]:
             op["$set"] = u["set"]
         if u["unset"]:
             op["$unset"] = {k: "" for k in u["unset"]}
-        db["GroupCars"].update_one({"_id": u["_id"]}, op)
+        try:
+            result = db["GroupCars"].update_one(flt, op)
+        except DuplicateKeyError:
+            fallback = {"$set": {**u["set"], "plateKey": None, "plateConflict": True}}
+            result = db["GroupCars"].update_one(flt, fallback)
+            stats["conflicted"] += result.matched_count
+            stats["skipped"] += 1 - result.matched_count
+            continue
+        stats["applied" if result.matched_count else "skipped"] += 1
+    return stats
 
 
 def main():
@@ -142,8 +160,9 @@ def main():
     updates, conflicts = resolve_plate_conflicts(cars, newest)
     print(report(cars, updates, conflicts))
     if args.apply and not args.dry_run:
-        apply(db, updates)
-        print("Applied.")
+        stats = apply(db, updates)
+        print(f"Applied: {stats['applied']}; skipped (changed meanwhile, re-run to catch them): {stats['skipped']}; "
+              f"marked as plate conflict after a duplicate key: {stats['conflicted']}.")
     else:
         print("Dry run: nothing written. Re-run with --apply to write.")
 

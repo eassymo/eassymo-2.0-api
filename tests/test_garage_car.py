@@ -63,6 +63,11 @@ class Data:
         self.cars, self.requests, self.offers, self.orders = list(cars), list(requests), list(offers), list(orders)
         self.conflict = conflict
         self.calls = {"car": 0, "requests": 0, "offers": 0, "orders": 0, "conflict": 0}
+        self.vehicle_requests = None  # every request of the car, any shop, removed ones marked; None = self.requests
+
+    def count(self, vehicle_id):
+        rows = self.requests if self.vehicle_requests is None else self.vehicle_requests
+        return len([r for r in rows if r["vehicleId"] == vehicle_id and "removed" not in r])
 
     def find_in_group(self, group_id, vehicle_id):
         self.calls["car"] += 1
@@ -90,12 +95,13 @@ def _patches(data):
             patch.object(GroupCarRepository, "find_by_plate_key", side_effect=data.plate),
             patch.object(GarageRequestsRepository, "requests_for_vehicles", side_effect=data.reqs),
             patch.object(GarageRequestsRepository, "offers_for_requests", side_effect=data.offs),
-            patch.object(GarageRequestsRepository, "orders_for_requests", side_effect=data.ords))
+            patch.object(GarageRequestsRepository, "orders_for_requests", side_effect=data.ords),
+            patch.object(GarageRequestsRepository, "count_for_vehicle", side_effect=data.count))
 
 
 def _call(fn, data, car, *args):
-    a, b, c, d, e = _patches(data)
-    with a, b, c, d, e:
+    a, b, c, d, e, f = _patches(data)
+    with a, b, c, d, e, f:
         return fn(SHOP, str(car["_id"]), *args)
 
 
@@ -149,6 +155,17 @@ def test_identity_locked_with_one_request():
     assert _detail(Data([car], [_req(car)]), car)["identityLocked"] is True
 
 
+def test_identity_lock_counts_other_shops_requests_but_not_removed_ones():
+    car = _car()
+    other_shop_req = _req(car, creatorGroup=OTHER)
+    data = Data([car], requests=[])          # nothing visible to this shop
+    data.vehicle_requests = [other_shop_req]
+    assert _detail(data, car)["identityLocked"] is True
+    removed_only = Data([car], requests=[])
+    removed_only.vehicle_requests = [_req(car, removed=True)]
+    assert _detail(removed_only, car)["identityLocked"] is False
+
+
 def test_removed_photos_are_excluded_and_dates_end_in_z():
     live = {"id": "p1", "url": "https://x/1.jpg", "tag": "frente", "takenAt": days_ago(2), "removedAt": None}
     gone = {"id": "p2", "url": "https://x/2.jpg", "tag": "otra", "takenAt": days_ago(2), "removedAt": days_ago(1)}
@@ -188,12 +205,12 @@ def test_plate_conflict_names_the_other_visible_car():
 def test_other_shops_car_is_404():
     car = _car(group=OTHER)
     for fn in (GarageService.detail, GarageService.history):
-        a, b, c, d, e = _patches(Data([car]))
-        with a, b, c, d, e, pytest.raises(HTTPException) as exc:
+        a, b, c, d, e, f = _patches(Data([car]))
+        with a, b, c, d, e, f, pytest.raises(HTTPException) as exc:
             fn(SHOP, str(car["_id"]))
         assert exc.value.status_code == 404
-    a, b, c, d, e = _patches(Data([car]))
-    with a, b, c, d, e, pytest.raises(HTTPException) as exc:
+    a, b, c, d, e, f = _patches(Data([car]))
+    with a, b, c, d, e, f, pytest.raises(HTTPException) as exc:
         GarageService.detail(SHOP, "not-an-id")
     assert exc.value.status_code == 404
 
@@ -300,10 +317,10 @@ def client():
     car = _car()
     other = _car(group=OTHER)
     data = Data([car, other], [_req(car)])
-    a, b, c, d, e = _patches(data)
+    a, b, c, d, e, f = _patches(data)
     with patch.object(authz, "caller_uid", return_value="uid-1"), \
          patch.object(authz, "selected_group", return_value=SHOP), \
-         patch.object(authz, "effective_grants", side_effect=lambda *x, **k: frozenset(grants)), a, b, c, d, e:
+         patch.object(authz, "effective_grants", side_effect=lambda *x, **k: frozenset(grants)), a, b, c, d, e, f:
         yield AsgiClient(app), grants, car, other
 
 

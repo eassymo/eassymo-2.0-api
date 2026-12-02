@@ -56,6 +56,14 @@ def find_in_group(group_id: str, vehicle_id: str) -> Optional[dict]:
     return database.db["GroupCars"].find_one({"_id": car_id, "group": group_id})
 
 
+def find_any(vehicle_id: str) -> Optional[dict]:
+    """The car with this id in any shop; None when the id is not valid. Callers decide who may see it."""
+    car_id = _object_id(vehicle_id)
+    if car_id is None:
+        return None
+    return database.db["GroupCars"].find_one({"_id": car_id})
+
+
 def find_by_plate_key(group_id: str, key: str, exclude_id: Optional[str] = None) -> Optional[dict]:
     """A car of this shop (visible or hidden) that already uses this plate key."""
     if not key:

@@ -12,13 +12,18 @@ from app.utils import TypeUtilities as typeUtilities
 
 groupCarRouter = APIRouter(prefix="/groupVehicle")
 
+# Sellers (mostrador, recycle, offer screens) keep creating and reading cars as before the Garage.
+_CREATE_GRANTS = (grant_keys.REQUESTS_CREATE, grant_keys.STORE_MANAGE_VEHICLES,
+                  grant_keys.POS_CREATE, grant_keys.OFFERS_CREATE)
+_READ_GRANTS = (grant_keys.REQUESTS_VIEW, *_CREATE_GRANTS)
+
 
 @groupCarRouter.post("", tags=["GroupVehicle"])
 @groupCarRouter.post("/", include_in_schema=False)
 def insert(
     request: Request,
     payload: GroupVehicle = Body(description=""),
-    group_id: str = Depends(authz.require_any_grant(grant_keys.REQUESTS_CREATE, grant_keys.STORE_MANAGE_VEHICLES)),
+    group_id: str = Depends(authz.require_any_grant(*_CREATE_GRANTS)),
 ):
     response = GroupCarService.insert(payload, group_id, authz.caller_uid(request))
     return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
@@ -29,7 +34,7 @@ def insert(
 def find(
     group_id: Optional[str] = Query(None, title="group_id",
                                     description="Must be the selected shop; kept for existing clients"),
-    selected: str = Depends(authz.require_grant(grant_keys.REQUESTS_VIEW)),
+    selected: str = Depends(authz.require_any_grant(*_READ_GRANTS)),
 ):
     if group_id and group_id != selected:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="group_id is not the selected shop")
@@ -84,9 +89,10 @@ def garage_history(
 @groupCarRouter.get("/{id}", tags=["GroupVehicle"])
 def find_by_id(
     id: str,
-    group_id: str = Depends(authz.require_grant(grant_keys.REQUESTS_VIEW)),
+    group_id: str = Depends(authz.require_any_grant(*_READ_GRANTS)),
 ):
-    response = typeUtilities.parse_json(GroupCarService.find_by_id(group_id, id))
+    """The shop's own car in full; a buyer's car only as the marketplace snapshot, to shops that sell on it."""
+    response = typeUtilities.parse_json(GroupCarService.find_readable(group_id, id))
     return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
 
 

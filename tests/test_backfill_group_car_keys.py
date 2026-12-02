@@ -70,7 +70,8 @@ def test_a_loser_that_already_holds_a_key_gets_it_nulled():
     old = _car("shopA", "ABC123", plateKey="ABC123")
     new = _car("shopA", "ABC123", plateKey="ABC123")
     updates, _ = backfill.resolve_plate_conflicts([old, new], {str(new["_id"]): _day(2)})
-    assert updates == [{"_id": old["_id"], "set": {"plateKey": None, "plateConflict": True}, "unset": []}]
+    assert updates == [{"_id": old["_id"], "set": {"plateKey": None, "plateConflict": True}, "unset": [],
+                        "read": {"licensePlate": "ABC123", "vin": None}}]
 
 
 def test_cars_already_in_place_produce_no_update_and_rerun_is_stable():
@@ -145,3 +146,51 @@ def test_roles_plan_adds_only_to_roles_with_a_grants_list_missing_the_key():
     member = {"_id": 6, "value": "legacy_member", "grants": ["requests.view"]}
     plan = legacy_grant.plan_role_updates([needs, has, no_list, delivery, custom, member])
     assert [r["_id"] for r in plan] == [1, 6]
+
+
+# --- backfill --apply is conditional and survives duplicate keys ---------------------------------
+
+class _Result:
+    def __init__(self, matched):
+        self.matched_count = matched
+
+
+class _FakeCars:
+    def __init__(self, current, duplicate_ids=()):
+        self.current, self.duplicate_ids, self.calls = current, set(duplicate_ids), []
+
+    def update_one(self, flt, op):
+        from pymongo.errors import DuplicateKeyError
+        self.calls.append((flt, op))
+        car = self.current[flt["_id"]]
+        if (car["licensePlate"], car["vin"]) != (flt["licensePlate"], flt["vin"]):
+            return _Result(0)
+        if flt["_id"] in self.duplicate_ids and op.get("$set", {}).get("plateKey"):
+            raise DuplicateKeyError("dup")
+        return _Result(1)
+
+
+def test_apply_updates_only_cars_unchanged_since_they_were_read():
+    kept, edited = _car("shopA", "ABC123", None), _car("shopA", "XYZ789", None)
+    updates, _ = backfill.resolve_plate_conflicts([kept, edited], {})
+    assert {u["_id"]: u["read"] for u in updates} == {
+        kept["_id"]: {"licensePlate": "ABC123", "vin": None}, edited["_id"]: {"licensePlate": "XYZ789", "vin": None}}
+    now = {kept["_id"]: {"licensePlate": "ABC123", "vin": None},
+           edited["_id"]: {"licensePlate": "CHANGED-1", "vin": None}}  # someone edited the plate meanwhile
+    cars = _FakeCars(now)
+    stats = backfill.apply({"GroupCars": cars}, updates)
+    assert stats == {"applied": 1, "skipped": 1, "conflicted": 0}
+    for flt, _ in cars.calls:
+        assert set(flt) == {"_id", "licensePlate", "vin"}
+
+
+def test_apply_marks_a_duplicate_key_car_as_conflict_and_keeps_going():
+    a, b = _car("shopA", "ABC123", None), _car("shopA", "QQQ555", None)
+    updates, _ = backfill.resolve_plate_conflicts([a, b], {})
+    now = {c["_id"]: {"licensePlate": c["licensePlate"], "vin": None} for c in (a, b)}
+    cars = _FakeCars(now, duplicate_ids=[a["_id"]])
+    stats = backfill.apply({"GroupCars": cars}, updates)
+    assert stats == {"applied": 1, "skipped": 0, "conflicted": 1}
+    fallback = [op for flt, op in cars.calls if flt["_id"] == a["_id"]][-1]
+    assert fallback["$set"]["plateKey"] is None and fallback["$set"]["plateConflict"] is True
+    assert any(flt["_id"] == b["_id"] for flt, _ in cars.calls)

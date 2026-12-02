@@ -25,6 +25,7 @@ class Env:
         self.grants = {g.REQUESTS_VIEW, g.REQUESTS_CREATE, g.STORE_MANAGE_VEHICLES}
         self.cars = cars
         self.inserted, self.events, self.removed, self.saved = [], [], [], []
+        self.participants = set()  # (vehicle id, shop id) pairs that take part in a live request
         self.client = AsgiClient(self._app())
 
     def _app(self):
@@ -52,6 +53,10 @@ def env():
          patch.object(repo, "edit", side_effect=lambda i, payload: e.saved.append(payload)), \
          patch.object(GroupCarService.GarageRequestsRepository, "count_for_vehicle", return_value=0), \
          patch.object(GroupCarService.GarageRequestsRepository, "sync_vehicle_snapshot"), \
+         patch.object(repo, "find_any",
+                      side_effect=lambda vid: next((c for c in e.cars if str(c["_id"]) == vid), None)), \
+         patch.object(GroupCarService.GarageRequestsRepository, "shop_participates",
+                      side_effect=lambda vid, gid: (vid, gid) in e.participants), \
          patch.object(GroupCarService.GarageRequestsRepository, "stats_by_vehicle", return_value={}) as stats:
         e.stats = stats
         yield e
@@ -68,8 +73,8 @@ CAR_BODY = {"year": "2019", "maker": "A", "model": "B", "group": "x", "user": "y
 
 
 @pytest.mark.parametrize("method,path,grants,body", [
-    ("GET", "/groupVehicle", ALL - {g.REQUESTS_VIEW}, None),
-    ("GET", "/groupVehicle/abc", {g.REQUESTS_CREATE, g.STORE_MANAGE_VEHICLES}, None),
+    ("GET", "/groupVehicle", set(), None),
+    ("GET", "/groupVehicle/abc", set(), None),
     ("POST", "/groupVehicle", {g.REQUESTS_VIEW}, CAR_BODY),
     ("PUT", "/groupVehicle/abc", {g.REQUESTS_VIEW}, CAR_BODY),
     ("DELETE", "/groupVehicle/abc", {g.REQUESTS_VIEW, g.REQUESTS_CREATE}, None),
@@ -177,3 +182,83 @@ def test_post_duplicate_key_without_a_plate_key_is_not_reported_as_plate_taken(e
     with patch.object(GroupCarService.GroupCarRepository, "insert", side_effect=DuplicateKeyError("dup")):
         r = env.client.post("/groupVehicle", json=body)
     assert r.status_code == 500 and "plate_taken" not in r.text
+
+
+# ---- sellers keep working on /groupVehicle (ruling R17) ----
+
+SELLER_GRANTS = [g.POS_CREATE, g.OFFERS_CREATE]
+MARKETPLACE_KEYS = {"_id", "maker", "model", "year", "subModel", "engine", "vin", "group", "user", "createdAt"}
+
+
+def _rich_car(group=OTHER, **over):
+    return _car(group=group, licensePlate="ABC-123", plateKey="ABC123", vin="1HGCM82633A004352",
+                vinKey="1HGCM82633A004352", serviceOrder="OS-1", note="private", engine="1.6",
+                photos=[{"id": "p1", "url": "https://x/y.jpg", "tag": "frente"}], coverPhotoId="p1",
+                hiddenAt=None, plateConflict=True, createdAt="2026-01-01 10:00:00", **over)
+
+
+@pytest.mark.parametrize("grant", [g.REQUESTS_VIEW, g.REQUESTS_CREATE, g.STORE_MANAGE_VEHICLES, g.POS_CREATE, g.OFFERS_CREATE])
+def test_own_shop_list_and_get_accept_any_of_the_five_grants(env, grant):
+    env.grants = {grant}
+    assert env.client.get(f"/groupVehicle?group_id={SHOP}").status_code == 200
+    assert env.client.get(f"/groupVehicle/{env.cars[0]['_id']}").status_code == 200
+    assert env.client.get(f"/groupVehicle?group_id={OTHER}").status_code == 403
+
+
+@pytest.mark.parametrize("grant", [g.REQUESTS_CREATE, g.STORE_MANAGE_VEHICLES, g.POS_CREATE, g.OFFERS_CREATE])
+def test_post_accepts_seller_grants_and_still_forces_the_group(env, grant):
+    env.grants = {grant}
+    body = {"year": "2019", "maker": "Kia", "model": "Rio", "group": OTHER, "user": "x", "subModel": None}
+    assert env.client.post("/groupVehicle", json=body).status_code == 200
+    assert env.inserted[0]["group"] == SHOP
+
+
+def test_seller_of_a_request_reads_only_the_marketplace_fields_of_the_buyers_car(env):
+    env.grants = set(SELLER_GRANTS)
+    car = _rich_car()
+    env.cars.append(car)
+    env.participants.add((str(car["_id"]), SHOP))
+    r = env.client.get(f"/groupVehicle/{car['_id']}")
+    assert r.status_code == 200
+    body = r.json()["body"]
+    assert set(body) == MARKETPLACE_KEYS
+    assert body["_id"] == str(car["_id"]) and body["maker"] == "Nissan" and body["vin"] == "1HGCM82633A004352"
+
+
+def test_shop_with_no_part_in_the_car_gets_404(env):
+    env.grants = set(SELLER_GRANTS)
+    car = _rich_car()
+    env.cars.append(car)
+    assert env.client.get(f"/groupVehicle/{car['_id']}").status_code == 404
+    assert env.client.get(f"/groupVehicle/{ObjectId()}").status_code == 404
+    assert env.client.get("/groupVehicle/not-an-id").status_code == 404
+
+
+def test_own_car_is_still_answered_in_full(env):
+    env.grants = set(SELLER_GRANTS)
+    car = _rich_car(group=SHOP)
+    env.cars.append(car)
+    body = env.client.get(f"/groupVehicle/{car['_id']}").json()["body"]
+    assert body["licensePlate"] == "ABC-123" and body["note"] == "private" and body["photos"]
+
+
+# ---- POST keeps only the fields a new car may carry ----
+
+def test_post_drops_fields_a_client_must_not_set(env):
+    body = {"year": "2019", "maker": "Kia", "model": "Rio", "group": SHOP, "user": "u", "subModel": None,
+            "serviceOrder": "OS-1", "note": "  hola  ", "coverPhotoId": "evil", "plateConflict": True,
+            "photos": [{"id": "p", "url": "https://evil/x.jpg", "tag": "frente"}], "hiddenAt": "2020-01-01T00:00:00",
+            "updatedBy": "someone", "updatedAt": "2020-01-01T00:00:00", "plateKey": "ZZZZZ", "vinKey": "ZZ"}
+    assert env.client.post("/groupVehicle", json=body).status_code == 200
+    doc = env.inserted[0]
+    assert not {"photos", "coverPhotoId", "plateConflict", "updatedBy", "updatedAt"} & set(doc)
+    assert doc["plateKey"] is None and doc["vinKey"] is None
+    assert doc["note"] == "hola" and doc["serviceOrder"] == "OS-1" and doc["hiddenAt"] is None
+
+
+def test_post_note_over_500_is_422(env):
+    body = {"year": "2019", "maker": "Kia", "model": "Rio", "group": SHOP, "user": "u", "subModel": None,
+            "note": "x" * 501}
+    r = env.client.post("/groupVehicle", json=body)
+    assert r.status_code == 422 and r.json()["detail"] == {"code": "note_too_long"}
+    assert env.inserted == []

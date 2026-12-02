@@ -3,8 +3,28 @@ from app.config import database
 
 
 def count_for_vehicle(vehicle_id: str) -> int:
-    """How many part requests were made for this garage car."""
-    return database.db["PartRequests"].count_documents({"vehicleId": str(vehicle_id)})
+    """How many live (not removed) part requests were made for this garage car, from any shop (spec 6.2)."""
+    return database.db["PartRequests"].count_documents({"vehicleId": str(vehicle_id), "removed": {"$exists": False}})
+
+
+def shop_participates(vehicle_id: str, group_id: str) -> bool:
+    """True when the shop sees a live request for this car as a seller: subscribed, commissioner or offer poster."""
+    group_id = str(group_id)
+    rows = list(database.db["PartRequests"].find(
+        {"vehicleId": str(vehicle_id), "removed": {"$exists": False}},
+        {"subscribedSellers": 1, "commissioner_group": 1}))
+    for row in rows:
+        if group_id in [str(s) for s in row.get("subscribedSellers") or []]:
+            return True
+        if row.get("commissioner_group") is not None and str(row["commissioner_group"]) == group_id:
+            return True
+    if not rows:
+        return False
+    posted = database.db["Offers"].find_one(
+        {"request_id": {"$in": [str(r["_id"]) for r in rows]},
+         "$or": [{"group_id": group_id}, {"call_center_that_posted_offer": group_id}]},
+        {"_id": 1})
+    return posted is not None
 
 
 def sync_vehicle_snapshot(vehicle_id: str, fields: dict) -> int:

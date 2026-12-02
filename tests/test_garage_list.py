@@ -75,7 +75,7 @@ class Data:
 
     def reqs(self, group_id, ids):
         self.calls["requests"] += 1
-        return [r for r in self.requests if r["vehicleId"] in ids]
+        return [r for r in self.requests if r["vehicleId"] in ids and "removed" not in r]
 
     def offs(self, ids):
         self.calls["offers"] += 1
@@ -231,6 +231,19 @@ def test_hidden_car_never_counts_as_stale_and_stale_counts_visible_cars_without_
     assert _list(Data([hidden_old]))["staleCount"] == 0
 
 
+def test_stale_comes_from_the_loaded_non_removed_requests_not_a_second_query():
+    removed_recent = _car(days=400)
+    removed_req = _req(removed_recent, days=10, removed=True)   # only recent request was removed
+    live = _car(days=400)
+    live_req = _req(live, days=10)
+    data = Data([removed_recent, live], [removed_req, live_req])
+    result = _list(data)
+    flags = {i["_id"]: i["stale"] for i in result["items"]}
+    assert flags == {str(removed_recent["_id"]): True, str(live["_id"]): False}
+    assert result["staleCount"] == 1
+    assert data.calls["stats"] == 0
+
+
 def test_pages_of_30_with_cursor():
     cars = [_car(days=1 + i % 50) for i in range(65)]
     data = Data(cars, [_req(c, days=1 + i) for i, c in enumerate(cars)])
@@ -256,11 +269,11 @@ def test_fixed_query_budget_for_30_cars():
     orders = [_order(r) for r in requests[:10]]
     data = Data(cars, requests, offers, orders)
     _list(data)
-    assert data.calls == {"cars": 1, "stats": 1, "requests": 1, "offers": 1, "orders": 1}
-    assert sum(data.calls.values()) <= 5
+    assert data.calls == {"cars": 1, "stats": 0, "requests": 1, "offers": 1, "orders": 1}
+    assert sum(data.calls.values()) <= 4
     empty = Data([])
     _list(empty)
-    assert sum(empty.calls.values()) <= 5
+    assert sum(empty.calls.values()) <= 4
 
 
 # ---- route ----

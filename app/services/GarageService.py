@@ -183,7 +183,7 @@ def _summarize(car: dict, requests: list, offers_by_req: dict, order_by_req: dic
 
 
 def list(group_id: str, q: Optional[str] = None, cursor: Optional[str] = None, now: Optional[datetime] = None) -> dict:
-    """One page of the shop's garage. Fixed number of queries: cars, request stats, requests, offers, orders."""
+    """One page of the shop's garage. Fixed number of queries: cars, requests, offers, orders."""
     now = now or datetime.now(timezone.utc)
     q = (q or "").strip()
     try:
@@ -191,7 +191,6 @@ def list(group_id: str, q: Optional[str] = None, cursor: Optional[str] = None, n
         if q:
             cars = [c for c in cars if matches_query(c, q)]
         ids = [str(c["_id"]) for c in cars]
-        stats = GarageRequestsRepository.stats_by_vehicle(ids) if ids else {}
         requests = GarageRequestsRepository.requests_for_vehicles(group_id, ids) if ids else []
         request_ids = [str(r["_id"]) for r in requests]
         offers = GarageRequestsRepository.offers_for_requests(request_ids) if request_ids else []
@@ -211,8 +210,7 @@ def list(group_id: str, q: Optional[str] = None, cursor: Optional[str] = None, n
         cid = str(car["_id"])
         hidden = car.get("active") is False
         summary = _summarize(car, requests_by_car.get(cid, []), offers_by_req, order_by_req)
-        last_request = (stats.get(cid) or {}).get("lastCreatedAt")
-        last_request_at = _utc(last_request) or (_object_time({"_id": stats[cid].get("lastId")}) if cid in stats else None)
+        last_request_at = max((t for t in (_request_time(r) for r in requests_by_car.get(cid, [])) if t), default=None)
         stale = not hidden and (last_request_at or _car_time(car) or now) < cutoff
         stale_count += stale
         pending = summary["pending"]
@@ -319,7 +317,7 @@ def _plate_conflict(group_id: str, car: dict) -> Optional[dict]:
 
 
 def detail(group_id: str, vehicle_id: str) -> dict:
-    """Car page data. Fixed number of queries: car, requests, offers, orders and one plate lookup."""
+    """Car page data. Fixed number of queries: car, requests, offers, orders, the request count and one plate lookup."""
     try:
         car = GroupCarRepository.find_in_group(group_id, vehicle_id)
         if car is None:
@@ -330,6 +328,7 @@ def detail(group_id: str, vehicle_id: str) -> dict:
         offers = GarageRequestsRepository.offers_for_requests(request_ids) if request_ids else []
         orders = GarageRequestsRepository.orders_for_requests(request_ids) if request_ids else []
         conflict = _plate_conflict(group_id, car)
+        locked = GarageRequestsRepository.count_for_vehicle(cid) > 0  # same rule as the PATCH identity lock
     except PyMongoError:
         logger.exception("Garage detail failed for group %s", group_id)
         raise HTTPException(status_code=500, detail={"code": "garage_detail_failed"})
@@ -366,7 +365,7 @@ def detail(group_id: str, vehicle_id: str) -> dict:
         "car": _car_json(car),
         "photos": _visible_photos(car),
         "coverPhotoId": car.get("coverPhotoId") if _cover_url(car) else None,
-        "identityLocked": bool(requests),
+        "identityLocked": locked,
         "summary": {**counts, "withOffersPart": with_offers_part if counts["withOffers"] == 1 else None,
                     "inTransitPart": in_transit, "total": len(requests), "ordered": ordered,
                     "spent": round(spent, 2), "firstRequestAt": iso_utc_z(first) if first else None},
