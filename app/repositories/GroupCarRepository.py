@@ -140,9 +140,13 @@ def set_cover(car_id: ObjectId, group_id: str, cover_photo_id: Optional[str], by
     return result.modified_count
 
 
+_GARAGE_FIELDS = ("group", "active", "maker", "model", "year", "subModel", "engine", "licensePlate", "vin",
+                  "plateKey", "vinKey", "photos", "coverPhotoId", "createdAt")
+
+
 def find_for_garage(group_id: str, include_hidden: bool) -> List[dict]:
     """Every car of the shop for the Garage list, in one query; hidden ones only when `include_hidden`."""
     query = {"group": group_id}
     if not include_hidden:
         query["active"] = True
-    return list(database.db["GroupCars"].find(query))
+    return list(database.db["GroupCars"].find(query, {field: 1 for field in _GARAGE_FIELDS}))

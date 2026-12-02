@@ -45,7 +45,7 @@ def requests_for_vehicles(group_id: str, vehicle_ids: list) -> list:
         return []
     return list(database.db["PartRequests"].find(
         {"creatorGroup": group_id, "vehicleId": {"$in": ids}, "removed": {"$exists": False}},
-        {"vehicleId": 1, "status": 1, "isActive": 1, "createdAt": 1, "part": 1},
+        {"vehicleId": 1, "status": 1, "isActive": 1, "createdAt": 1, "part": 1, "commissioner_group": 1},
     ))
 
 
@@ -54,7 +54,7 @@ def offers_for_requests(request_ids: list) -> list:
     ids = [str(r) for r in request_ids if r]
     if not ids:
         return []
-    return list(database.db["Offers"].find({"request_id": {"$in": ids}}, {"request_id": 1, "status": 1, "createdAt": 1}))
+    return list(database.db["Offers"].find({"request_id": {"$in": ids}}, {"request_id": 1, "status": 1, "createdAt": 1, "call_center_that_posted_offer": 1}))
 
 
 def orders_for_requests(request_ids: list) -> list:

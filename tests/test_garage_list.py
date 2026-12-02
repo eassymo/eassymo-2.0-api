@@ -317,3 +317,34 @@ def test_one_part_with_three_offers():
     req = _req(car)
     pending = _list(Data([car], [req], [_offer(req), _offer(req), _offer(req)]))["items"][0]["pending"]
     assert pending["withOffers"] == 1 and pending["offers"] == 3
+
+
+def test_pending_approval_counts_with_commissioner_or_call_center_only():
+    car = _car()
+    plain = _req(car, name="A")
+    commissioned = _req(car, name="B", commissioner_group="64b7f0f0f0f0f0f0f0f0f0aa")
+    via_call_center = _req(car, name="C")
+    cc_offer = dict(_offer(via_call_center, status="Pending_Approval"), call_center_that_posted_offer={"_id": "cc1"})
+    offers = [_offer(plain, status="Pending_Approval"),
+              _offer(commissioned, status="Pending_Approval"), _offer(commissioned),
+              cc_offer]
+    pending = _list(Data([car], [plain, commissioned, via_call_center], offers))["items"][0]["pending"]
+    assert pending["waiting"] == 1          # plain Pending_Approval is not visible to the buyer
+    assert pending["withOffers"] == 2 and pending["offers"] == 3
+
+
+def test_part_state_pending_approval_rules():
+    po = {"status": "Pending_Approval"}
+    assert GarageService.part_state({"status": "Created"}, [po], None) == "waiting"
+    assert GarageService.part_state({"status": "Created", "commissioner_group": "g1"}, [po], None) == "has_offers"
+    assert GarageService.part_state({"status": "Created"}, [dict(po, call_center_that_posted_offer={"id": "x"})], None) == "has_offers"
+
+
+def test_database_error_is_a_generic_500_without_the_driver_text():
+    from fastapi import HTTPException
+    from pymongo.errors import PyMongoError
+    with patch.object(GroupCarRepository, "find_for_garage", side_effect=PyMongoError("mongodb://user:secret@host")):
+        with pytest.raises(HTTPException) as exc:
+            GarageService.list(SHOP)
+    assert exc.value.status_code == 500 and "secret" not in str(exc.value.detail)
+    assert exc.value.detail == {"code": "garage_list_failed"}

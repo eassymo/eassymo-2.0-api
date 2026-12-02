@@ -1,4 +1,5 @@
 """Garage list: one row per car with its pending parts, last activity and section."""
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import List, Literal, Optional
@@ -17,13 +18,31 @@ PartState = Literal["waiting", "has_offers", "ordered", "delivered", "canceled",
 
 _DELIVERED = {"RECIEVED", "IN_PERSON_COMPLETED"}
 _CANCELED = {"CANCELED", "IN_PERSON_CANCELED"}
-# Offers the buyer can see (matches the dashboard's offers_amount: Created and Workshop_Approval_Pending).
-_VISIBLE_OFFER = {"Created", "Workshop_Approval_Pending"}
+logger = logging.getLogger(__name__)
 _NOT_ALNUM = re.compile(r"[^A-Z0-9]")
 
 
 def _enum_value(value):
     return getattr(value, "value", value)
+
+
+def _has_id(group) -> bool:
+    return isinstance(group, dict) and bool(str(group.get("_id") or group.get("id") or "").strip())
+
+
+def counted_offers(request: dict, offers: list) -> int:
+    """Offers the buyer sees on a part: same rule as the dashboard's offers_amount (PartRequestService
+    __count_offers_for_grouped_dashboard): Created, Workshop_Approval_Pending, and Pending_Approval only when the
+    request has a commissioner_group or the offer was posted by a call center."""
+    has_commissioner = bool(str(request.get("commissioner_group") or "").strip())
+    n = 0
+    for offer in offers:
+        status = _enum_value(offer.get("status"))
+        if status in ("Created", "Workshop_Approval_Pending"):
+            n += 1
+        elif status == "Pending_Approval" and (has_commissioner or _has_id(offer.get("call_center_that_posted_offer"))):
+            n += 1
+    return n
 
 
 def part_state(request: dict, offers: list, order: Optional[dict]) -> PartState:
@@ -36,8 +55,7 @@ def part_state(request: dict, offers: list, order: Optional[dict]) -> PartState:
         return "closed"
     if status == "Offer_selected":
         return "canceled" if order_status in _CANCELED else "ordered"
-    visible = [o for o in offers if _enum_value(o.get("status")) in _VISIBLE_OFFER]
-    return "has_offers" if visible else "waiting"
+    return "has_offers" if counted_offers(request, offers) else "waiting"
 
 
 def is_pending(state: str, order: Optional[dict]) -> bool:
@@ -150,7 +168,7 @@ def _summarize(car: dict, requests: list, offers_by_req: dict, order_by_req: dic
                 counts["waiting"] += 1
             elif state == "has_offers":
                 counts["withOffers"] += 1
-                counts["offers"] += sum(1 for o in offers if _enum_value(o.get("status")) in _VISIBLE_OFFER)
+                counts["offers"] += counted_offers(req, offers)
             else:
                 counts["inTransit"] += 1
                 if counts["inTransitPart"] is None or (at and (transit_at is None or at > transit_at)):
@@ -177,8 +195,9 @@ def list(group_id: str, q: Optional[str] = None, cursor: Optional[str] = None, n
         request_ids = [str(r["_id"]) for r in requests]
         offers = GarageRequestsRepository.offers_for_requests(request_ids) if request_ids else []
         orders = GarageRequestsRepository.orders_for_requests(request_ids) if request_ids else []
-    except PyMongoError as err:
-        raise HTTPException(status_code=500, detail=f"Error while listing the garage {err}")
+    except PyMongoError:
+        logger.exception("Garage list failed for group %s", group_id)
+        raise HTTPException(status_code=500, detail={"code": "garage_list_failed"})
 
     requests_by_car = _group_by(requests, lambda r: str(r.get("vehicleId")))
     offers_by_req = _group_by(offers, lambda o: str(o.get("request_id")))
