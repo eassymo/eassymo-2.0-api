@@ -129,7 +129,7 @@ def _order_request_id(order: dict) -> Optional[str]:
 
 def _summarize(car: dict, requests: list, offers_by_req: dict, order_by_req: dict) -> dict:
     """Pending counts, last finished part and last activity of one car."""
-    counts = {"waiting": 0, "withOffers": 0, "inTransit": 0, "inTransitPart": None}
+    counts = {"waiting": 0, "withOffers": 0, "offers": 0, "inTransit": 0, "inTransitPart": None}
     last_done = None
     last_done_at = None
     transit_at = None
@@ -150,6 +150,7 @@ def _summarize(car: dict, requests: list, offers_by_req: dict, order_by_req: dic
                 counts["waiting"] += 1
             elif state == "has_offers":
                 counts["withOffers"] += 1
+                counts["offers"] += sum(1 for o in offers if _enum_value(o.get("status")) in _VISIBLE_OFFER)
             else:
                 counts["inTransit"] += 1
                 if counts["inTransitPart"] is None or (at and (transit_at is None or at > transit_at)):

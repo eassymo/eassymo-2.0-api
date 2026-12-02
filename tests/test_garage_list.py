@@ -154,7 +154,7 @@ def test_item_shape_and_pending_summary():
     assert set(item) == {"_id", "maker", "model", "year", "subModel", "engine", "licensePlate", "vinTail", "coverUrl",
                          "hidden", "pending", "lastDone", "lastActivityAt", "section"}
     assert item["vinTail"] == "123456" and item["licensePlate"] == "RTX-482-B" and item["hidden"] is False
-    assert item["pending"] == {"waiting": 1, "withOffers": 1, "inTransit": 1, "inTransitPart": "Alternador"}
+    assert item["pending"] == {"waiting": 1, "withOffers": 1, "offers": 1, "inTransit": 1, "inTransitPart": "Alternador"}
     assert item["lastDone"] == {"part": "Balatas", "state": "delivered"}
     assert item["lastActivityAt"] == iso(days_ago(0))
     assert item["section"] == "pending"
@@ -299,3 +299,21 @@ def test_route_requires_requests_view(client):
     c, grants, _ = client
     grants.clear()
     assert c.request("GET", "/groupVehicle/garage").status_code == 403
+
+
+def test_pending_offers_counts_open_offers_across_parts_with_offers():
+    car = _car()
+    one_part = _req(car, days=2, name="Faros")
+    other = _req(car, days=1, name="Balatas")
+    waiting = _req(car, days=1, name="Filtro")
+    offers = [_offer(one_part), _offer(one_part), _offer(one_part), _offer(other),
+              _offer(one_part, status="Pending_Changes"), _offer(waiting, status="Pending_Changes")]
+    pending = _list(Data([car], [one_part, other, waiting], offers))["items"][0]["pending"]
+    assert pending["withOffers"] == 2 and pending["offers"] == 4 and pending["waiting"] == 1
+
+
+def test_one_part_with_three_offers():
+    car = _car()
+    req = _req(car)
+    pending = _list(Data([car], [req], [_offer(req), _offer(req), _offer(req)]))["items"][0]["pending"]
+    assert pending["withOffers"] == 1 and pending["offers"] == 3
