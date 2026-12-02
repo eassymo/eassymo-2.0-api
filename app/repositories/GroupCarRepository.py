@@ -127,8 +127,11 @@ _ANY = object()
 def set_cover(car_id: ObjectId, group_id: str, cover_photo_id: Optional[str], by: str, at,
               expected=_ANY) -> int:
     """Set coverPhotoId; with `expected` given, only while it still equals it (None matches missing), so automatic
-    changes never overwrite a cover someone just picked."""
+    changes never overwrite a cover someone just picked. A cover that names a photo is only written while that photo
+    is still visible, so a concurrent removal can never leave the cover on a deleted photo."""
     query = {"_id": car_id, "group": group_id}
+    if cover_photo_id is not None:
+        query["photos"] = {"$elemMatch": {"id": cover_photo_id, "removedAt": None}}
     if expected is not _ANY:
         query["coverPhotoId"] = expected
     result = database.db["GroupCars"].update_one(

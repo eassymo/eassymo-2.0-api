@@ -62,6 +62,8 @@ class Env:
 
     def set_cover(self, oid, gid, cover, by, at, expected=GroupCarRepository._ANY):
         car = self.car(oid)
+        if cover is not None and not any(p["id"] == cover and p["removedAt"] is None for p in car["photos"] or []):
+            return 0
         if expected is not GroupCarRepository._ANY and car["coverPhotoId"] != expected:
             return 0
         car["coverPhotoId"] = cover
@@ -277,6 +279,29 @@ def test_set_cover_on_a_removed_or_unknown_photo_is_404(env):
     _req(env, "DELETE", f"/groupVehicle/{car['_id']}/photos/{pid}")
     assert _req(env, "PUT", f"/groupVehicle/{car['_id']}/cover", {"photoId": pid}).status_code == 404
     assert _req(env, "PUT", f"/groupVehicle/{car['_id']}/cover", {"photoId": "nope"}).status_code == 404
+
+
+def test_photo_removed_between_read_and_cover_write_never_becomes_the_cover(env):
+    _add(env)
+    _add(env, tag="vin")
+    car = env.cars[0]
+    first, second = car["photos"][0]["id"], car["photos"][1]["id"]
+    env.events.clear()
+    real = env.set_cover
+
+    def racing(oid, gid, cover, by, at, expected=GroupCarRepository._ANY):
+        env.set_photo_fields(oid, gid, cover, {"removedAt": T0}, True, by, at)  # someone deletes it first
+        return real(oid, gid, cover, by, at, expected)
+
+    with patch.object(GroupCarRepository, "set_cover", side_effect=racing):
+        r = _req(env, "PUT", f"/groupVehicle/{car['_id']}/cover", {"photoId": second})
+    assert r.status_code == 404 and r.json()["detail"] == {"code": "photo_not_found"}
+    assert car["coverPhotoId"] == first and env.events == []
+
+
+def test_cover_write_requires_the_photo_to_still_be_visible(collection):
+    GroupCarRepository.set_cover(ObjectId(), SHOP, "p2", "uid-1", T0, expected="p1")
+    assert collection.update_one.call_args.args[0]["photos"] == {"$elemMatch": {"id": "p2", "removedAt": None}}
 
 
 def test_every_photo_route_is_404_for_another_shops_car(env):

@@ -173,7 +173,8 @@ def set_cover(group_id: str, vehicle_id: str, photo_id: str, by: str) -> dict:
         now = datetime.now(timezone.utc)
 
         def run():
-            GroupCarRepository.set_cover(car["_id"], group_id, photo_id, by, now)
+            if not GroupCarRepository.set_cover(car["_id"], group_id, photo_id, by, now):
+                raise HTTPException(status_code=404, detail={"code": "photo_not_found"})  # removed meanwhile
             GroupCarEventsRepository.record(str(car["_id"]), group_id, by, "cover_set", {
                 "coverPhotoId": {"from": car.get("coverPhotoId"), "to": photo_id}})
         _guarded(run)
