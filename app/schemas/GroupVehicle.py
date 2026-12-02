@@ -1,8 +1,18 @@
 from pydantic import BaseModel, Field, root_validator
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from typing import Optional
+from typing import List, Optional
 from bson import ObjectId
+
+
+class VehiclePhoto(BaseModel):
+    id: str
+    url: str
+    tag: str = Field(description="frente | tablero | vin | danos | otra")
+    takenAt: Optional[datetime] = None
+    takenBy: Optional[str] = None
+    takenByName: Optional[str] = None
+    removedAt: Optional[datetime] = None
 
 
 class GroupVehicle(BaseModel):
@@ -27,6 +37,16 @@ class GroupVehicle(BaseModel):
     numberOfRequests: Optional[int] = Field(None, description="Number of requests")
     lastRequestAt: Optional[datetime] = Field(None, description="When the newest part request of this vehicle was created")
     parent_request_id: Optional[str] = Field(None, description="Parent request id, this links the vehicle with all previous requests")
+    photos: Optional[List[VehiclePhoto]] = Field(None, description="Photos of the car, removed ones keep removedAt")
+    coverPhotoId: Optional[str] = Field(None)
+    note: Optional[str] = Field(None, description="Free note, up to 500 characters")
+    hiddenAt: Optional[datetime] = Field(None)
+    hiddenBy: Optional[str] = Field(None)
+    updatedAt: Optional[datetime] = Field(None)
+    updatedBy: Optional[str] = Field(None)
+    plateKey: Optional[str] = Field(None, description="Normalized plate for search and uniqueness")
+    vinKey: Optional[str] = Field(None, description="Normalized VIN for search")
+    plateConflict: Optional[bool] = Field(None, description="Set by the backfill when two cars of a shop share a plate")
 
     @root_validator(pre=True)
     def convert_objectId(cls, values):

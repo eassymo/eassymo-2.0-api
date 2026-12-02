@@ -1,4 +1,4 @@
-from typing import List
+from typing import List, Optional
 
 from app.config import database
 from bson import ObjectId
@@ -43,3 +43,28 @@ def edit(id: ObjectId, payload):
 
 def soft_remove(id: ObjectId):
     return database.db["GroupCars"].update_one({"_id": id}, {"$set": {"active": False}})
+
+
+def _object_id(raw: str) -> Optional[ObjectId]:
+    try:
+        return ObjectId(str(raw))
+    except (InvalidId, TypeError):
+        return None
+
+
+def find_in_group(group_id: str, vehicle_id: str) -> Optional[dict]:
+    """The car with this id inside this shop, hidden ones included; None for another shop's car."""
+    car_id = _object_id(vehicle_id)
+    if car_id is None:
+        return None
+    return database.db["GroupCars"].find_one({"_id": car_id, "group": group_id})
+
+
+def find_by_plate_key(group_id: str, key: str, exclude_id: Optional[str] = None) -> Optional[dict]:
+    """A car of this shop (visible or hidden) that already uses this plate key."""
+    query = {"group": group_id, "plateKey": key}
+    if exclude_id:
+        excluded = _object_id(exclude_id)
+        if excluded is not None:
+            query["_id"] = {"$ne": excluded}
+    return database.db["GroupCars"].find_one(query)
