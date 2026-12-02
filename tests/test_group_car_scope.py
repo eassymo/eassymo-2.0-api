@@ -64,6 +64,38 @@ def test_find_by_plate_key_is_per_shop_and_can_exclude_self():
         assert repo.find_by_plate_key(SHOP, "ZZZ9999") is None
 
 
+def test_find_by_plate_key_without_key_matches_nothing():
+    legacy = {"_id": ObjectId(), "group": SHOP}
+    with _db([legacy]):
+        assert repo.find_by_plate_key(SHOP, None) is None
+        assert repo.find_by_plate_key(SHOP, "") is None
+
+
+def test_events_list_for_sorts_newest_first_and_limits():
+    class Cursor:
+        def __init__(self, docs):
+            self.docs = docs
+
+        def sort(self, field, direction):
+            self.docs = sorted(self.docs, key=lambda d: d[field], reverse=direction == -1)
+            return self
+
+        def limit(self, n):
+            self.docs = self.docs[:n]
+            return self
+
+        def __iter__(self):
+            return iter(self.docs)
+
+    class Col:
+        def find(self, query):
+            docs = [{"vehicleId": "v1", "at": n} for n in (1, 3, 2)]
+            return Cursor([d for d in docs if d["vehicleId"] == query["vehicleId"]])
+
+    with patch.object(events.database, "db", FakeDb(GroupCarEvents=Col())):
+        assert [e["at"] for e in events.list_for("v1", 2)] == [3, 2]
+
+
 def test_events_record_writes_audit_document():
     col = FakeCollection([])
     with patch.object(events.database, "db", FakeDb(GroupCarEvents=col)):

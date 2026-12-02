@@ -62,6 +62,8 @@ def find_in_group(group_id: str, vehicle_id: str) -> Optional[dict]:
 
 def find_by_plate_key(group_id: str, key: str, exclude_id: Optional[str] = None) -> Optional[dict]:
     """A car of this shop (visible or hidden) that already uses this plate key."""
+    if not key:
+        return None
     query = {"group": group_id, "plateKey": key}
     if exclude_id:
         excluded = _object_id(exclude_id)

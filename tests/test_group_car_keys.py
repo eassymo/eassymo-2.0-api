@@ -23,7 +23,7 @@ def test_validate_plate_returns_key_or_422():
 
 
 def test_vin_key_normalizes():
-    assert keys.vin_key(" 3n1-cn7ad5kl812345 ") == "3N1CN7AD5KL812345".upper()
+    assert keys.vin_key(" 3n1-cn7ad5kl812345 ") == "3N1CN7AD5KL812345"
     assert keys.validate_vin(" 3n1-cn7ad5kl812345 ") == "3N1CN7AD5KL812345"
 
 

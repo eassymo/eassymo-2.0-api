@@ -1,14 +1,14 @@
 from pydantic import BaseModel, Field, root_validator
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from typing import List, Optional
+from typing import List, Literal, Optional
 from bson import ObjectId
 
 
 class VehiclePhoto(BaseModel):
     id: str
     url: str
-    tag: str = Field(description="frente | tablero | vin | danos | otra")
+    tag: Literal["frente", "tablero", "vin", "danos", "otra"]
     takenAt: Optional[datetime] = None
     takenBy: Optional[str] = None
     takenByName: Optional[str] = None
