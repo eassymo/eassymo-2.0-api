@@ -151,11 +151,3 @@ def find_for_garage(group_id: str, include_hidden: bool) -> List[dict]:
         query["active"] = True
     return list(database.db["GroupCars"].find(query, {field: 1 for field in _GARAGE_FIELDS}))
 
-
-def find_visible_by_plate_key(group_id: str, key: str, exclude_id: str) -> Optional[dict]:
-    """Another visible car of this shop that holds this plate key (the one a plate-conflicting car points to)."""
-    query = {"group": group_id, "plateKey": key, "active": {"$ne": False}}
-    excluded = _object_id(exclude_id)
-    if excluded is not None:
-        query["_id"] = {"$ne": excluded}
-    return database.db["GroupCars"].find_one(query)

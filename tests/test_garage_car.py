@@ -87,7 +87,7 @@ class Data:
 
 def _patches(data):
     return (patch.object(GroupCarRepository, "find_in_group", side_effect=data.find_in_group),
-            patch.object(GroupCarRepository, "find_visible_by_plate_key", side_effect=data.plate),
+            patch.object(GroupCarRepository, "find_by_plate_key", side_effect=data.plate),
             patch.object(GarageRequestsRepository, "requests_for_vehicles", side_effect=data.reqs),
             patch.object(GarageRequestsRepository, "offers_for_requests", side_effect=data.offs),
             patch.object(GarageRequestsRepository, "orders_for_requests", side_effect=data.ords))
@@ -174,6 +174,12 @@ def test_plate_conflict_names_the_other_visible_car():
     data = Data([car], conflict=other)
     assert _detail(data, car)["plateConflictWith"] == {"vehicleId": str(other["_id"]), "label": "Ford Ranger 2021"}
     assert data.calls["conflict"] == 1
+    hidden_keeper = dict(other, active=False)  # the car that kept the plate may be hidden
+    data = Data([car], conflict=hidden_keeper)
+    assert _detail(data, car)["plateConflictWith"]["vehicleId"] == str(other["_id"])
+    keyed = _car(licensePlate="RTX-482-B", plateKey="RTX482B")  # has a plate but no conflict flag: no lookup
+    data = Data([keyed], conflict=other)
+    assert _detail(data, keyed)["plateConflictWith"] is None and data.calls["conflict"] == 0
     plain = _car()
     data = Data([plain])
     assert _detail(data, plain)["plateConflictWith"] is None and data.calls["conflict"] == 0
@@ -190,6 +196,12 @@ def test_other_shops_car_is_404():
     with a, b, c, d, e, pytest.raises(HTTPException) as exc:
         GarageService.detail(SHOP, "not-an-id")
     assert exc.value.status_code == 404
+
+
+def test_every_car_datetime_ends_in_z():
+    car = _car(deletedAt=days_ago(3).replace(tzinfo=None), updatedAt=days_ago(2).replace(tzinfo=None))
+    out = _detail(Data([car]), car)["car"]
+    assert out["deletedAt"] == iso(days_ago(3)) and out["updatedAt"] == iso(days_ago(2))
 
 
 def test_detail_query_budget_is_fixed():

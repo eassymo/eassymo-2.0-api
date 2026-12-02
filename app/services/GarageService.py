@@ -202,11 +202,7 @@ def list(group_id: str, q: Optional[str] = None, cursor: Optional[str] = None, n
 
     requests_by_car = _group_by(requests, lambda r: str(r.get("vehicleId")))
     offers_by_req = _group_by(offers, lambda o: str(o.get("request_id")))
-    order_by_req: dict = {}
-    for order in sorted(orders, key=lambda o: _utc(o.get("updated_at")) or _utc(o.get("created_at")) or datetime.min.replace(tzinfo=timezone.utc)):
-        rid = _order_request_id(order)
-        if rid:
-            order_by_req[rid] = order  # newest order of the part wins
+    order_by_req = _newest_order_by_request(orders)
 
     cutoff = now - timedelta(days=STALE_DAYS)
     rows: List[dict] = []
@@ -251,7 +247,6 @@ def list(group_id: str, q: Optional[str] = None, cursor: Optional[str] = None, n
 
 
 HISTORY_PAGE = 20
-_DATE_FIELDS = ("createdAt", "hiddenAt", "updatedAt", "lastRequestAt")
 
 
 def _not_found() -> HTTPException:
@@ -290,9 +285,9 @@ def _car_json(car: dict) -> dict:
     """The car as the client reads it: id as string, every datetime as ISO UTC with Z, no removed photos."""
     out = {k: v for k, v in car.items() if k != "photos"}
     out["_id"] = str(car["_id"])
-    for field in _DATE_FIELDS:
-        if isinstance(out.get(field), datetime):
-            out[field] = iso_utc_z(out[field])
+    for field, value in out.items():
+        if isinstance(value, datetime):
+            out[field] = iso_utc_z(value)
     out["createdAt"] = out.get("createdAt") or (iso_utc_z(_car_time(car)) if _car_time(car) else None)
     out["photos"] = _visible_photos(car)
     return out
@@ -312,10 +307,13 @@ def _visible_photos(car: dict) -> list:
 
 
 def _plate_conflict(group_id: str, car: dict) -> Optional[dict]:
+    """The car that kept this plate (visible or hidden); only looked up for cars the backfill flagged."""
+    if not car.get("plateConflict"):
+        return None
     key = car.get("plateKey") or plate_key(car.get("licensePlate"))
     if not key:
         return None
-    other = GroupCarRepository.find_visible_by_plate_key(group_id, key, str(car["_id"]))
+    other = GroupCarRepository.find_by_plate_key(group_id, key, str(car["_id"]))
     return {"vehicleId": str(other["_id"]), "label": _label(other)} if other else None
 
 
