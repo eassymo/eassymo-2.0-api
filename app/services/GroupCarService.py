@@ -31,8 +31,9 @@ def insert(group_vehicle: GroupVehicle, group_id: str, by: str):
         try:
             inserted_id = str(GroupCarRepository.insert(vehicle).inserted_id)
         except DuplicateKeyError:
-            owner = GroupCarRepository.find_by_plate_key(group_id, plate_key) if plate_key else None
-            raise _plate_taken(owner)
+            if not plate_key:
+                raise
+            raise _plate_taken(GroupCarRepository.find_by_plate_key(group_id, plate_key))
         GroupCarEventsRepository.record(inserted_id, group_id, by, "created", {})
         return inserted_id
     except PyMongoError as err:
@@ -167,6 +168,9 @@ def patch(group_id: str, vehicle_id: str, changes: dict, by: str, can_change_ide
                 updates[field] = value
                 events[field] = "changed"
             continue
+        current = _clean(car.get(field))
+        if value == current:
+            continue  # unchanged values are never re-validated: stored loose plates/VINs stay editable around
         if field == "vin":
             value = group_car_keys.validate_vin(value) if value else None
             updates["vinKey"] = value
@@ -178,10 +182,6 @@ def patch(group_id: str, vehicle_id: str, changes: dict, by: str, can_change_ide
                     raise HTTPException(status_code=409, detail={
                         "code": "plate_taken", "vehicleId": str(owner["_id"]), "label": _car_label(owner)})
             updates["plateKey"] = key
-        current = _clean(car.get(field))
-        if value == current:
-            updates.pop("vinKey" if field == "vin" else "plateKey", None)
-            continue
         updates[field] = value
         events[field] = {"from": car.get(field), "to": value}
 

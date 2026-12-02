@@ -24,7 +24,7 @@ class Env:
     def __init__(self, cars):
         self.grants = {g.REQUESTS_VIEW, g.REQUESTS_CREATE, g.STORE_MANAGE_VEHICLES}
         self.cars = cars
-        self.inserted, self.events, self.removed, self.patched = [], [], [], []
+        self.inserted, self.events, self.removed, self.saved = [], [], [], []
         self.client = AsgiClient(self._app())
 
     def _app(self):
@@ -47,8 +47,10 @@ def env():
          patch.object(repo, "insert", side_effect=lambda doc: e.inserted.append(doc) or type("R", (), {"inserted_id": ObjectId()})), \
          patch.object(repo, "soft_remove", side_effect=lambda i: e.removed.append(i) or type("R", (), {"modified_count": 1})), \
          patch.object(GroupCarService.GroupCarEventsRepository, "record", side_effect=lambda *a: e.events.append(a)), \
-         patch.object(GroupCarService.GarageRequestsRepository, "stats_by_vehicle", return_value={}) as stats, \
-         patch.object(GroupCarService, "patch", side_effect=lambda *a: e.patched.append(a) or {"ok": True}):
+         patch.object(repo, "edit", side_effect=lambda i, payload: e.saved.append(payload)), \
+         patch.object(GroupCarService.GarageRequestsRepository, "count_for_vehicle", return_value=0), \
+         patch.object(GroupCarService.GarageRequestsRepository, "sync_vehicle_snapshot"), \
+         patch.object(GroupCarService.GarageRequestsRepository, "stats_by_vehicle", return_value={}) as stats:
         e.stats = stats
         yield e
 
@@ -59,24 +61,20 @@ def test_no_user_is_401():
         assert e.client.get("/groupVehicle").status_code == 401
 
 
-@pytest.mark.parametrize("method,path,needs", [
-    ("GET", "/groupVehicle", g.REQUESTS_VIEW),
-    ("GET", "/groupVehicle/abc", g.REQUESTS_VIEW),
-    ("POST", "/groupVehicle", None),
-    ("DELETE", "/groupVehicle/abc", g.STORE_MANAGE_VEHICLES),
+ALL = {g.REQUESTS_VIEW, g.REQUESTS_CREATE, g.STORE_MANAGE_VEHICLES}
+CAR_BODY = {"year": "2019", "maker": "A", "model": "B", "group": "x", "user": "y", "subModel": None}
+
+
+@pytest.mark.parametrize("method,path,grants,body", [
+    ("GET", "/groupVehicle", ALL - {g.REQUESTS_VIEW}, None),
+    ("GET", "/groupVehicle/abc", {g.REQUESTS_CREATE, g.STORE_MANAGE_VEHICLES}, None),
+    ("POST", "/groupVehicle", {g.REQUESTS_VIEW}, CAR_BODY),
+    ("PUT", "/groupVehicle/abc", {g.REQUESTS_VIEW}, CAR_BODY),
+    ("DELETE", "/groupVehicle/abc", {g.REQUESTS_VIEW, g.REQUESTS_CREATE}, None),
 ])
-def test_missing_grant_is_403(env, method, path, needs):
-    env.grants = set() if needs is None else env.grants - {needs}
-    if needs is None:
-        env.grants = {g.REQUESTS_VIEW}
-    body = {"year": "2019", "maker": "A", "model": "B", "group": "x", "user": "y", "subModel": None} if method == "POST" else None
+def test_missing_grant_is_403(env, method, path, grants, body):
+    env.grants = set(grants)
     assert env.client.request(method, path, json=body).status_code == 403
-
-
-def test_put_needs_an_edit_grant(env):
-    env.grants = {g.REQUESTS_VIEW}
-    body = {"year": "2019", "maker": "A", "model": "B", "group": "x", "user": "y", "subModel": None}
-    assert env.client.request("PUT", "/groupVehicle/abc", json=body).status_code == 403
 
 
 def test_list_for_another_shop_is_403(env):
@@ -126,12 +124,54 @@ def test_post_with_a_plate_used_in_the_shop_is_409_plate_taken(env):
     assert env.inserted == []
 
 
+def _put_body(car, **over):
+    body = {"year": car["year"], "maker": car["maker"], "model": car["model"], "group": OTHER, "user": "y",
+            "subModel": None, "engine": None, "licensePlate": car.get("licensePlate"), "vin": car.get("vin"),
+            "serviceOrder": car.get("serviceOrder"), "active": False, "_id": "zzz"}
+    body.update(over)
+    return body
+
+
 def test_put_applies_only_editable_fields_through_patch(env):
-    body = {"year": "2019", "maker": "Nissan", "model": "Versa", "group": OTHER, "user": "y", "subModel": None,
-            "licensePlate": "ABC123", "vin": "", "active": False, "_id": "zzz"}
-    r = env.client.request("PUT", "/groupVehicle/abc", json=body)
+    car = env.cars[0]
+    body = _put_body(car, licensePlate="abc-123", serviceOrder="OS-9")
+    r = env.client.request("PUT", f"/groupVehicle/{car['_id']}", json=body)
     assert r.status_code == 200
-    group_id, vid, changes, by, can_identity = env.patched[0]
-    assert (group_id, vid, by, can_identity) == (SHOP, "abc", "uid-1", True)
-    assert changes["licensePlate"] == "ABC123"
-    assert not {"group", "user", "active", "_id"} & set(changes)
+    assert len(env.saved) == 1
+    saved = env.saved[0]
+    assert saved["licensePlate"] == "abc-123" and saved["plateKey"] == "ABC123" and saved["serviceOrder"] == "OS-9"
+    assert not {"group", "user", "active", "_id"} & set(saved)
+
+
+def test_put_with_stored_malformed_plate_and_vin_unchanged_saves_the_service_order(env):
+    car = _car(licensePlate="AB1", vin="123", serviceOrder=None)
+    env.cars.append(car)
+    body = _put_body(car, serviceOrder="OS-42")
+    r = env.client.request("PUT", f"/groupVehicle/{car['_id']}", json=body)
+    assert r.status_code == 200
+    assert env.saved and env.saved[0]["serviceOrder"] == "OS-42"
+    assert not {"licensePlate", "plateKey", "vin", "vinKey"} & set(env.saved[0])
+
+
+def test_put_changing_a_malformed_plate_to_another_malformed_one_is_still_422(env):
+    car = _car(licensePlate="AB1")
+    env.cars.append(car)
+    r = env.client.request("PUT", f"/groupVehicle/{car['_id']}", json=_put_body(car, licensePlate="AB2"))
+    assert r.status_code == 422 and r.json()["detail"] == {"code": "plate_invalid"}
+    assert env.saved == []
+
+
+def test_put_on_a_car_of_another_shop_is_404(env):
+    other = _car(group=OTHER)
+    env.cars.append(other)
+    r = env.client.request("PUT", f"/groupVehicle/{other['_id']}", json=_put_body(other, serviceOrder="X"))
+    assert r.status_code == 404
+    assert env.saved == []
+
+
+def test_post_duplicate_key_without_a_plate_key_is_not_reported_as_plate_taken(env):
+    from pymongo.errors import DuplicateKeyError
+    body = {"year": "2019", "maker": "Kia", "model": "Rio", "group": SHOP, "user": "u", "subModel": None, "licensePlate": "AB1"}
+    with patch.object(GroupCarService.GroupCarRepository, "insert", side_effect=DuplicateKeyError("dup")):
+        r = env.client.post("/groupVehicle", json=body)
+    assert r.status_code == 500 and "plate_taken" not in r.text
