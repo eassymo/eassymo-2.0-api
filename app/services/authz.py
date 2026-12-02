@@ -135,6 +135,22 @@ def require_grant(*keys: str):
     return dependency
 
 
+def require_any_grant(*keys: str):
+    """FastAPI dependency: the caller must hold at least one key in the selected group. Returns the group id."""
+    if not keys:
+        raise ValueError("require_any_grant needs at least one key")
+
+    def dependency(request: Request) -> str:
+        uid = caller_uid(request)
+        group_id = selected_group(request)
+        grants = effective_grants(uid, group_id, request)
+        if not any(key in grants for key in keys):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Missing grant: {'|'.join(keys)}")
+        return group_id
+
+    return dependency
+
+
 def resolve_role_value(role_ref) -> Optional[str]:
     """Team invites store the Roles `_id`; role mutations use the role `value`. Accept both."""
     if not role_ref:
