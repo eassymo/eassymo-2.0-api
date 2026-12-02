@@ -275,3 +275,10 @@ def test_route_without_any_edit_grant_is_403():
     res, go = _http({"requests.view"}, {"note": "x"})
     assert res.status_code == 403
     go.assert_not_called()
+
+
+def test_vin_differing_only_in_case_or_format_is_a_no_op():
+    with World(_car(vin=VIN, vinKey=VIN)) as w:
+        out = w.patch({"vin": "1hgcm 82633-a004352"})
+        assert out["vin"] == VIN
+        assert w.saved == [] and w.events == [] and w.synced == []

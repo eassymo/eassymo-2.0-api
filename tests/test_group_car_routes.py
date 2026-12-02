@@ -45,7 +45,9 @@ def env():
                       side_effect=lambda gid, vid: next((c for c in e.cars if c["group"] == gid and str(c["_id"]) == vid), None)), \
          patch.object(repo, "find_by_plate_key", return_value=None), \
          patch.object(repo, "insert", side_effect=lambda doc: e.inserted.append(doc) or type("R", (), {"inserted_id": ObjectId()})), \
-         patch.object(repo, "soft_remove", side_effect=lambda i: e.removed.append(i) or type("R", (), {"modified_count": 1})), \
+         patch.object(repo, "find_many_in_group",
+                      side_effect=lambda gid, ids: [c for c in e.cars if c["group"] == gid and str(c["_id"]) in ids]), \
+         patch.object(repo, "hide_many", side_effect=lambda ids, by, at: e.removed.extend(ids) or len(ids)), \
          patch.object(GroupCarService.GroupCarEventsRepository, "record", side_effect=lambda *a: e.events.append(a)), \
          patch.object(repo, "edit", side_effect=lambda i, payload: e.saved.append(payload)), \
          patch.object(GroupCarService.GarageRequestsRepository, "count_for_vehicle", return_value=0), \
@@ -94,7 +96,7 @@ def test_get_car_of_another_shop_is_404(env):
     assert env.client.get(f"/groupVehicle/{env.cars[0]['_id']}").status_code == 200
 
 
-def test_delete_other_shop_is_404_and_own_is_soft_deleted(env):
+def test_delete_other_shop_is_404_and_own_is_hidden(env):
     other = _car(group=OTHER)
     env.cars.append(other)
     assert env.client.request("DELETE", f"/groupVehicle/{other['_id']}").status_code == 404

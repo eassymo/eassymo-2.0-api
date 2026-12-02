@@ -41,10 +41,6 @@ def edit(id: ObjectId, payload):
     return database.db["GroupCars"].update_one({"_id": id}, {"$set": {**payload}})
 
 
-def soft_remove(id: ObjectId):
-    return database.db["GroupCars"].update_one({"_id": id}, {"$set": {"active": False}})
-
-
 def _object_id(raw: str) -> Optional[ObjectId]:
     try:
         return ObjectId(str(raw))
@@ -70,3 +66,26 @@ def find_by_plate_key(group_id: str, key: str, exclude_id: Optional[str] = None)
         if excluded is not None:
             query["_id"] = {"$ne": excluded}
     return database.db["GroupCars"].find_one(query)
+
+
+def find_many_in_group(group_id: str, vehicle_ids: List[str]) -> List[dict]:
+    """Cars of this shop among the ids (hidden included), in one query; other shops' ids are ignored."""
+    object_ids = [oid for oid in (_object_id(raw) for raw in vehicle_ids) if oid is not None]
+    if not object_ids:
+        return []
+    return list(database.db["GroupCars"].find({"_id": {"$in": object_ids}, "group": group_id}))
+
+
+def hide_many(object_ids: List[ObjectId], by: str, at) -> int:
+    """Hide visible cars in one write; the active filter keeps a concurrent hide from being counted twice."""
+    result = database.db["GroupCars"].update_many(
+        {"_id": {"$in": object_ids}, "active": {"$ne": False}},
+        {"$set": {"active": False, "hiddenAt": at, "hiddenBy": by, "updatedAt": at, "updatedBy": by}})
+    return result.modified_count
+
+
+def restore(id: ObjectId, by: str, at) -> int:
+    result = database.db["GroupCars"].update_one(
+        {"_id": id, "active": False},
+        {"$set": {"active": True, "hiddenAt": None, "hiddenBy": None, "updatedAt": at, "updatedBy": by}})
+    return result.modified_count

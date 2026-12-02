@@ -6,7 +6,7 @@ from app.services import GroupCarService, authz
 from fastapi.responses import JSONResponse
 from app.utils.ResponseUtils import get_successful_response
 from fastapi.encoders import jsonable_encoder
-from typing import Optional
+from typing import List, Optional
 from app.utils import TypeUtilities as typeUtilities
 
 
@@ -37,6 +37,24 @@ def find(
     return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
 
 
+class HideManyBody(BaseModel):
+    ids: List[str] = []
+
+
+def _ok(response):
+    return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
+
+
+# Declared before every /{id} route so "hide" is never read as a car id.
+@groupCarRouter.post("/hide", tags=["GroupVehicle"])
+def hide_many(
+    request: Request,
+    payload: HideManyBody = Body(description=""),
+    group_id: str = Depends(authz.require_grant(grant_keys.STORE_MANAGE_VEHICLES)),
+):
+    return _ok(GroupCarService.hide(group_id, payload.ids, authz.caller_uid(request)))
+
+
 @groupCarRouter.get("/{id}", tags=["GroupVehicle"])
 def find_by_id(
     id: str,
@@ -61,10 +79,29 @@ def update(
 @groupCarRouter.delete("/{id}", tags=["GroupVehicle"])
 def delete(
     id: str,
+    request: Request,
     group_id: str = Depends(authz.require_grant(grant_keys.STORE_MANAGE_VEHICLES)),
 ):
-    response = GroupCarService.remove(group_id, id)
-    return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
+    return _ok(GroupCarService.hide_one(group_id, id, authz.caller_uid(request)))
+
+
+@groupCarRouter.post("/{id}/hide", tags=["GroupVehicle"])
+def hide_vehicle(
+    id: str,
+    request: Request,
+    group_id: str = Depends(authz.require_grant(grant_keys.STORE_MANAGE_VEHICLES)),
+):
+    return _ok(GroupCarService.hide_one(group_id, id, authz.caller_uid(request)))
+
+
+@groupCarRouter.post("/{id}/restore", tags=["GroupVehicle"])
+def restore_vehicle(
+    id: str,
+    request: Request,
+    group_id: str = Depends(authz.require_grant(grant_keys.STORE_MANAGE_VEHICLES)),
+):
+    response = typeUtilities.parse_json(GroupCarService.restore(group_id, id, authz.caller_uid(request)))
+    return _ok(response)
 
 
 def _apply_patch(request: Request, group_id: str, id: str, changes: dict):

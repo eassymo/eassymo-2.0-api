@@ -95,18 +95,50 @@ def find_by_ids(ids: List[str]) -> List[dict]:
         result.append(vehicle.toJson())
     return result
 
-def remove(group_id: str, id: str):
-    """Soft delete (Task 5 turns this into hide). Another shop's car answers 404."""
-    car = GroupCarRepository.find_in_group(group_id, id)
+HIDE_MANY_MAX = 50
+
+
+def hide(group_id: str, vehicle_ids: List[str], by: str) -> dict:
+    """Hide the shop's own visible cars; requests, offers and orders are never touched (spec 6.2)."""
+    if not 1 <= len(vehicle_ids) <= HIDE_MANY_MAX:
+        raise _unprocessable("hide_limit")
+    try:
+        cars = GroupCarRepository.find_many_in_group(group_id, vehicle_ids)
+        visible = [c for c in cars if c.get("active") is not False]
+        if not visible:
+            return {"hidden": 0}
+        now = datetime.now(timezone.utc)
+        GroupCarRepository.hide_many([c["_id"] for c in visible], by, now)
+        for car in visible:
+            GroupCarEventsRepository.record(str(car["_id"]), group_id, by, "hidden", {})
+        return {"hidden": len(visible)}
+    except PyMongoError as err:
+        raise HTTPException(
+            status_code=500, detail=f'Error while hiding group cars {err}')
+
+
+def hide_one(group_id: str, vehicle_id: str, by: str) -> dict:
+    """Hide one car; another shop's car answers 404, an already hidden one is a no-op."""
+    if GroupCarRepository.find_in_group(group_id, vehicle_id) is None:
+        raise HTTPException(status_code=404, detail="Vehicle not found")
+    return hide(group_id, [vehicle_id], by)
+
+
+def restore(group_id: str, vehicle_id: str, by: str) -> dict:
+    """Bring a hidden car back; a car that is not hidden is left alone and records nothing."""
+    car = GroupCarRepository.find_in_group(group_id, vehicle_id)
     if car is None:
         raise HTTPException(status_code=404, detail="Vehicle not found")
     try:
-        deleted_count = GroupCarRepository.soft_remove(car["_id"]).modified_count
-        return {"deleted_count": deleted_count}
+        if car.get("active") is not False:
+            return GroupVehicle(**car).toJson()
+        now = datetime.now(timezone.utc)
+        if GroupCarRepository.restore(car["_id"], by, now):
+            GroupCarEventsRepository.record(str(car["_id"]), group_id, by, "restored", {})
+        return GroupVehicle(**{**car, "active": True, "hiddenAt": None, "hiddenBy": None}).toJson()
     except PyMongoError as err:
         raise HTTPException(
-            status_code=500, detail=f'Error while deleting the group car {err}')
-
+            status_code=500, detail=f'Error while restoring the group car {err}')
 
 
 NOTE_MAX = 500
@@ -173,6 +205,8 @@ def patch(group_id: str, vehicle_id: str, changes: dict, by: str, can_change_ide
             continue  # unchanged values are never re-validated: stored loose plates/VINs stay editable around
         if field == "vin":
             value = group_car_keys.validate_vin(value) if value else None
+            if value == current:
+                continue  # same VIN written in another case or format
             updates["vinKey"] = value
         elif field == "licensePlate":
             key = group_car_keys.validate_plate(value) if value else None
