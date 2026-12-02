@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, status, Query, B
 from pydantic import BaseModel
 from app.schemas.GroupVehicle import GroupVehicle
 from app.authz import grant_keys
-from app.services import GroupCarService, authz
+from app.services import GroupCarService, GroupCarPhotoService, authz
 from fastapi.responses import JSONResponse
 from app.utils.ResponseUtils import get_successful_response
 from fastapi.encoders import jsonable_encoder
@@ -132,3 +132,72 @@ def patch_vehicle(
     group_id: str = Depends(authz.require_any_grant(grant_keys.REQUESTS_CREATE, grant_keys.STORE_MANAGE_VEHICLES)),
 ):
     return _apply_patch(request, group_id, id, payload.dict(exclude_unset=True))
+
+
+class PhotoBody(BaseModel):
+    url: str
+    tag: str
+
+
+class PhotoTagBody(BaseModel):
+    tag: str
+
+
+class CoverBody(BaseModel):
+    photoId: str
+
+
+_EDIT_GRANTS = (grant_keys.REQUESTS_CREATE, grant_keys.STORE_MANAGE_VEHICLES)
+
+
+@groupCarRouter.post("/{id}/photos", tags=["GroupVehicle"])
+def add_photo(
+    id: str,
+    request: Request,
+    payload: PhotoBody = Body(description=""),
+    group_id: str = Depends(authz.require_any_grant(*_EDIT_GRANTS)),
+):
+    uid = authz.caller_uid(request)
+    return _ok(GroupCarPhotoService.add(
+        group_id, id, payload.url, payload.tag, uid, GroupCarPhotoService.caller_name(uid)))
+
+
+@groupCarRouter.patch("/{id}/photos/{photo_id}", tags=["GroupVehicle"])
+def retag_photo(
+    id: str,
+    photo_id: str,
+    request: Request,
+    payload: PhotoTagBody = Body(description=""),
+    group_id: str = Depends(authz.require_any_grant(*_EDIT_GRANTS)),
+):
+    return _ok(GroupCarPhotoService.retag(group_id, id, photo_id, payload.tag, authz.caller_uid(request)))
+
+
+@groupCarRouter.delete("/{id}/photos/{photo_id}", tags=["GroupVehicle"])
+def remove_photo(
+    id: str,
+    photo_id: str,
+    request: Request,
+    group_id: str = Depends(authz.require_any_grant(*_EDIT_GRANTS)),
+):
+    return _ok(GroupCarPhotoService.remove(group_id, id, photo_id, authz.caller_uid(request)))
+
+
+@groupCarRouter.post("/{id}/photos/{photo_id}/restore", tags=["GroupVehicle"])
+def restore_photo(
+    id: str,
+    photo_id: str,
+    request: Request,
+    group_id: str = Depends(authz.require_any_grant(*_EDIT_GRANTS)),
+):
+    return _ok(GroupCarPhotoService.restore_photo(group_id, id, photo_id, authz.caller_uid(request)))
+
+
+@groupCarRouter.put("/{id}/cover", tags=["GroupVehicle"])
+def set_cover(
+    id: str,
+    request: Request,
+    payload: CoverBody = Body(description=""),
+    group_id: str = Depends(authz.require_any_grant(*_EDIT_GRANTS)),
+):
+    return _ok(GroupCarPhotoService.set_cover(group_id, id, payload.photoId, authz.caller_uid(request)))

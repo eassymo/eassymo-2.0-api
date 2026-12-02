@@ -89,3 +89,49 @@ def restore(id: ObjectId, by: str, at) -> int:
         {"_id": id, "active": False},
         {"$set": {"active": True, "hiddenAt": None, "hiddenBy": None, "updatedAt": at, "updatedBy": by}})
     return result.modified_count
+
+
+PHOTO_LIMIT = 30
+
+_VISIBLE_PHOTO_COUNT = {"$size": {"$filter": {
+    "input": {"$ifNull": ["$photos", []]},
+    "cond": {"$eq": [{"$ifNull": ["$$this.removedAt", None]}, None]}}}}
+
+
+def push_photo(car_id: ObjectId, group_id: str, photo: dict, by: str, at) -> int:
+    """Append one photo with a single $push; the visible-photo limit is part of the filter, so two quick adds cannot pass 30."""
+    result = database.db["GroupCars"].update_one(
+        {"_id": car_id, "group": group_id, "$expr": {"$lt": [_VISIBLE_PHOTO_COUNT, PHOTO_LIMIT]}},
+        {"$push": {"photos": photo}, "$set": {"updatedAt": at, "updatedBy": by}})
+    return result.modified_count
+
+
+def set_photo_fields(car_id: ObjectId, group_id: str, photo_id: str, fields: dict, only_visible: Optional[bool],
+                     by: str, at) -> int:
+    """Set fields on one photo (arrayFilters); only_visible True/False restricts to visible/removed photos."""
+    match = {"id": photo_id}
+    if only_visible is True:
+        match["removedAt"] = None
+    elif only_visible is False:
+        match["removedAt"] = {"$ne": None}
+    result = database.db["GroupCars"].update_one(
+        {"_id": car_id, "group": group_id, "photos": {"$elemMatch": match}},
+        {"$set": {**{f"photos.$[p].{k}": v for k, v in fields.items()}, "updatedAt": at, "updatedBy": by}},
+        array_filters=[{f"p.{k}": v for k, v in match.items()}])
+    return result.modified_count
+
+
+_ANY = object()
+
+
+def set_cover(car_id: ObjectId, group_id: str, cover_photo_id: Optional[str], by: str, at,
+              expected=_ANY) -> int:
+    """Set coverPhotoId; with `expected` given, only while it still equals it (None matches missing), so automatic
+    changes never overwrite a cover someone just picked."""
+    query = {"_id": car_id, "group": group_id}
+    if expected is not _ANY:
+        query["coverPhotoId"] = expected
+    result = database.db["GroupCars"].update_one(
+        query,
+        {"$set": {"coverPhotoId": cover_photo_id, "updatedAt": at, "updatedBy": by}})
+    return result.modified_count

@@ -98,30 +98,39 @@ def find_by_ids(ids: List[str]) -> List[dict]:
 HIDE_MANY_MAX = 50
 
 
+def _hide_visible(group_id: str, cars: List[dict], by: str) -> dict:
+    """One write for the visible cars; events only when the write really changed something."""
+    visible = [c for c in cars if c.get("active") is not False]
+    if not visible:
+        return {"hidden": 0}
+    hidden = GroupCarRepository.hide_many([c["_id"] for c in visible], by, datetime.now(timezone.utc))
+    if hidden:
+        for car in visible:
+            GroupCarEventsRepository.record(str(car["_id"]), group_id, by, "hidden", {})
+    return {"hidden": hidden}
+
+
 def hide(group_id: str, vehicle_ids: List[str], by: str) -> dict:
     """Hide the shop's own visible cars; requests, offers and orders are never touched (spec 6.2)."""
     if not 1 <= len(vehicle_ids) <= HIDE_MANY_MAX:
         raise _unprocessable("hide_limit")
     try:
-        cars = GroupCarRepository.find_many_in_group(group_id, vehicle_ids)
-        visible = [c for c in cars if c.get("active") is not False]
-        if not visible:
-            return {"hidden": 0}
-        now = datetime.now(timezone.utc)
-        GroupCarRepository.hide_many([c["_id"] for c in visible], by, now)
-        for car in visible:
-            GroupCarEventsRepository.record(str(car["_id"]), group_id, by, "hidden", {})
-        return {"hidden": len(visible)}
+        return _hide_visible(group_id, GroupCarRepository.find_many_in_group(group_id, vehicle_ids), by)
     except PyMongoError as err:
         raise HTTPException(
             status_code=500, detail=f'Error while hiding group cars {err}')
 
 
 def hide_one(group_id: str, vehicle_id: str, by: str) -> dict:
-    """Hide one car; another shop's car answers 404, an already hidden one is a no-op."""
-    if GroupCarRepository.find_in_group(group_id, vehicle_id) is None:
-        raise HTTPException(status_code=404, detail="Vehicle not found")
-    return hide(group_id, [vehicle_id], by)
+    """Hide one car with a single scoped read; another shop's car answers 404, a hidden one is a no-op."""
+    try:
+        car = GroupCarRepository.find_in_group(group_id, vehicle_id)
+        if car is None:
+            raise HTTPException(status_code=404, detail="Vehicle not found")
+        return _hide_visible(group_id, [car], by)
+    except PyMongoError as err:
+        raise HTTPException(
+            status_code=500, detail=f'Error while hiding group cars {err}')
 
 
 def restore(group_id: str, vehicle_id: str, by: str) -> dict:

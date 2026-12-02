@@ -1,8 +1,14 @@
 from pydantic import BaseModel, Field, root_validator
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import List, Literal, Optional
 from bson import ObjectId
+
+
+def iso_utc_z(value: datetime) -> str:
+    """ISO-8601 in UTC with a trailing Z (Mongo hands back naive UTC datetimes)."""
+    value = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    return value.isoformat().replace("+00:00", "Z")
 
 
 class VehiclePhoto(BaseModel):
@@ -60,4 +66,8 @@ class GroupVehicle(BaseModel):
         data["createdAt"] = str(data["createdAt"])
         if data.get("lastRequestAt") is not None:
             data["lastRequestAt"] = data["lastRequestAt"].isoformat()
+        for photo in data.get("photos") or []:
+            for key in ("takenAt", "removedAt"):
+                if photo.get(key) is not None:
+                    photo[key] = iso_utc_z(photo[key])
         return data

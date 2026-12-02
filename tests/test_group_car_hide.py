@@ -166,3 +166,27 @@ def test_delete_is_hide(env):
 def test_hide_and_restore_need_manage_vehicles(env, path):
     env.grants = {g.REQUESTS_VIEW, g.REQUESTS_CREATE}
     assert _post(env, path, {"ids": []}).status_code == 403
+
+
+def test_hide_reports_the_write_count_and_records_nothing_when_it_changed_nothing(env):
+    # Someone else hid the cars between our read and our write.
+    with patch.object(GroupCarService.GroupCarRepository, "hide_many", return_value=0):
+        r = _post(env, "/groupVehicle/hide", {"ids": [str(c["_id"]) for c in env.cars[:2]]})
+        one = _post(env, f"/groupVehicle/{env.cars[2]['_id']}/hide")
+    assert r.json()["body"] == {"hidden": 0} and one.json()["body"] == {"hidden": 0}
+    assert env.events == []
+
+
+def test_hide_returns_modified_count_even_when_it_is_lower_than_the_visible_cars(env):
+    with patch.object(GroupCarService.GroupCarRepository, "hide_many", return_value=1):
+        r = _post(env, "/groupVehicle/hide", {"ids": [str(c["_id"]) for c in env.cars[:2]]})
+    assert r.json()["body"] == {"hidden": 1}
+
+
+def test_hide_one_does_a_single_scoped_read(env):
+    repo = GroupCarService.GroupCarRepository
+    with patch.object(repo, "find_in_group", wraps=repo.find_in_group) as one, \
+         patch.object(repo, "find_many_in_group", wraps=repo.find_many_in_group) as many:
+        r = _post(env, f"/groupVehicle/{env.cars[0]['_id']}/hide")
+    assert r.json()["body"] == {"hidden": 1}
+    assert one.call_count == 1 and many.call_count == 0
