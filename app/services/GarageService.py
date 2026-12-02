@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 from app.repositories import GarageRequestsRepository, GroupCarRepository
 from app.schemas.GroupVehicle import iso_utc_z
+from app.services.group_car_keys import plate_key
 
 PAGE_SIZE = 30
 STALE_DAYS = 180
@@ -247,3 +248,176 @@ def list(group_id: str, q: Optional[str] = None, cursor: Optional[str] = None, n
         row["lastActivityAt"] = iso_utc_z(at) if at else None
     next_cursor = str(start + PAGE_SIZE) if start + PAGE_SIZE < len(rows) else None
     return {"items": page, "nextCursor": next_cursor, "staleCount": stale_count, "staleSince": iso_utc_z(cutoff)}
+
+
+HISTORY_PAGE = 20
+_DATE_FIELDS = ("createdAt", "hiddenAt", "updatedAt", "lastRequestAt")
+
+
+def _not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="Vehicle not found")
+
+
+def _label(car: dict) -> str:
+    return " ".join(str(car.get(k)) for k in ("maker", "model", "year") if car.get(k))
+
+
+def _quantity(request: dict) -> int:
+    try:
+        return max(int((request.get("part") or {}).get("amount") or 1), 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _newest_order_by_request(orders: list) -> dict:
+    out: dict = {}
+    for order in sorted(orders, key=lambda o: _utc(o.get("updated_at")) or _utc(o.get("created_at")) or datetime.min.replace(tzinfo=timezone.utc)):
+        rid = _order_request_id(order)
+        if rid:
+            out[rid] = order  # newest order of the part wins
+    return out
+
+
+def _line_total(order: dict, request: dict) -> Optional[float]:
+    """Offer unit price at order time x the part's quantity (ruling R8)."""
+    price = (order.get("offer") or {}).get("price")
+    if not isinstance(price, (int, float)) or isinstance(price, bool):
+        return None
+    return round(price * _quantity(request), 2)
+
+
+def _car_json(car: dict) -> dict:
+    """The car as the client reads it: id as string, every datetime as ISO UTC with Z, no removed photos."""
+    out = {k: v for k, v in car.items() if k != "photos"}
+    out["_id"] = str(car["_id"])
+    for field in _DATE_FIELDS:
+        if isinstance(out.get(field), datetime):
+            out[field] = iso_utc_z(out[field])
+    out["createdAt"] = out.get("createdAt") or (iso_utc_z(_car_time(car)) if _car_time(car) else None)
+    out["photos"] = _visible_photos(car)
+    return out
+
+
+def _visible_photos(car: dict) -> list:
+    photos = []
+    for photo in car.get("photos") or []:
+        if photo.get("removedAt"):
+            continue
+        photo = dict(photo)
+        for field in ("takenAt", "removedAt"):
+            if isinstance(photo.get(field), datetime):
+                photo[field] = iso_utc_z(photo[field])
+        photos.append(photo)
+    return photos
+
+
+def _plate_conflict(group_id: str, car: dict) -> Optional[dict]:
+    key = car.get("plateKey") or plate_key(car.get("licensePlate"))
+    if not key:
+        return None
+    other = GroupCarRepository.find_visible_by_plate_key(group_id, key, str(car["_id"]))
+    return {"vehicleId": str(other["_id"]), "label": _label(other)} if other else None
+
+
+def detail(group_id: str, vehicle_id: str) -> dict:
+    """Car page data. Fixed number of queries: car, requests, offers, orders and one plate lookup."""
+    try:
+        car = GroupCarRepository.find_in_group(group_id, vehicle_id)
+        if car is None:
+            raise _not_found()
+        cid = str(car["_id"])
+        requests = GarageRequestsRepository.requests_for_vehicles(group_id, [cid])
+        request_ids = [str(r["_id"]) for r in requests]
+        offers = GarageRequestsRepository.offers_for_requests(request_ids) if request_ids else []
+        orders = GarageRequestsRepository.orders_for_requests(request_ids) if request_ids else []
+        conflict = _plate_conflict(group_id, car)
+    except PyMongoError:
+        logger.exception("Garage detail failed for group %s", group_id)
+        raise HTTPException(status_code=500, detail={"code": "garage_detail_failed"})
+
+    offers_by_req = _group_by(offers, lambda o: str(o.get("request_id")))
+    order_by_req = _newest_order_by_request(orders)
+    ordered, spent = 0, 0.0
+    in_transit = None
+    with_offers_part = None
+    transit_at = None
+    counts = {"pending": 0, "waiting": 0, "withOffers": 0, "offers": 0}
+    for req in requests:
+        rid = str(req["_id"])
+        order = order_by_req.get(rid)
+        state = part_state(req, offers_by_req.get(rid, []), order)
+        if order and state in ("ordered", "delivered"):
+            ordered += 1
+            spent += _line_total(order, req) or 0
+        if not is_pending(state, order):
+            continue
+        counts["pending"] += 1
+        if state == "waiting":
+            counts["waiting"] += 1
+        elif state == "has_offers":
+            counts["withOffers"] += 1
+            counts["offers"] += counted_offers(req, offers_by_req.get(rid, []))
+            with_offers_part = _part_name(req)
+        else:
+            at = _utc(order.get("updated_at")) if order else None
+            if in_transit is None or (at and (transit_at is None or at > transit_at)):
+                in_transit, transit_at = _part_name(req), at
+    first = min((t for t in (_request_time(r) for r in requests) if t), default=None)
+    return {
+        "car": _car_json(car),
+        "photos": _visible_photos(car),
+        "coverPhotoId": car.get("coverPhotoId") if _cover_url(car) else None,
+        "identityLocked": bool(requests),
+        "summary": {**counts, "withOffersPart": with_offers_part if counts["withOffers"] == 1 else None,
+                    "inTransitPart": in_transit, "total": len(requests), "ordered": ordered,
+                    "spent": round(spent, 2), "firstRequestAt": iso_utc_z(first) if first else None},
+        "openParts": counts["waiting"] + counts["withOffers"],
+        "plateConflictWith": conflict,
+    }
+
+
+def _history_item(req: dict, offers: list, order: Optional[dict]) -> dict:
+    state = part_state(req, offers, order)
+    shown = [o for o in offers if counted_offers(req, [o])]
+    prices = [o["price"] for o in shown if isinstance(o.get("price"), (int, float)) and not isinstance(o.get("price"), bool)]
+    order_json = None
+    if order and state in ("ordered", "delivered", "canceled"):
+        store = (order.get("offer_group") or {}).get("name") or ((order.get("offer") or {}).get("group_info") or {}).get("name")
+        order_json = {"store": store, "price": _line_total(order, req), "status": _enum_value(order.get("status"))}
+    created = _request_time(req)
+    return {
+        "requestId": str(req["_id"]),
+        "part": _part_name(req),
+        "quantity": _quantity(req),
+        "createdAt": iso_utc_z(created) if created else None,
+        "state": state,
+        "offersCount": len(shown),
+        "lowestPrice": min(prices) if prices else None,
+        "order": order_json,
+        "notifiedStores": len(req.get("subscribedSellers") or []),
+    }
+
+
+def history(group_id: str, vehicle_id: str, cursor: Optional[str] = None) -> dict:
+    """One page (20) of the car's parts, newest first. Fixed queries: car, requests, then offers and orders of the page."""
+    try:
+        car = GroupCarRepository.find_in_group(group_id, vehicle_id)
+        if car is None:
+            raise _not_found()
+        requests = GarageRequestsRepository.requests_for_vehicles(group_id, [str(car["_id"])], with_sellers=True)
+        epoch = datetime.min.replace(tzinfo=timezone.utc)
+        requests.sort(key=lambda r: (_request_time(r) or epoch, str(r["_id"])), reverse=True)
+        start = _offset(cursor)
+        page = requests[start:start + HISTORY_PAGE]
+        page_ids = [str(r["_id"]) for r in page]
+        offers = GarageRequestsRepository.offers_for_requests(page_ids) if page_ids else []
+        orders = GarageRequestsRepository.orders_for_requests(page_ids) if page_ids else []
+    except PyMongoError:
+        logger.exception("Garage history failed for group %s", group_id)
+        raise HTTPException(status_code=500, detail={"code": "garage_history_failed"})
+
+    offers_by_req = _group_by(offers, lambda o: str(o.get("request_id")))
+    order_by_req = _newest_order_by_request(orders)
+    items = [_history_item(r, offers_by_req.get(str(r["_id"]), []), order_by_req.get(str(r["_id"]))) for r in page]
+    next_cursor = str(start + HISTORY_PAGE) if start + HISTORY_PAGE < len(requests) else None
+    return {"items": items, "nextCursor": next_cursor, "total": len(requests)}

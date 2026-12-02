@@ -64,6 +64,23 @@ def garage_list(
     return _ok(GarageService.list(group_id, q, cursor))
 
 
+@groupCarRouter.get("/{id}/detail", tags=["GroupVehicle"])
+def garage_detail(
+    id: str,
+    group_id: str = Depends(authz.require_grant(grant_keys.REQUESTS_VIEW)),
+):
+    return _ok(GarageService.detail(group_id, id))
+
+
+@groupCarRouter.get("/{id}/history", tags=["GroupVehicle"])
+def garage_history(
+    id: str,
+    cursor: Optional[str] = Query(None),
+    group_id: str = Depends(authz.require_grant(grant_keys.REQUESTS_VIEW)),
+):
+    return _ok(GarageService.history(group_id, id, cursor))
+
+
 @groupCarRouter.get("/{id}", tags=["GroupVehicle"])
 def find_by_id(
     id: str,
