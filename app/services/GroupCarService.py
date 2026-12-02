@@ -5,75 +5,78 @@ from app.repositories import GroupCarRepository
 from app.schemas.GroupVehicle import GroupVehicle
 from pymongo.errors import DuplicateKeyError, PyMongoError
 from fastapi import HTTPException
-from app.repositories import PartRequestRepository
 from app.repositories import GarageRequestsRepository
 from app.repositories import GroupCarEventsRepository
 from app.services import group_car_keys
 from bson import ObjectId
 
 
-def insert(group_vehicle: GroupVehicle):
+def insert(group_vehicle: GroupVehicle, group_id: str, by: str):
+    """Create a garage car for the selected shop; group and user come from the request, not the payload."""
     try:
         vehicle = group_vehicle.toJson()
         vehicle.pop('_id')
-        is_repeated: bool = False
-        if group_vehicle.licensePlate is not None and len(group_vehicle.licensePlate) > 0:
-            is_repeated = _check_if_license_plate_is_unique(
-                group_vehicle.licensePlate)
-
-        if not is_repeated:
-            inserted_id = GroupCarRepository.insert(vehicle).inserted_id
-            return str(inserted_id)
-        else:
-            raise HTTPException(
-                status_code=500, detail=f'License plate is repeated')
+        for derived in ("numberOfRequests", "lastRequestAt", "parent_request_id"):
+            vehicle.pop(derived, None)
+        vehicle.update(group=group_id, user=by, active=True,
+                       createdAt=datetime.now(timezone.utc), hiddenAt=None, hiddenBy=None)
+        # Keys are set when the value is well formed; a loose plate or VIN typed at the counter still saves.
+        plate_key = group_car_keys.plate_key(vehicle.get("licensePlate"))
+        vehicle["plateKey"] = plate_key
+        vehicle["vinKey"] = group_car_keys.vin_key(vehicle.get("vin"))
+        if plate_key:
+            owner = GroupCarRepository.find_by_plate_key(group_id, plate_key)
+            if owner is not None:
+                raise _plate_taken(owner)
+        try:
+            inserted_id = str(GroupCarRepository.insert(vehicle).inserted_id)
+        except DuplicateKeyError:
+            owner = GroupCarRepository.find_by_plate_key(group_id, plate_key) if plate_key else None
+            raise _plate_taken(owner)
+        GroupCarEventsRepository.record(inserted_id, group_id, by, "created", {})
+        return inserted_id
     except PyMongoError as err:
         raise HTTPException(
             status_code=500, detail=f'Error while inserting group vehicle {err}')
 
 
-def _check_if_license_plate_is_unique(license_plate: str):
-    return len(list(GroupCarRepository.find({"licensePlate": license_plate}))) > 0
-
-
-def _latest_request_time(part_requests: list):
+def _latest_request_time(stats: dict):
     """Newest creation time among the vehicle's part requests (None when it has none)."""
-    times = [r.get("createdAt") for r in part_requests if isinstance(r.get("createdAt"), datetime)]
-    if not times:
-        times = [r["_id"].generation_time for r in part_requests if isinstance(r.get("_id"), ObjectId)]
-    return max(times) if times else None
+    if not stats:
+        return None
+    created = stats.get("lastCreatedAt")
+    if isinstance(created, datetime):
+        return created
+    last_id = stats.get("lastId")
+    return last_id.generation_time if isinstance(last_id, ObjectId) else None
+
+
+def _with_request_stats(vehicle: GroupVehicle, stats: dict) -> dict:
+    vehicle.numberOfRequests = stats["count"] if stats else 0
+    if stats:
+        vehicle.parent_request_id = stats.get("parentRequestUid")
+    vehicle.lastRequestAt = _latest_request_time(stats)
+    return vehicle.toJson()
 
 
 def find_by_group(group_id: str):
     try:
-        vehicle_list = []
-        vehicle_list_data = list(GroupCarRepository.find_by_group(group_id))
-        for vehicle in vehicle_list_data:
-            vehicle_item = GroupVehicle(**vehicle)
-            part_requests = list(PartRequestRepository.find(
-                {"vehicleId": vehicle_item.id}, None))
-            vehicle_item.numberOfRequests = len(part_requests)
-            if len(part_requests) > 0:
-                vehicle_item.parent_request_id = part_requests[0]["parent_request_uid"]
-            vehicle_item.lastRequestAt = _latest_request_time(part_requests)
-            vehicle_list.append(vehicle_item.toJson())
-
-        return vehicle_list
+        vehicles = [GroupVehicle(**doc) for doc in GroupCarRepository.find_by_group(group_id)]
+        stats = GarageRequestsRepository.stats_by_vehicle([v.id for v in vehicles])
+        return [_with_request_stats(v, stats.get(v.id)) for v in vehicles]
     except PyMongoError as err:
         raise HTTPException(
             status_code=500, detail=f'Error while finding group cars{err}')
 
 
-def find_by_id(id: str):
+def find_by_id(group_id: str, id: str):
     try:
-        found_vehicle = GroupCarRepository.find_by_id(id)
+        found_vehicle = GroupCarRepository.find_in_group(group_id, id)
+        if found_vehicle is None:
+            raise HTTPException(status_code=404, detail="Vehicle not found")
         vehicle = GroupVehicle(**found_vehicle)
-        part_requests = list(PartRequestRepository.find(
-            {"vehicleId": vehicle.id}, None))
-        vehicle.numberOfRequests = len(part_requests)
-        if len(part_requests) > 0:
-            vehicle.parent_request_id = part_requests[0]["parent_request_uid"]
-        return vehicle.toJson()
+        stats = GarageRequestsRepository.stats_by_vehicle([vehicle.id])
+        return _with_request_stats(vehicle, stats.get(vehicle.id))
     except PyMongoError as err:
         raise HTTPException(
             status_code=500, detail=f'Error while finding group vehicle by id {err}')
@@ -91,30 +94,13 @@ def find_by_ids(ids: List[str]) -> List[dict]:
         result.append(vehicle.toJson())
     return result
 
-def edit(id: str, payload: GroupVehicle):
+def remove(group_id: str, id: str):
+    """Soft delete (Task 5 turns this into hide). Another shop's car answers 404."""
+    car = GroupCarRepository.find_in_group(group_id, id)
+    if car is None:
+        raise HTTPException(status_code=404, detail="Vehicle not found")
     try:
-        vehicle_id = ObjectId(id)
-
-        json_payload = payload.toJson()
-        json_payload.pop("_id")
-
-        GroupCarRepository.edit(vehicle_id, json_payload).modified_count
-
-        found_vehicle_data = GroupCarRepository.find_by_id(id)
-
-        vehicle = GroupVehicle(**found_vehicle_data)
-
-        return vehicle.toJson()
-
-    except PyMongoError as err:
-        raise HTTPException(
-            status_code=500, detail=f'Error while editing group vehicle {err}')
-
-
-def remove(id: str):
-    try:
-        car_id = ObjectId(id)
-        deleted_count = GroupCarRepository.soft_remove(car_id).modified_count
+        deleted_count = GroupCarRepository.soft_remove(car["_id"]).modified_count
         return {"deleted_count": deleted_count}
     except PyMongoError as err:
         raise HTTPException(
@@ -144,6 +130,13 @@ def _is_placeholder(value) -> bool:
 
 def _car_label(car: dict) -> str:
     return " ".join(str(car.get(k)) for k in ("maker", "model", "year") if car.get(k))
+
+
+def _plate_taken(owner) -> HTTPException:
+    return HTTPException(status_code=409, detail={
+        "code": "plate_taken",
+        "vehicleId": str(owner["_id"]) if owner else None,
+        "label": _car_label(owner) if owner else ""})
 
 
 def _unprocessable(code: str) -> HTTPException:

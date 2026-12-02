@@ -13,3 +13,26 @@ def sync_vehicle_snapshot(vehicle_id: str, fields: dict) -> int:
         return 0
     result = database.db["PartRequests"].update_many({"vehicleId": str(vehicle_id)}, {"$set": fields})
     return result.modified_count
+
+
+def stats_by_vehicle(vehicle_ids: list) -> dict:
+    """Request count, newest creation time and newest parent request per car, in one aggregate.
+
+    Returns {vehicleId: {"count", "lastCreatedAt", "lastId", "parentRequestUid"}}; cars without
+    requests are absent. `lastId` lets callers fall back to the ObjectId time when createdAt is missing.
+    """
+    ids = [str(v) for v in vehicle_ids if v]
+    if not ids:
+        return {}
+    rows = database.db["PartRequests"].aggregate([
+        {"$match": {"vehicleId": {"$in": ids}}},
+        {"$sort": {"_id": -1}},
+        {"$group": {
+            "_id": "$vehicleId",
+            "count": {"$sum": 1},
+            "lastCreatedAt": {"$max": "$createdAt"},
+            "lastId": {"$max": "$_id"},
+            "parentRequestUid": {"$first": "$parent_request_uid"},
+        }},
+    ])
+    return {row["_id"]: row for row in rows}

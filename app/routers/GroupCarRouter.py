@@ -1,10 +1,10 @@
-from fastapi import APIRouter, Depends, Request, status, Query, Body
+from fastapi import APIRouter, Depends, HTTPException, Request, status, Query, Body
 from pydantic import BaseModel
 from app.schemas.GroupVehicle import GroupVehicle
 from app.authz import grant_keys
 from app.services import GroupCarService, authz
 from fastapi.responses import JSONResponse
-from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_response, error_json_response
+from app.utils.ResponseUtils import get_successful_response
 from fastapi.encoders import jsonable_encoder
 from typing import Optional
 from app.utils import TypeUtilities as typeUtilities
@@ -16,64 +16,63 @@ groupCarRouter = APIRouter(prefix="/groupVehicle")
 @groupCarRouter.post("", tags=["GroupVehicle"])
 @groupCarRouter.post("/", include_in_schema=False)
 def insert(
-    payload: GroupVehicle = Body(description="")
+    request: Request,
+    payload: GroupVehicle = Body(description=""),
+    group_id: str = Depends(authz.require_any_grant(grant_keys.REQUESTS_CREATE, grant_keys.STORE_MANAGE_VEHICLES)),
 ):
-    try:
-        response = GroupCarService.insert(payload)
-        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
-    except Exception as e:
-        return error_json_response(e)
+    response = GroupCarService.insert(payload, group_id, authz.caller_uid(request))
+    return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
 
 
 @groupCarRouter.get("", tags=["GroupVehicle"])
 @groupCarRouter.get("/", include_in_schema=False)
 def find(
-    group_id: Optional[str] = Query(None, title="user_id",
-                                    description="user that will be added to the group references")
+    group_id: Optional[str] = Query(None, title="group_id",
+                                    description="Must be the selected shop; kept for existing clients"),
+    selected: str = Depends(authz.require_grant(grant_keys.REQUESTS_VIEW)),
 ):
-    try:
-        response = typeUtilities.parse_json(
-            GroupCarService.find_by_group(group_id))
-        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
-    except Exception as e:
-        return error_json_response(e)
+    if group_id and group_id != selected:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="group_id is not the selected shop")
+    response = typeUtilities.parse_json(GroupCarService.find_by_group(selected))
+    return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
 
 
 @groupCarRouter.get("/{id}", tags=["GroupVehicle"])
 def find_by_id(
-    id: str
+    id: str,
+    group_id: str = Depends(authz.require_grant(grant_keys.REQUESTS_VIEW)),
 ):
-    try:
-        response = typeUtilities.parse_json(
-            GroupCarService.find_by_id(id)
-        )
-        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
-    except Exception as e:
-        return error_json_response(e)
-    
+    response = typeUtilities.parse_json(GroupCarService.find_by_id(group_id, id))
+    return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
+
 
 @groupCarRouter.put("/{id}", tags=["GroupVehicle"])
 def update(
     id: str,
-    payload: GroupVehicle = Body(description="")
+    request: Request,
+    payload: GroupVehicle = Body(description=""),
+    group_id: str = Depends(authz.require_any_grant(grant_keys.REQUESTS_CREATE, grant_keys.STORE_MANAGE_VEHICLES)),
 ):
-    try:
-        response = typeUtilities.parse_json(
-            GroupCarService.edit(id, payload)
-        )
-        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
-    except Exception as e:
-        return error_json_response(e)
-
+    """Same body as before; only the editable fields are applied, through the PATCH rules."""
+    changes = {k: v for k, v in payload.dict().items() if k in GroupCarService.EDITABLE_FIELDS}
+    return _apply_patch(request, group_id, id, changes)
 
 
 @groupCarRouter.delete("/{id}", tags=["GroupVehicle"])
-def delete(id: str):
-    try:
-        response = GroupCarService.remove(id)
-        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
-    except Exception as e:
-        return error_json_response(e)
+def delete(
+    id: str,
+    group_id: str = Depends(authz.require_grant(grant_keys.STORE_MANAGE_VEHICLES)),
+):
+    response = GroupCarService.remove(group_id, id)
+    return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
+
+
+def _apply_patch(request: Request, group_id: str, id: str, changes: dict):
+    uid = authz.caller_uid(request)
+    can_change_identity = grant_keys.STORE_MANAGE_VEHICLES in authz.effective_grants(uid, group_id, request)
+    response = GroupCarService.patch(group_id, id, changes, uid, can_change_identity)
+    return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(
+        jsonable_encoder(typeUtilities.parse_json(response))))
 
 
 class GroupVehiclePatch(BaseModel):
@@ -95,9 +94,4 @@ def patch_vehicle(
     payload: GroupVehiclePatch = Body(description=""),
     group_id: str = Depends(authz.require_any_grant(grant_keys.REQUESTS_CREATE, grant_keys.STORE_MANAGE_VEHICLES)),
 ):
-    uid = authz.caller_uid(request)
-    can_change_identity = grant_keys.STORE_MANAGE_VEHICLES in authz.effective_grants(uid, group_id, request)
-    response = GroupCarService.patch(
-        group_id, id, payload.dict(exclude_unset=True), uid, can_change_identity)
-    return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(
-        jsonable_encoder(typeUtilities.parse_json(response))))
+    return _apply_patch(request, group_id, id, payload.dict(exclude_unset=True))
