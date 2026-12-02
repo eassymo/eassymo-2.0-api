@@ -152,7 +152,7 @@ def test_item_shape_and_pending_summary():
                 [_offer(offered, days=1)], [_order(ordered, "DISPATCHED", days=0), _order(delivered, "RECIEVED", days=8)])
     item = _list(data)["items"][0]
     assert set(item) == {"_id", "maker", "model", "year", "subModel", "engine", "licensePlate", "vinTail", "coverUrl",
-                         "hidden", "pending", "lastDone", "lastActivityAt", "section"}
+                         "hidden", "pending", "lastDone", "lastActivityAt", "section", "stale"}
     assert item["vinTail"] == "123456" and item["licensePlate"] == "RTX-482-B" and item["hidden"] is False
     assert item["pending"] == {"waiting": 1, "withOffers": 1, "offers": 1, "inTransit": 1, "inTransitPart": "Alternador"}
     assert item["lastDone"] == {"part": "Balatas", "state": "delivered"}
@@ -348,3 +348,19 @@ def test_database_error_is_a_generic_500_without_the_driver_text():
             GarageService.list(SHOP)
     assert exc.value.status_code == 500 and "secret" not in str(exc.value.detail)
     assert exc.value.detail == {"code": "garage_list_failed"}
+
+
+def test_stale_flag_matches_stale_count():
+    stale = _car(days=400)
+    stale_req = _req(stale, days=200)
+    recent = _car(days=400)
+    recent_req = _req(recent, days=10)
+    never = _car(days=300)
+    new_empty = _car(days=2)
+    hidden = _car(days=400, active=False)
+    result = _list(Data([stale, recent, never, new_empty], [stale_req, recent_req]))
+    flags = {i["_id"]: i["stale"] for i in result["items"]}
+    assert flags == {str(stale["_id"]): True, str(recent["_id"]): False, str(never["_id"]): True, str(new_empty["_id"]): False}
+    assert sum(flags.values()) == result["staleCount"]
+    found = _list(Data([hidden]), q=hidden["maker"])["items"][0]
+    assert found["hidden"] is True and found["stale"] is False

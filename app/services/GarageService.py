@@ -213,8 +213,8 @@ def list(group_id: str, q: Optional[str] = None, cursor: Optional[str] = None, n
         summary = _summarize(car, requests_by_car.get(cid, []), offers_by_req, order_by_req)
         last_request = (stats.get(cid) or {}).get("lastCreatedAt")
         last_request_at = _utc(last_request) or (_object_time({"_id": stats[cid].get("lastId")}) if cid in stats else None)
-        if not hidden and (last_request_at or _car_time(car) or now) < cutoff:
-            stale_count += 1
+        stale = not hidden and (last_request_at or _car_time(car) or now) < cutoff
+        stale_count += stale
         pending = summary["pending"]
         has_pending = bool(pending["waiting"] or pending["withOffers"] or pending["inTransit"])
         rows.append({
@@ -232,6 +232,7 @@ def list(group_id: str, q: Optional[str] = None, cursor: Optional[str] = None, n
             "lastDone": summary["lastDone"],
             "_at": summary["lastActivityAt"],
             "section": "pending" if has_pending and not hidden else "idle",
+            "stale": stale,
         })
 
     epoch = datetime.min.replace(tzinfo=timezone.utc)
