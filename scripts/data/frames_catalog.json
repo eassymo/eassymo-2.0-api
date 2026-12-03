@@ -485,12 +485,45 @@
   "name": "Garage",
   "description": "Vehículos del grupo",
   "pov": "comprador",
-  "route": "/request-monitor/{vehicle}",
+  "route": "/garage",
+  "sample": null,
+  "element": "Página completa",
+  "steps": null,
+  "grants": [
+   "requests.view"
+  ],
+  "status": "active",
+  "notes": null,
+  "sort_order": 27
+ },
+ {
+  "code": "C.N3.S1.G1",
+  "name": "Auto del garage",
+  "description": "Ver y editar un auto del grupo",
+  "pov": "comprador",
+  "route": "/garage/{vehicle}",
   "sample": "vehículo",
   "element": "Página completa",
   "steps": null,
   "grants": [
+   "requests.view",
    "store.manage_vehicles"
+  ],
+  "status": "active",
+  "notes": null,
+  "sort_order": 27
+ },
+ {
+  "code": "C.N3.S1.M",
+  "name": "Monitor de un auto",
+  "description": "Solicitudes de un vehículo",
+  "pov": "comprador",
+  "route": "/request-monitor/{vehicle}",
+  "sample": "vehículo con solicitud",
+  "element": "Página completa",
+  "steps": null,
+  "grants": [
+   "requests.view"
   ],
   "status": "active",
   "notes": null,
