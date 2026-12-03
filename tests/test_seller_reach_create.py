@@ -78,8 +78,9 @@ def _all_compatible(candidates, *_):
 class World:
     """Patches every collaborator of insert/preview; records inserted docs."""
 
-    def __init__(self, repo, commissioner_ids=None, insert_fails_at=None):
+    def __init__(self, repo, commissioner_ids=None, insert_fails_at=None, include_followers=True):
         self.repo = repo
+        self.include_followers = include_followers
         self.commissioner_ids = commissioner_ids or []
         self.insert_fails_at = insert_fails_at
         self.inserted = []
@@ -117,6 +118,7 @@ class World:
         p(patch.object(prs.partRequestRepository, "delete_by_ids", side_effect=lambda ids: self.deleted.extend(ids)))
         p(patch("app.services.notification_fanout.fanout_part_request_created"))
         p(patch.object(prs, "_now", return_value=NOW))
+        p(patch.object(prs.GroupConfigService, "include_followers", return_value=self.include_followers))
         return self
 
     def __exit__(self, *exc):
@@ -218,6 +220,20 @@ def test_insert_counts_followers():
     with World(repo) as w:
         prs.insert(_request(sellers=_sellers(45), followers=_sellers(5, "f")))
     assert w.inserted[0]["reach"] == {"tier": "wide", "day": DAY, "audience": 50}
+
+
+def test_insert_drops_followers_when_store_setting_is_off():
+    with World(FakeReachRepo(), include_followers=False) as w:
+        prs.insert(_request(sellers=_sellers(45), followers=["gF"]))
+    assert w.inserted[0]["subscribedFollowers"] == []
+    assert w.inserted[0]["reach"]["audience"] == 45
+
+
+def test_insert_keeps_followers_when_store_setting_is_on():
+    with World(FakeReachRepo(), include_followers=True) as w:
+        prs.insert(_request(sellers=_sellers(45), followers=["gF"]))
+    assert w.inserted[0]["subscribedFollowers"] == ["gF"]
+    assert w.inserted[0]["reach"]["audience"] == 46
 
 
 def test_insert_keeps_http_status():

@@ -7,6 +7,7 @@ from app.services.CategoriasService import build_default_sistemas_payload
 from app.schemas.GroupConfig import (
     ArmadorasConfigUpdate,
     GroupConfig,
+    RequestsConfigUpdate,
     SistemasConfigUpdate,
     default_group_config,
 )
@@ -56,3 +57,17 @@ def upsert_sistemas(
 def initialize_sistemas_for_new_group(group_id: str, mysql_db: Session) -> None:
     sistemas_payload = build_default_sistemas_payload(mysql_db)
     groupConfigRepository.upsert_sistemas(group_id, sistemas_payload)
+
+
+def upsert_requests(
+    group_id: str, payload: RequestsConfigUpdate, by_uid: str
+) -> GroupConfig:
+    doc = groupConfigRepository.upsert_requests(
+        group_id, payload.include_followers, by_uid
+    )
+    return GroupConfig(**doc)
+
+
+def include_followers(group_id: str) -> bool:
+    """Whether new requests from this store also go to its followers (default: yes)."""
+    return get_by_group_id(group_id).requests.include_followers

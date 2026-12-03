@@ -42,6 +42,7 @@ from app.services import ListsService as listService
 from app.services import ArmadoraCompatibilityService
 from app.services import SistemasCompatibilityService
 from app.services import SellerReachService as sellerReachService
+from app.services import GroupConfigService
 
 import logging
 import math
@@ -266,6 +267,10 @@ def insert(part_request: PartRequest, user_token: str = None):
         except ValueError as e:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e))
         _validate_reach_plan(part_request)
+
+        # Store setting: an old client may still send followers; new requests honor the setting.
+        if not GroupConfigService.include_followers(part_request.creatorGroup):
+            part_request.subscribedFollowers = []
 
         if part_request.parent_request_uid != None and len(part_request.parent_request_uid) > 0:
             parent_request_uid = part_request.parent_request_uid
