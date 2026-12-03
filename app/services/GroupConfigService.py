@@ -69,5 +69,8 @@ def upsert_requests(
 
 
 def include_followers(group_id: str) -> bool:
-    """Whether new requests from this store also go to its followers (default: yes)."""
-    return get_by_group_id(group_id).requests.include_followers
+    """Whether new requests from this store also go to its followers.
+
+    Reads only that field and fails open: a missing doc or section, or any read problem, means yes.
+    """
+    return groupConfigRepository.find_include_followers(group_id)

@@ -118,7 +118,8 @@ class World:
         p(patch.object(prs.partRequestRepository, "delete_by_ids", side_effect=lambda ids: self.deleted.extend(ids)))
         p(patch("app.services.notification_fanout.fanout_part_request_created"))
         p(patch.object(prs, "_now", return_value=NOW))
-        p(patch.object(prs.GroupConfigService, "include_followers", return_value=self.include_followers))
+        if self.include_followers is not None:
+            p(patch.object(prs.GroupConfigService, "include_followers", return_value=self.include_followers))
         return self
 
     def __exit__(self, *exc):
@@ -234,6 +235,19 @@ def test_insert_keeps_followers_when_store_setting_is_on():
         prs.insert(_request(sellers=_sellers(45), followers=["gF"]))
     assert w.inserted[0]["subscribedFollowers"] == ["gF"]
     assert w.inserted[0]["reach"]["audience"] == 46
+
+
+def test_insert_ignores_a_malformed_unrelated_config_section():
+    """A stored config doc whose armadoras section is garbage must not break creation; followers stay (setting absent = on)."""
+    from app.repositories import GroupConfigRepository as config_repo
+
+    class Collection:
+        def find_one(self, flt, projection=None):
+            return {"_id": "x", "group_id": "buyer-g", "armadoras": "garbage", "sistemas": [1, 2]}
+
+    with World(FakeReachRepo(), include_followers=None) as w, patch.object(config_repo, "db", Collection()):
+        prs.insert(_request(sellers=_sellers(45), followers=["gF"]))
+    assert w.inserted[0]["subscribedFollowers"] == ["gF"]
 
 
 def test_insert_keeps_http_status():

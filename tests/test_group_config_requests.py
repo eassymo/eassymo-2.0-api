@@ -22,7 +22,7 @@ class FakeCollection:
     def __init__(self):
         self.docs = []
 
-    def find_one(self, flt):
+    def find_one(self, flt, projection=None):
         return next((d for d in self.docs if d["group_id"] == flt["group_id"]), None)
 
     @staticmethod
@@ -70,6 +70,27 @@ def _put(uid, value):
 
 def test_default_is_true_without_config(collection):
     assert service.include_followers(GROUP) is True
+
+
+def test_stored_doc_without_requests_reports_true(collection):
+    collection.docs.append({"_id": ObjectId(), "group_id": GROUP, "armadoras": {"is_exclusive": True, "selected": []}})
+    assert service.include_followers(GROUP) is True
+    assert service.get_by_group_id(GROUP).requests.include_followers is True
+
+
+def test_read_failure_or_bad_value_fails_open(collection):
+    collection.docs.append({"_id": ObjectId(), "group_id": GROUP, "requests": {"include_followers": "nope"}})
+    assert service.include_followers(GROUP) is True
+    with patch.object(collection, "find_one", side_effect=RuntimeError("mongo down")):
+        assert service.include_followers(GROUP) is True
+
+
+def test_put_without_auth_is_401(collection):
+    denied = main.HTTPException(status_code=401, detail="no")
+    with patch.object(main, "verify_token", side_effect=denied):
+        res = AsgiClient(main.app).request("PUT", f"/group-config/{GROUP}/requests", json={"include_followers": False})
+    assert res.status_code == 401
+    assert collection.docs == []
 
 
 def test_get_returns_default_requests_block(collection):
