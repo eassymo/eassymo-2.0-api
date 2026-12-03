@@ -350,6 +350,11 @@ _BATCH_KEY = {
 }
 
 
+def _received_by(group_id: str) -> dict:
+    """A store receives a part as a selected seller or as one of the buyer's followers."""
+    return {"$or": [{"subscribedSellers": group_id}, {"subscribedFollowers": group_id}]}
+
+
 def open_turn_days(seller_group_id: str, since: datetime, tz: str) -> List[dict]:
     """Open requests for a seller since `since`, as one row per (local day, batch) with that day's part ids.
 
@@ -359,7 +364,7 @@ def open_turn_days(seller_group_id: str, since: datetime, tz: str) -> List[dict]
         created = _CREATED_AT
         rows = database.db["PartRequests"].aggregate([
             {"$match": {
-                "subscribedSellers": seller_group_id,
+                **_received_by(seller_group_id),
                 "status": PartRequestStatus.CREATED.value,
                 "$expr": {"$gte": [created, since]},
             }},
@@ -391,7 +396,7 @@ def find_grouped_by_parent_request_uid(
             filters["creatorGroup"] = creator_group_id
 
         if seller_group_id != None and len(seller_group_id.strip()) > 0:
-            filters["subscribedSellers"] = seller_group_id
+            filters["$and"] = [_received_by(seller_group_id)]
 
         if specific_order_uid != None and len(specific_order_uid.strip()) > 0:
             filters["specific_order_uid"] = specific_order_uid

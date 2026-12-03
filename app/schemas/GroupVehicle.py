@@ -1,8 +1,24 @@
 from pydantic import BaseModel, Field, root_validator
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
-from typing import Optional
+from typing import List, Literal, Optional
 from bson import ObjectId
+
+
+def iso_utc_z(value: datetime) -> str:
+    """ISO-8601 in UTC with a trailing Z (Mongo hands back naive UTC datetimes)."""
+    value = value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+    return value.isoformat().replace("+00:00", "Z")
+
+
+class VehiclePhoto(BaseModel):
+    id: str
+    url: str
+    tag: Literal["frente", "tablero", "vin", "danos", "otra"]
+    takenAt: Optional[datetime] = None
+    takenBy: Optional[str] = None
+    takenByName: Optional[str] = None
+    removedAt: Optional[datetime] = None
 
 
 class GroupVehicle(BaseModel):
@@ -27,6 +43,16 @@ class GroupVehicle(BaseModel):
     numberOfRequests: Optional[int] = Field(None, description="Number of requests")
     lastRequestAt: Optional[datetime] = Field(None, description="When the newest part request of this vehicle was created")
     parent_request_id: Optional[str] = Field(None, description="Parent request id, this links the vehicle with all previous requests")
+    photos: Optional[List[VehiclePhoto]] = Field(None, description="Photos of the car, removed ones keep removedAt")
+    coverPhotoId: Optional[str] = Field(None)
+    note: Optional[str] = Field(None, description="Free note, up to 500 characters")
+    hiddenAt: Optional[datetime] = Field(None)
+    hiddenBy: Optional[str] = Field(None)
+    updatedAt: Optional[datetime] = Field(None)
+    updatedBy: Optional[str] = Field(None)
+    plateKey: Optional[str] = Field(None, description="Normalized plate for search and uniqueness")
+    vinKey: Optional[str] = Field(None, description="Normalized VIN for search")
+    plateConflict: Optional[bool] = Field(None, description="Set by the backfill when two cars of a shop share a plate")
 
     @root_validator(pre=True)
     def convert_objectId(cls, values):
@@ -40,4 +66,8 @@ class GroupVehicle(BaseModel):
         data["createdAt"] = str(data["createdAt"])
         if data.get("lastRequestAt") is not None:
             data["lastRequestAt"] = data["lastRequestAt"].isoformat()
+        for photo in data.get("photos") or []:
+            for key in ("takenAt", "removedAt"):
+                if photo.get(key) is not None:
+                    photo[key] = iso_utc_z(photo[key])
         return data

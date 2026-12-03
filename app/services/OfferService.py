@@ -364,7 +364,8 @@ def _status_value(status):
 def find_request_offers_by_groups(request_id: str):
     part_request_data = partRequestRepository.find_one_by_id(request_id)
     part_request = PartRequest(**part_request_data)
-    subscribed_sellers = part_request.subscribedSellers
+    # Selected sellers plus the buyer's followers, each store once.
+    store_ids = dict.fromkeys([*(part_request.subscribedSellers or []), *(part_request.subscribedFollowers or [])])
 
     seller_dict = list(map(lambda seller_id: {
         "seller_id": seller_id,
@@ -372,7 +373,7 @@ def find_request_offers_by_groups(request_id: str):
         "no_stock": False,
         "rejected": False,
         "offer_summary": None,
-    }, subscribed_sellers))
+    }, store_ids))
 
     active_order = _find_existing_order_for_selection(request_id)
     ordered_group = str((active_order or {}).get("offer", {}).get("group_id") or "")

@@ -43,3 +43,11 @@ def test_active_keys_reads_only_active():
     coll.find.return_value = [{"key": "a"}, {"key": "b"}]
     assert GrantRepository.active_keys(collection=coll) == {"a", "b"}
     assert coll.find.call_args[0][0] == {"active": {"$ne": False}}
+
+
+def test_manage_vehicles_points_at_a_frame_that_exists():
+    frames = json.loads((CATALOG.parent / "frames_catalog.json").read_text(encoding="utf-8"))
+    codes = {f["code"] for f in (frames["frames"] if isinstance(frames, dict) else frames)}
+    grant = next(g for g in _catalog() if g["key"] == "store.manage_vehicles")
+    assert grant["frame_ref"] == "C.N3.S1.G1"
+    assert grant["frame_ref"] in codes

@@ -68,6 +68,16 @@ def _users_by_group_ids(group_ids: List[str]) -> List[Dict[str, Any]]:
     return groupService.find_users_by_groups_ids_v2(group_ids)
 
 
+def _part_recipients(part_request: Dict[str, Any]) -> set:
+    """Groups this part went to: its sellers and the buyer's followers."""
+    return {
+        str(gid)
+        for key in ("subscribedSellers", "subscribedFollowers")
+        for gid in part_request.get(key) or []
+        if gid
+    }
+
+
 def _callcenter_groups_for_part(
     part_request: Dict[str, Any],
     seller_ids: List[str],
@@ -100,18 +110,11 @@ def fanout_part_request_created(
     if not part_requests:
         return
 
-    seller_group_ids = sorted(
-        {
-            str(group_id)
-            for pr in part_requests
-            for group_id in (pr.get("subscribedSellers") or [])
-            if group_id
-        }
-    )
-    if not seller_group_ids:
+    recipient_group_ids = sorted(set().union(*(_part_recipients(pr) for pr in part_requests)))
+    if not recipient_group_ids:
         return
 
-    users_from_groups = _users_by_group_ids(seller_group_ids)
+    users_from_groups = _users_by_group_ids(recipient_group_ids)
     notifications: List[Notification] = []
 
     for part_request in part_requests:
@@ -119,12 +122,12 @@ def fanout_part_request_created(
         part_name = (part_request.get("part") or {}).get("tipoParteDescripcion") or ""
         navigate_to_url = seller_offer_creator_path(part_request_id)
         meta_data = {"requestId": part_request_id}
-        # Each part reaches only its own sellers (a capped part has fewer than its siblings).
-        part_sellers = {str(gid) for gid in (part_request.get("subscribedSellers") or []) if gid}
+        # Each part reaches only its own recipients (a capped part has fewer sellers than its siblings).
+        part_recipients = _part_recipients(part_request)
 
         for group_found in users_from_groups:
             group_id = str(group_found.get("_id") or "")
-            if group_id not in part_sellers:
+            if group_id not in part_recipients:
                 continue
             for user_id in group_found.get("users") or []:
                 notifications.append(

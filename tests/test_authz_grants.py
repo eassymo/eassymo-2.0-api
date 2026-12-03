@@ -133,6 +133,30 @@ def test_require_grant_401_without_user(env):
     assert exc.value.status_code == 401
 
 
+def test_require_any_grant_passes_with_one_key(env):
+    env.ur.find.return_value = _rows("212")
+    assert authz.require_any_grant("prices.view", "offers.create")(_request()) == GID
+
+
+def test_require_any_grant_403_lists_keys(env):
+    env.ur.find.return_value = _rows("215")
+    with pytest.raises(HTTPException) as exc:
+        authz.require_any_grant("offers.create", "team.view")(_request())
+    assert exc.value.status_code == 403
+    assert exc.value.detail == "Missing grant: offers.create|team.view"
+
+
+def test_require_any_grant_401_without_user(env):
+    with pytest.raises(HTTPException) as exc:
+        authz.require_any_grant("offers.create", "team.view")(_request(uid=None))
+    assert exc.value.status_code == 401
+
+
+def test_require_any_grant_without_keys_raises():
+    with pytest.raises(ValueError):
+        authz.require_any_grant()
+
+
 def test_selected_group_invalid_is_400(env):
     with pytest.raises(HTTPException) as exc:
         authz.selected_group(_request(group="not-an-id"))

@@ -33,7 +33,7 @@ def _pipeline(tz="America/Mexico_City"):
 def test_repository_pipeline_scope_window_and_local_day():
     pipeline = _pipeline()
     assert pipeline[0]["$match"] == {
-        "subscribedSellers": "seller-1",
+        "$or": [{"subscribedSellers": "seller-1"}, {"subscribedFollowers": "seller-1"}],
         "status": "Created",
         "$expr": {"$gte": [SAFE_DATE, SINCE]},
     }

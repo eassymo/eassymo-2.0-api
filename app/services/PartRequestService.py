@@ -127,6 +127,19 @@ def expand_subscribed_sellers_with_accepted_comisionados(
     return merged
 
 
+# Fields of a garage car that sellers may see in a marketplace request. Everything else
+# (plate, service order, note, photos, hidden/audit fields, keys) stays on the shop's own screens.
+MARKETPLACE_VEHICLE_FIELDS = (
+    "_id", "maker", "model", "year", "subModel", "engine", "vin", "group", "user", "createdAt")
+
+
+def _marketplace_vehicle_snapshot(vehicle: Optional[dict]) -> Optional[dict]:
+    """Car snapshot for a marketplace request: sellers see the VIN, never plate or service order."""
+    if not vehicle:
+        return vehicle
+    return {k: vehicle[k] for k in MARKETPLACE_VEHICLE_FIELDS if k in vehicle}
+
+
 def _vehicle_maker_from_information(vehicle_information: Any) -> Optional[str]:
     if vehicle_information is None:
         return None
@@ -265,6 +278,8 @@ def insert(part_request: PartRequest, user_token: str = None):
         part_req["fulfillment_type"] = part_request.fulfillment_type.value
         vehicle_information = groupCarRepository.find_by_id(
             part_req["vehicleId"])
+
+        vehicle_information = _marketplace_vehicle_snapshot(vehicle_information)
 
         creator_group_data = groupRepository.find_by_id(
             part_request.creatorGroup)

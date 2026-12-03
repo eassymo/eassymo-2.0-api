@@ -202,3 +202,29 @@ def test_fanout_part_request_created_scopes_callcenter_notices_per_part():
     sent = {(n.owner, n.metaData["partRequest"]["_id"]) for n in batch.call_args.args[0]}
     # g-c was selected but reaches no part (capped out); followers reach every part.
     assert sent == {("cc-a", "pr-wide"), ("cc-f", "pr-wide"), ("cc-b", "pr-capped"), ("cc-f", "pr-capped")}
+
+
+@pytest.mark.parametrize("sellers", [["seller-g1"], []])
+def test_fanout_part_request_created_notifies_followers_once(sellers):
+    part_requests = [{
+        "_id": "pr-1",
+        "part": {"tipoParteDescripcion": "Filtro"},
+        "subscribedSellers": sellers,
+        # A follower can also be a seller of the part: still one notice.
+        "subscribedFollowers": ["follower-g1", *sellers],
+    }]
+    users = [{"_id": "seller-g1", "users": ["u1"]}, {"_id": "follower-g1", "users": ["u2"]}]
+
+    with patch("app.services.notification_fanout._users_by_group_ids",
+               side_effect=lambda ids: [g for g in users if g["_id"] in ids]), \
+         patch("app.services.notification_fanout.callCenterService.get_users_of_callcenters_from_group_ids", return_value=[]), \
+         patch("app.services.notification_fanout._group_name", return_value=""), \
+         patch("app.services.notification_fanout.send_notifications_batch") as batch:
+        notification_fanout.fanout_part_request_created(
+            part_requests=part_requests,
+            creator_group_name="Taller Demo",
+            subscribed_sellers=sellers,
+            subscribed_followers=["follower-g1"],
+        )
+
+    assert sorted(n.ownerGroup for n in batch.call_args.args[0]) == sorted(["follower-g1", *sellers])
