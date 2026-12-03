@@ -1,13 +1,15 @@
-from fastapi import APIRouter, Body, HTTPException, status
+from fastapi import APIRouter, Body, HTTPException, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
 
 from app.schemas.GroupConfig import (
     ArmadorasConfigUpdate,
     ArmadoraCompatibilityRequest,
+    RequestsConfigUpdate,
     SistemasConfigUpdate,
     SistemasCompatibilityRequest,
 )
+from app.dependencies.group_auth import assert_group_owner, require_authenticated_uid
 from app.services import GroupConfigService
 from app.services import ArmadoraCompatibilityService
 from app.services import SistemasCompatibilityService
@@ -94,6 +96,26 @@ def upsert_sistemas_config(
 ):
     try:
         config = GroupConfigService.upsert_sistemas(group_id, payload)
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=get_successful_response(jsonable_encoder(config.toJson())),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        return error_json_response(e)
+
+
+@groupConfigRouter.put("/{group_id}/requests")
+def upsert_requests_config(
+    group_id: str,
+    req: Request,
+    payload: RequestsConfigUpdate = Body(...),
+):
+    try:
+        uid = require_authenticated_uid(req)
+        assert_group_owner(uid, group_id)
+        config = GroupConfigService.upsert_requests(group_id, payload, uid)
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content=get_successful_response(jsonable_encoder(config.toJson())),

@@ -36,11 +36,29 @@ class SistemasConfigUpdate(BaseModel):
     selected: List[SistemasSelection] = Field(default_factory=list)
 
 
+class RequestsConfigChange(BaseModel):
+    include_followers: bool
+    by: Optional[str] = None
+    at: Optional[datetime] = None
+
+
+class RequestsConfig(BaseModel):
+    include_followers: bool = True
+    updated_by: Optional[str] = None
+    updated_at: Optional[datetime] = None
+    history: List[RequestsConfigChange] = Field(default_factory=list)
+
+
+class RequestsConfigUpdate(BaseModel):
+    include_followers: bool
+
+
 class GroupConfig(BaseModel):
     id: Optional[str] = Field(None, alias="_id")
     group_id: str
     armadoras: ArmadorasConfig = Field(default_factory=ArmadorasConfig)
     sistemas: SistemasConfig = Field(default_factory=SistemasConfig)
+    requests: RequestsConfig = Field(default_factory=RequestsConfig)
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
 
@@ -105,6 +123,7 @@ def default_group_config(group_id: str) -> GroupConfig:
         group_id=group_id,
         armadoras=ArmadorasConfig(),
         sistemas=SistemasConfig(),
+        requests=RequestsConfig(),
         created_at=now,
         updated_at=now,
     )

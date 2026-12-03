@@ -389,6 +389,7 @@ def find_request_offers_by_groups(request_id: str):
             best = min(live, key=lambda o: o.get("price") if o.get("price") is not None else float("inf"))
             created = best.get("createdAt")
             seller["offer_summary"] = {
+                "offer_id": str(best["_id"]) if best.get("_id") is not None else None,
                 "price": best.get("price"),
                 "created_at": created.isoformat() if hasattr(created, "isoformat") else (str(created) if created else ""),
                 "ordered": bool(active_order) and str(seller["seller_id"]) == ordered_group,
