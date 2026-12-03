@@ -106,6 +106,21 @@ def test_monitor_groups_ignore_canceled_offers_and_expose_summary():
     assert result["have_not_offered"] == []
 
 
+def test_offer_summary_carries_the_best_offer_id():
+    pr = _part_request_doc()
+    pr["subscribedSellers"] = ["gA"]
+    offers = {
+        "gA": [{"_id": "o-120", "status": "Created", "price": 120.0, "createdAt": datetime(2026, 11, 23, 10)},
+               {"_id": "o-105", "status": "Created", "price": 105.0, "createdAt": datetime(2026, 11, 23, 11)}],
+    }
+    with patch.object(svc.partRequestRepository, "find_one_by_id", return_value=pr), \
+         patch.object(svc.offerRepository, "find_by_request_id_and_group", side_effect=lambda rid, gids: offers[gids[0]]), \
+         patch.object(svc.requestStatusByGroupRepository, "find_by_group_and_request_id", return_value=None), \
+         patch.object(svc.groupRepository, "find_by_id", side_effect=lambda gid: {"_id": gid, "name": f"Tienda {gid}"}):
+        result = svc.find_request_offers_by_groups("req-1")
+    assert result["have_offered"][0]["offer_summary"]["offer_id"] == "o-105"
+
+
 def test_selecting_clears_the_cancel_snapshot_on_every_order_of_the_request(sel):
     _, _, orders, _ = sel
     svc.change_offer_status("req-1", "offer-b", "selected", "tok")
