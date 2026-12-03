@@ -258,7 +258,7 @@
   "area": "Solicitudes",
   "pov": "comprador",
   "type": "action",
-  "frame_ref": "C.N3.S1.G",
+  "frame_ref": "C.N3.S1.G1",
   "implemented": true,
   "active": true,
   "sort_order": 21

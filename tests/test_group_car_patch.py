@@ -89,7 +89,7 @@ def test_identity_change_needs_the_manage_grant():
         assert err.status_code == 403 and w.saved == []
 
 
-@pytest.mark.parametrize("empty", [None, "", "Sin versión"])
+@pytest.mark.parametrize("empty", [None, "", "Sin versión", "Indistinto", " INDISTINTO "])
 def test_sub_model_fills_empty_or_placeholder_even_with_requests(empty):
     with World(_car(subModel=empty), requests=3) as w:
         out = w.patch({"subModel": "Advance"}, can_change_identity=False)

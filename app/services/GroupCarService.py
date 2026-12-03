@@ -207,7 +207,7 @@ EDITABLE_FIELDS = frozenset(
     {"licensePlate", "vin", "serviceOrder", "note", "subModel", "engine", "maker", "model", "year"})
 _IDENTITY_FIELDS = ("maker", "model", "year")
 _FILL_FIELDS = ("subModel", "engine")
-_PLACEHOLDERS = frozenset({"", "sin versión", "sin version"})
+_PLACEHOLDERS = frozenset({"", "sin versión", "sin version", "indistinto"})
 _SNAPSHOT_FIELDS = ("vin", "subModel", "engine")
 
 
