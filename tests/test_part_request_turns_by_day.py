@@ -41,7 +41,7 @@ def test_repository_matches_seller_day_and_sorts_by_arrival():
     pipeline = col.aggregate.call_args[0][0]
     # Some writers stored createdAt as ISO text: the day matches either kind.
     assert pipeline[0]["$match"] == {
-        "subscribedSellers": "seller-1",
+        "$and": [{"$or": [{"subscribedSellers": "seller-1"}, {"subscribedFollowers": "seller-1"}]}],
         "$or": [
             {"createdAt": {"$gte": FROM, "$lt": TO}},
             {"createdAt": {"$gte": "2026-11-25T06:00:00.000Z", "$lt": "2026-11-26T06:00:00.000Z"}},
@@ -65,7 +65,10 @@ def test_repository_without_window_keeps_old_match():
     col.aggregate.return_value = []
     with patch.object(repo.database, "db", {"PartRequests": col}):
         list(repo.find_grouped_by_parent_request_uid("buyer-1", "seller-1", None, None))
-    assert col.aggregate.call_args[0][0][0]["$match"] == {"creatorGroup": "buyer-1", "subscribedSellers": "seller-1"}
+    assert col.aggregate.call_args[0][0][0]["$match"] == {
+        "creatorGroup": "buyer-1",
+        "$and": [{"$or": [{"subscribedSellers": "seller-1"}, {"subscribedFollowers": "seller-1"}]}],
+    }
 
 
 def _service(groups, quoted, groups_by_id, discarded=()):

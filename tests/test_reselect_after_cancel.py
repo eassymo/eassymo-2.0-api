@@ -129,3 +129,18 @@ def test_monitor_group_that_got_the_order_says_so():
     by_id = {g["_id"]: g["offer_summary"] for g in result["have_offered"]}
     assert by_id["gA"]["ordered"] is True and by_id["gA"]["order_id"] == "ord-1"
     assert by_id["gB"]["ordered"] is False and by_id["gB"]["order_id"] is None
+
+
+def test_monitor_groups_include_followers_once():
+    pr = _part_request_doc()
+    pr["subscribedSellers"] = ["gA", "gB"]
+    pr["subscribedFollowers"] = ["gB", "gF", "gQ"]  # gB is both a selected seller and a follower
+    offers = {"gQ": [{"status": "Created", "price": 90.0, "createdAt": datetime(2026, 11, 23, 9)}]}
+    with patch.object(svc.partRequestRepository, "find_one_by_id", return_value=pr), \
+         patch.object(svc.offerRepository, "find_by_request_id_and_group", side_effect=lambda rid, gids: offers.get(gids[0], [])), \
+         patch.object(svc.requestStatusByGroupRepository, "find_by_group_and_request_id", return_value=None), \
+         patch.object(svc, "_find_existing_order_for_selection", return_value=None), \
+         patch.object(svc.groupRepository, "find_by_id", side_effect=lambda gid: {"_id": gid, "name": f"Tienda {gid}"}):
+        result = svc.find_request_offers_by_groups("req-1")
+    assert [g["_id"] for g in result["have_not_offered"]] == ["gA", "gB", "gF"]
+    assert [g["_id"] for g in result["have_offered"]] == ["gQ"]
