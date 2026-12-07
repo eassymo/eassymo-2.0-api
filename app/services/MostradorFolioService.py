@@ -164,6 +164,9 @@ def _phone_lookup_variants(phone: str) -> List[str]:
     return variants
 
 
+_DISCARDED_PIECE_STATUSES = {"agotada", "no_manejo"}
+
+
 def _folio_piece_preview(doc: dict, max_names: int = 2) -> str:
     discarded = {"agotada", "no_manejo"}
     pieces = doc.get("pieces") or []
@@ -310,7 +313,8 @@ def get_for_origin_seller(share_token: str, caller_uid: str) -> dict:
 def _folio_share_ready(doc: dict) -> bool:
     from app.services.WhatsappClarificationService import folio_share_ready
 
-    return folio_share_ready(doc)
+    # A list the customer can already open keeps its link, even without a year.
+    return customer_can_view(doc) or folio_share_ready(doc)
 
 
 def _public_vehicle_label(vehicle: Optional[dict]) -> str:
@@ -652,17 +656,14 @@ def enable_for_buyer(
 ) -> dict:
     """Seller: let the buyer look at one or more drafts in one step.
 
-    Critical questions block a draft and can never be acknowledged. Warnings and
-    info must be acknowledged once; the acknowledgment is stored on each
-    question so a warning stops hiding the draft from the buyer. Nothing is
-    written unless every requested draft is allowed to proceed.
+    Only a missing year, make or model blocks a draft; warnings never do and
+    need no acknowledgment (the argument is accepted and ignored). Blocked
+    drafts are reported and skipped while the rest are enabled.
     """
     from app.dependencies.group_auth import assert_group_membership
     from app.services.WhatsappClarificationService import (
-        open_questions,
-        question_acknowledged,
-        question_copy_text,
-        question_severity,
+        car_identity_line,
+        car_identity_missing,
     )
 
     ids = []
@@ -674,7 +675,6 @@ def enable_for_buyer(
         raise HTTPException(status_code=400, detail="Elige al menos un borrador")
 
     plans = []
-    needs_ack = False
     for folio_id in ids:
         doc = folioRepository.find_by_id(folio_id)
         if not doc:
@@ -685,28 +685,19 @@ def enable_for_buyer(
             plans.append({"folio_id": folio_id, "doc": doc, "status": "already_enabled"})
             continue
 
-        pending = open_questions(doc)
-        blockers = [
-            question_copy_text(q)
-            for q in pending
-            if question_severity(q) == "critical"
-        ]
-        if blockers:
+        missing = car_identity_missing(doc)
+        if missing:
             plans.append(
-                {"folio_id": folio_id, "doc": doc, "status": "blocked", "blocked_by": blockers}
+                {
+                    "folio_id": folio_id,
+                    "doc": doc,
+                    "status": "blocked",
+                    "blocked_by": [car_identity_line(missing)],
+                }
             )
             continue
-        to_ack = [q for q in pending if not question_acknowledged(q)]
-        needs_ack = needs_ack or bool(to_ack)
         plans.append({"folio_id": folio_id, "doc": doc, "status": "enabled"})
 
-    if needs_ack and not acknowledged:
-        raise HTTPException(
-            status_code=400,
-            detail="Confirma que entiendes las advertencias antes de habilitar",
-        )
-
-    now = _now()
     results = []
     for plan in plans:
         entry = {"folio_id": plan["folio_id"], "status": plan["status"]}
@@ -714,22 +705,6 @@ def enable_for_buyer(
             entry["blocked_by"] = plan["blocked_by"]
         elif plan["status"] == "enabled":
             doc = plan["doc"]
-            questions = []
-            changed = False
-            for question in doc.get("whatsapp_pending_questions") or []:
-                if (
-                    question.get("status") == "open"
-                    and question_severity(question) != "critical"
-                    and not question.get("acknowledged_at")
-                ):
-                    question = {**question, "acknowledged_at": now}
-                    changed = True
-                questions.append(question)
-            if changed:
-                folioRepository.edit(
-                    plan["folio_id"],
-                    {"whatsapp_pending_questions": questions, "updated_at": now},
-                )
             # The choice only matters for a draft that has offers to hide.
             visibility = {}
             if seller_offer_count(doc) > 0:
@@ -740,6 +715,96 @@ def enable_for_buyer(
             mark_customer_ready(plan["folio_id"], **visibility)
         results.append(entry)
     return {"results": results}
+
+
+def send_to_customer(
+    folio_id: str,
+    caller_uid: str,
+    *,
+    whatsapp_phone: str,
+    customer_name: Optional[str],
+    share_prices: Optional[bool],
+    share_codes: Optional[bool],
+    client_origin: Optional[str],
+) -> dict:
+    """Seller: enable a quote and its sibling quotes for the buyer and share one link.
+
+    The set is the anchor folio plus the other cars of the same sibling_uid
+    (anchor first). Any missing year, make or model refuses the whole set.
+    """
+    from app.dependencies.group_auth import assert_group_membership
+    from app.services.WhatsappClarificationService import (
+        car_identity_line,
+        car_identity_missing,
+    )
+
+    anchor = folioRepository.find_by_id(folio_id)
+    if not anchor:
+        raise HTTPException(status_code=404, detail="Folio not found")
+    anchor_origin = str(anchor.get("origin_group_id") or "")
+    assert_group_membership(caller_uid, anchor_origin)
+
+    typed_name = " ".join((customer_name or "").split())
+    if len(typed_name) > 80:
+        raise HTTPException(status_code=400, detail="El nombre es demasiado largo")
+
+    anchor_id = str(anchor.get("_id") or folio_id)
+    folios = [anchor]
+    sibling_uid = (anchor.get("sibling_uid") or "").strip()
+    if sibling_uid:
+        siblings = list_sibling_folios(sibling_uid)
+        if len(siblings) >= 2:
+            # Only this store's cars: a sibling moved to another store is not this link's to send.
+            folios += [
+                s
+                for s in siblings
+                if str(s.get("_id") or s.get("id")) != anchor_id
+                and str(s.get("origin_group_id") or "") == anchor_origin
+            ]
+    with_siblings = len(folios) > 1
+
+    for doc in folios:
+        missing = car_identity_missing(doc)
+        if not missing:
+            continue
+        vehicle = doc.get("vehicle") or {}
+        car = " ".join(
+            part for part in (str(vehicle.get("maker") or "").strip(), str(vehicle.get("model") or "").strip()) if part
+        )
+        detail = car_identity_line(missing, verb="enviar", car=(car or None) if with_siblings else None)
+        raise HTTPException(status_code=409, detail=detail)
+
+    digits = "".join(ch for ch in str(whatsapp_phone or "") if ch.isdigit())
+    if len(digits) != 10:
+        raise HTTPException(status_code=400, detail="Escribe los 10 dígitos del WhatsApp.")
+
+    ids = [anchor_id] + [str(d.get("_id") or d.get("id")) for d in folios[1:]]
+    # Raises 409 for a visibility change on an ordered quote, before any sibling is enabled.
+    _visibility_patch(anchor, share_prices, share_codes)
+    enable_for_buyer(ids, True, caller_uid, share_prices=share_prices, share_codes=share_codes)
+
+    stored = anchor.get("customer") or {}
+    customer: Dict[str, Any] = {**stored, "type": stored.get("type") or "guest", "phone": digits}
+    if typed_name and not stored.get("name"):
+        customer["name"] = typed_name
+
+    shared = share(
+        anchor_id,
+        customer=customer,
+        whatsapp_phone=digits,
+        client_origin=client_origin,
+        share_prices=share_prices,
+        share_codes=share_codes,
+    )
+    _append_activity_log(
+        anchor_id,
+        "sent_to_customer",
+        "Cotización enviada al cliente",
+        notify_guest=False,
+        by=caller_uid,
+        folio_ids=ids,
+    )
+    return {"folio_ids": ids, "share_url": shared["share_url"], "folio": shared["folio"]}
 
 
 def _filter_pieces_for_visibility(folio_doc: dict, key: str) -> dict:
@@ -928,9 +993,9 @@ def get_for_group(folio_id: str, group_id: str) -> dict:
 
     origin = str(doc.get("origin_group_id") or "")
     if origin == str(group_id):
-        merged = _merge_part_request_offers_into_folio(doc, group_id)
-        scoped = _scope_options_for_shop(merged, group_id)
-        return _hydrate(scoped)
+        hydrated = _origin_view(doc, group_id)
+        hydrated["linked_quotes"] = _linked_quotes(doc)
+        return hydrated
 
     shop = _participant_shop_entry(doc, group_id)
     if not shop:
@@ -939,7 +1004,140 @@ def get_for_group(folio_id: str, group_id: str) -> dict:
     scoped = _filter_pieces_for_visibility(doc, group_id)
     merged = _merge_part_request_offers_into_folio(scoped, group_id)
     scoped = _scope_options_for_shop(merged, group_id)
-    return _hydrate(scoped)
+    hydrated = _hydrate(scoped)
+    hydrated["linked_quotes"] = []
+    return hydrated
+
+
+def _origin_view(doc: dict, group_id: str) -> dict:
+    """A folio as its selling store sees it: own offers merged, other shops' bids hidden."""
+    merged = _merge_part_request_offers_into_folio(doc, group_id)
+    return _hydrate(_scope_options_for_shop(merged, group_id))
+
+
+def _linked_quotes(doc: dict) -> List[dict]:
+    """The other cars' quotes from the same customer request, same store only."""
+    sibling_uid = str(doc.get("sibling_uid") or "").strip()
+    if not sibling_uid:
+        return []
+    own_id = str(doc.get("_id"))
+    origin = str(doc.get("origin_group_id") or "")
+    linked = []
+    for sibling in folioRepository.find_by_sibling_uid(sibling_uid):
+        if str(sibling.get("_id")) == own_id:
+            continue
+        if str(sibling.get("origin_group_id") or "") != origin:
+            continue
+        hydrated = _origin_view(sibling, origin)
+        vehicle = hydrated.get("vehicle") or {}
+        linked.append(
+            {
+                "folio_id": str(sibling.get("_id")),
+                "vehicle_label": _public_vehicle_label(vehicle),
+                "vehicle": vehicle,
+                "pieces": hydrated.get("pieces") or [],
+            }
+        )
+    return linked
+
+
+def move_targets(folio_id: str, caller_uid: str) -> List[dict]:
+    """Stores the caller can create quotes in, other than the folio's current one."""
+    from app.dependencies.group_auth import assert_group_membership
+    from app.repositories import GroupRepository as groupRepository
+    from app.services import authz
+
+    doc = folioRepository.find_by_id(folio_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Folio not found")
+    current = str(doc.get("origin_group_id") or "")
+    assert_group_membership(caller_uid, current)
+    targets = []
+    for group in groupRepository.find_by_user(caller_uid):
+        group_id = str(group.get("_id"))
+        if group_id == current or not authz.can(caller_uid, group_id, "pos.create"):
+            continue
+        targets.append({"group_id": group_id, "name": group.get("name")})
+    return targets
+
+
+def move_to_store(folio_id: str, target_group_id: str, caller_uid: str) -> dict:
+    """Seller: move a quote that has not been sent to another of their stores."""
+    from app.dependencies.group_auth import assert_group_membership
+    from app.services import authz
+
+    doc = folioRepository.find_by_id(folio_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Folio not found")
+    origin_group_id = str(doc.get("origin_group_id") or "")
+    assert_group_membership(caller_uid, origin_group_id)
+    if not authz.can(caller_uid, origin_group_id, "pos.create"):
+        raise HTTPException(status_code=403, detail="No puedes mover esta cotización.")
+    # Part requests are what a send to a business in Red creates; they make the quote read as sent too,
+    # so this is checked first to say what actually happened.
+    if doc.get("part_request_ids"):
+        raise HTTPException(
+            status_code=409, detail="Ya pediste precios a otras tiendas; no se puede mover."
+        )
+
+    status = doc.get("status")
+    status = getattr(status, "value", status)
+    if customer_can_view(doc) or status != "draft":
+        raise HTTPException(
+            status_code=409, detail="Ya se la enviaste a tu cliente; no se puede mover."
+        )
+    if _has_ordered_pieces(doc):
+        raise HTTPException(
+            status_code=409, detail="Ya tiene piezas ordenadas; no se puede mover."
+        )
+    if _is_assigned_to_buyer(doc):
+        raise HTTPException(
+            status_code=409, detail="Este borrador ya está asignado a un negocio"
+        )
+    target = str(target_group_id or "")
+    entry = next((t for t in move_targets(folio_id, caller_uid) if t["group_id"] == target), None)
+    if not entry:
+        raise HTTPException(status_code=403, detail="No puedes mover la cotización a esa tienda.")
+
+    now = _now()
+    moved = folioRepository.move_origin_store(
+        folio_id,
+        from_group_id=origin_group_id,
+        to_group_id=target,
+        to_group_name=entry["name"],
+        now=now,
+    )
+    if not moved:
+        raise HTTPException(status_code=409, detail="La cotización cambió. Vuelve a intentarlo.")
+    _append_activity_log(
+        folio_id,
+        "moved_store",
+        f"Cotización movida a {entry['name']}",
+        notify_guest=False,
+        now=now,
+        **{"from": origin_group_id, "to": target, "by": caller_uid},
+    )
+    return get(folio_id)
+
+
+def store_switch_target(folio_id: str, caller_uid: str) -> Optional[dict]:
+    """The folio's store, when the caller works there and may view it; else None."""
+    from app.dependencies.group_auth import user_belongs_to_group
+    from app.repositories import GroupRepository as groupRepository
+    from app.services import authz
+
+    doc = folioRepository.find_by_id(folio_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Folio not found")
+    group_id = str(doc.get("origin_group_id") or "")
+    if not group_id:
+        return None
+    group = groupRepository.find_by_id(group_id)
+    if not group or not user_belongs_to_group(caller_uid, group_id):
+        return None
+    if not authz.can(caller_uid, group_id, "pos.view"):
+        return None
+    return {"_id": group_id, "name": group.get("name"), "type": group.get("type")}
 
 
 def get_redirect_info(folio_id: str) -> dict:
@@ -1604,17 +1802,27 @@ def _append_activity_log(
     *,
     piece_id: Optional[str] = None,
     shop_name: Optional[str] = None,
+    notify_guest: bool = True,
+    now: Optional[datetime] = None,
+    **extra: Any,
 ) -> None:
+    """Append an activity entry. Seller audit entries pass notify_guest=False so the
+    guest buyer's feed never turns them into notifications."""
+    stamp = now or _now()
     entry = {
         "id": uuid4().hex,
         "type": entry_type,
         "message": message,
         "piece_id": piece_id,
         "shop_name": shop_name,
-        "created_at": _now(),
-        "migrated": False,
+        "created_at": stamp,
+        "migrated": not notify_guest,
     }
-    folioRepository.push_activity_log(folio_id, entry, _now())
+    clash = sorted(set(extra) & set(entry))
+    if clash:
+        raise ValueError(f"extra fields collide with entry keys: {', '.join(clash)}")
+    entry.update(extra)
+    folioRepository.push_activity_log(folio_id, entry, stamp)
 
 
 def _migrate_guest_notifications(folio_id: str, uid: str, group_id: str) -> List[dict]:
@@ -1865,6 +2073,163 @@ def share(
     })
 
 
+def _validated_delivery(delivery: dict) -> dict:
+    """Validate delivery input and return the order fields it sets (mode, address, contact, pickup time)."""
+    mode = delivery.get("mode") or "tienda"
+    address = delivery.get("address")
+    contact = delivery.get("contact")
+    pickup_at = delivery.get("pickup_at")
+    if mode == "domicilio":
+        if not address or not (address.get("address") or "").strip():
+            raise HTTPException(status_code=400, detail="delivery_address is required for domicilio")
+        contact_name = (contact or {}).get("name") or ""
+        contact_phone = (contact or {}).get("phone") or ""
+        if not str(contact_name).strip() or not str(contact_phone).strip():
+            raise HTTPException(status_code=400, detail="delivery_contact is required for domicilio")
+    fields: Dict[str, Any] = {"delivery_mode": mode}
+    if mode == "domicilio":
+        fields["delivery_address"] = address
+        fields["delivery_contact"] = contact
+    if mode == "pickup" and pickup_at:
+        try:
+            parsed = datetime.fromisoformat(str(pickup_at).replace("Z", "+00:00"))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="pickup_at must be ISO 8601")
+        if parsed.tzinfo is None:
+            raise HTTPException(status_code=400, detail="pickup_at must be ISO 8601")
+        fields["pickup_at"] = parsed.astimezone(ZoneInfo('UTC'))
+    return fields
+
+
+def _build_piece_order(options: List[dict], option_index: int, delivery_fields: dict) -> dict:
+    """The embedded order dict for one chosen option, normalized through MostradorPieceOrder."""
+    from app.schemas.MostradorFolio import MostradorPieceOrder
+    chosen = options[option_index]
+    order = {
+        "option_index": option_index,
+        "shop_id": chosen.get("source_shop_id"),
+        "shop_name": chosen.get("source_shop_name"),
+        "status": "ordenada",
+        "ordered_at": _now(),
+        "order_doc_id": None,
+        **delivery_fields,
+    }
+    return MostradorPieceOrder(**order).model_dump()
+
+
+def order_pieces(
+    folio_id: str,
+    caller_uid: str,
+    *,
+    attempt_id: str,
+    picks: List[dict],
+    delivery: dict,
+    customer_name: Optional[str],
+) -> dict:
+    """Seller orders one chosen option per piece in a single atomic write.
+
+    attempt_id makes a retry safe: an attempt that already landed returns the folio
+    without writing again.
+    """
+    from app.dependencies.group_auth import assert_group_membership
+    from app.services.WhatsappClarificationService import (
+        car_identity_line,
+        car_identity_missing,
+    )
+
+    attempt_id = (attempt_id or "").strip()
+    if not attempt_id:
+        raise HTTPException(status_code=400, detail="attempt_id is required")
+    if not picks:
+        raise HTTPException(status_code=400, detail="picks are required")
+
+    doc = folioRepository.find_by_id(folio_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Folio not found")
+    assert_group_membership(caller_uid, str(doc.get("origin_group_id") or ""))
+    if attempt_id in (doc.get("order_attempts") or []):
+        return _hydrate(doc)
+
+    _require_seller_folio_editable(doc)
+
+    missing = car_identity_missing(doc)
+    if missing:
+        raise HTTPException(status_code=409, detail=car_identity_line(missing, verb="ordenar"))
+
+    pieces = {p.get("piece_id"): p for p in (doc.get("pieces") or [])}
+
+    def piece_name(piece: dict) -> str:
+        return (piece.get("name") or piece.get("tipoParteDescripcion") or "").strip()
+
+    picked_ids = {pick.get("piece_id") for pick in picks}
+    for piece in pieces.values():
+        if piece.get("order") or piece.get("status") in _DISCARDED_PIECE_STATUSES:
+            continue
+        if piece.get("piece_id") not in picked_ids:
+            raise HTTPException(status_code=400, detail=f"Elige la marca de {piece_name(piece)}.")
+
+    chosen_options: Dict[str, dict] = {}
+    for pick in picks:
+        piece_id = pick.get("piece_id")
+        piece = pieces.get(piece_id)
+        if piece is None:
+            raise HTTPException(status_code=400, detail="Piece not found")
+        if piece.get("order"):
+            raise HTTPException(status_code=409, detail=f"{piece_name(piece)} ya se ordenó. Revisa el pedido.")
+        options = piece.get("options") or []
+        index = pick.get("option_index")
+        if not isinstance(index, int) or index < 0 or index >= len(options):
+            raise HTTPException(status_code=400, detail="Invalid option_index")
+        if not _option_is_ready(options[index]):
+            raise HTTPException(status_code=400, detail="Esa opción no tiene marca y precio.")
+        chosen_options[piece_id] = options[index]
+
+    delivery_fields = _validated_delivery(delivery or {})
+    orders = {
+        pick["piece_id"]: _build_piece_order(pieces[pick["piece_id"]]["options"], pick["option_index"], delivery_fields)
+        for pick in picks
+    }
+
+    typed_name = " ".join((customer_name or "").split())
+    if len(typed_name) > 80:
+        raise HTTPException(status_code=400, detail="El nombre es demasiado largo")
+    stored_customer = doc.get("customer") or {}
+    customer_to_write = (
+        {**stored_customer, "name": typed_name} if typed_name and not stored_customer.get("name") else None
+    )
+    now = _now()
+    updated = folioRepository.set_piece_orders(
+        folio_id,
+        orders,
+        expected_updated_at=doc.get("updated_at"),
+        attempt_id=attempt_id,
+        customer=customer_to_write,
+        now=now,
+    )
+    if not updated:
+        reloaded = folioRepository.find_by_id(folio_id)
+        if reloaded and attempt_id in (reloaded.get("order_attempts") or []):
+            return _hydrate(reloaded)
+        raise HTTPException(status_code=409, detail="La cotización cambió. Vuelve a intentarlo.")
+
+    sync_assigned_folio(folio_id)
+    if any(not option.get("captured_by_buyer") for option in chosen_options.values()):
+        _ensure_mostrador_orders_materialized(folio_id)
+        sync_assigned_folio(folio_id)
+    _append_activity_log(
+        folio_id,
+        "order_batch",
+        "Pedido confirmado en mostrador",
+        notify_guest=False,
+        now=now,
+        attempt_id=attempt_id,
+        piece_ids=list(orders),
+        delivery_mode=delivery_fields["delivery_mode"],
+        by=caller_uid,
+    )
+    return _hydrate(folioRepository.find_by_id(folio_id))
+
+
 def order_piece(
     folio_id: str,
     piece_id: str,
@@ -1892,35 +2257,15 @@ def order_piece(
     if not _option_is_ready(chosen):
         raise HTTPException(status_code=400, detail="Option is not orderable (missing brand/price)")
 
-    mode = delivery_mode or "tienda"
-    if mode == "domicilio":
-        if not delivery_address or not (delivery_address.get("address") or "").strip():
-            raise HTTPException(status_code=400, detail="delivery_address is required for domicilio")
-        contact_name = (delivery_contact or {}).get("name") or ""
-        contact_phone = (delivery_contact or {}).get("phone") or ""
-        if not str(contact_name).strip() or not str(contact_phone).strip():
-            raise HTTPException(status_code=400, detail="delivery_contact is required for domicilio")
-
-    order = {
-        "option_index": option_index,
-        "delivery_mode": mode,
-        "shop_id": chosen.get("source_shop_id"),
-        "shop_name": chosen.get("source_shop_name"),
-        "status": "ordenada",
-        "ordered_at": _now(),
-        "order_doc_id": None,
-    }
-    if mode == "domicilio":
-        order["delivery_address"] = delivery_address
-        order["delivery_contact"] = delivery_contact
-    if mode == "pickup" and pickup_at:
-        try:
-            parsed = datetime.fromisoformat(str(pickup_at).replace("Z", "+00:00"))
-        except ValueError:
-            raise HTTPException(status_code=400, detail="pickup_at must be ISO 8601")
-        if parsed.tzinfo is None:
-            raise HTTPException(status_code=400, detail="pickup_at must be ISO 8601")
-        order["pickup_at"] = parsed.astimezone(ZoneInfo('UTC'))
+    extras = _validated_delivery(
+        {
+            "mode": delivery_mode,
+            "address": delivery_address,
+            "contact": delivery_contact,
+            "pickup_at": pickup_at,
+        }
+    )
+    order = _build_piece_order(options, option_index, extras)
     from app.schemas.MostradorFolio import MostradorPieceOrder
     normalized = MostradorPieceOrder(**order).model_dump()
     updated = folioRepository.set_piece_order(folio_id, piece_id, normalized, _now())

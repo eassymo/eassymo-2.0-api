@@ -161,6 +161,70 @@ def set_piece_order(id: str, piece_id: str, order: Optional[dict], updated_at) -
     )
 
 
+def set_piece_orders(
+    id: str,
+    orders: Dict[str, dict],
+    *,
+    expected_updated_at,
+    attempt_id: str,
+    customer: Optional[dict],
+    now,
+) -> Optional[dict]:
+    """Order several pieces in one write; None when the folio changed or the attempt already landed."""
+    sets: Dict[str, Any] = {"updated_at": now}
+    array_filters = []
+    for i, (piece_id, order) in enumerate(orders.items()):
+        sets[f"pieces.$[p{i}].order"] = order
+        array_filters.append({f"p{i}.piece_id": piece_id})
+    if customer is not None:
+        sets["customer"] = customer
+    return _col().find_one_and_update(
+        {
+            "_id": ObjectId(id),
+            "updated_at": expected_updated_at,
+            "order_attempts": {"$ne": attempt_id},
+        },
+        {
+            "$set": sets,
+            "$push": {"order_attempts": {"$each": [attempt_id], "$slice": -20}},
+        },
+        array_filters=array_filters,
+        return_document=ReturnDocument.AFTER,
+    )
+
+
+def move_origin_store(
+    id: str,
+    *,
+    from_group_id: str,
+    to_group_id: str,
+    to_group_name: str,
+    now,
+) -> Optional[dict]:
+    """Move a draft to another store, carrying its captured prices; None when it changed."""
+    return _col().find_one_and_update(
+        {
+            "_id": ObjectId(id),
+            "origin_group_id": from_group_id,
+            "status": "draft",
+            # An order that lands after the service's check keeps the quote where it is.
+            "pieces": {"$not": {"$elemMatch": {"order": {"$ne": None}}}},
+            # Part requests out to the network keep the quote where it is (missing, null and empty all pass).
+            "part_request_ids.0": {"$exists": False},
+        },
+        {
+            "$set": {
+                "origin_group_id": to_group_id,
+                "updated_at": now,
+                "pieces.$[].options.$[o].source_shop_id": to_group_id,
+                "pieces.$[].options.$[o].source_shop_name": to_group_name,
+            }
+        },
+        array_filters=[{"o.source_shop_id": from_group_id}],
+        return_document=ReturnDocument.AFTER,
+    )
+
+
 def push_activity_log(id: str, entry: dict, updated_at) -> Optional[dict]:
     return _col().find_one_and_update(
         {"_id": ObjectId(id)},

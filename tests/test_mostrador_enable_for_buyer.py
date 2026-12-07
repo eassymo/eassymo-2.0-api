@@ -30,18 +30,45 @@ def _draft(folio_id, questions=None, **extra):
 
 # ---- share readiness -------------------------------------------------------
 
-
-def test_acknowledged_warning_stops_blocking_the_buyer():
-    warning = _q("w", "warning", path="piece:p1.position")
-    assert clarify.folio_share_ready({"whatsapp_pending_questions": [warning]}) is False
-    warning["acknowledged_at"] = "2026-10-26T12:00:00Z"
-    assert clarify.folio_share_ready({"whatsapp_pending_questions": [warning]}) is True
+FULL_CAR = {"maker": "VW", "model": "Jetta", "year": "2015"}
 
 
-def test_critical_stays_blocking_even_with_an_acknowledgment_stamp():
-    critical = _q("c", "critical", path="vehicle.year", acknowledged_at="2026-10-26T12:00:00Z")
-    assert clarify.question_acknowledged(critical) is False
-    assert clarify.folio_share_ready({"whatsapp_pending_questions": [critical]}) is False
+def test_share_ready_ignores_warnings_and_info():
+    folio = {
+        "vehicle": FULL_CAR,
+        "whatsapp_pending_questions": [
+            _q("w", "warning", path="piece:p1.position"),
+            _q("i", "info"),
+        ],
+    }
+    assert clarify.folio_share_ready(folio) is True
+
+
+def test_share_ready_needs_year_maker_and_model():
+    assert clarify.folio_share_ready({"vehicle": FULL_CAR}) is True
+    assert clarify.folio_share_ready({"vehicle": {"maker": "VW", "model": "Jetta"}}) is False
+    assert clarify.folio_share_ready({}) is False
+
+
+def test_car_identity_missing_keeps_year_maker_model_order():
+    assert clarify.car_identity_missing({"vehicle": {}}) == ["year", "maker", "model"]
+    assert clarify.car_identity_missing({"vehicle": {"maker": " ", "model": "Jetta", "year": 2015}}) == ["maker"]
+    assert clarify.car_identity_missing({"vehicle": FULL_CAR}) == []
+
+
+def test_car_identity_line_joins_fields():
+    assert clarify.car_identity_line(["year", "model"]) == "Para enviar u ordenar, falta el año y el modelo del auto."
+    assert (
+        clarify.car_identity_line(["year", "maker", "model"])
+        == "Para enviar u ordenar, falta el año, la marca y el modelo del auto."
+    )
+
+
+def test_car_identity_line_names_the_car_when_given():
+    assert (
+        clarify.car_identity_line(["year"], verb="enviar", car="Nissan Tsuru")
+        == "Para enviar, falta el año del Nissan Tsuru."
+    )
 
 
 # ---- enable_for_buyer ------------------------------------------------------
@@ -59,7 +86,7 @@ def svc():
 
 def test_clean_draft_enables_without_acknowledgment(svc):
     service, repo, ready, member = svc
-    repo.find_by_id.return_value = _draft("a")
+    repo.find_by_id.return_value = _draft("a", vehicle=FULL_CAR)
 
     out = service.enable_for_buyer(["a"], acknowledged=False, caller_uid="seller")
 
@@ -69,71 +96,48 @@ def test_clean_draft_enables_without_acknowledgment(svc):
     repo.edit.assert_not_called()
 
 
-def test_warnings_require_the_acknowledgment_and_write_nothing_without_it(svc):
+def test_warning_without_ack_enables(svc):
     service, repo, ready, _ = svc
-    repo.find_by_id.side_effect = lambda fid: {
-        "a": _draft("a"),
-        "b": _draft("b", [_q("w", "warning", path="piece:p.position")]),
-    }[fid]
+    repo.find_by_id.return_value = _draft(
+        "f1", [_q("w", "warning", path="piece:p1.position"), _q("i", "info")], vehicle=FULL_CAR
+    )
 
-    with pytest.raises(HTTPException) as err:
-        service.enable_for_buyer(["a", "b"], acknowledged=False, caller_uid="seller")
+    result = service.enable_for_buyer(["f1"], False, "uid-1")
 
-    assert err.value.status_code == 400
-    ready.assert_not_called()
+    assert result["results"] == [{"folio_id": "f1", "status": "enabled"}]
+    ready.assert_called_once_with("f1")
     repo.edit.assert_not_called()
 
 
-def test_info_also_needs_the_acknowledgment(svc):
+def test_missing_year_blocks_with_line(svc):
     service, repo, ready, _ = svc
-    repo.find_by_id.return_value = _draft("a", [_q("i", "info")])
-    with pytest.raises(HTTPException) as err:
-        service.enable_for_buyer(["a"], acknowledged=False, caller_uid="seller")
-    assert err.value.status_code == 400
+    repo.find_by_id.return_value = _draft("f1", vehicle={"maker": "Volkswagen", "model": "Jetta"})
+
+    result = service.enable_for_buyer(["f1"], True, "uid-1")
+
+    assert result["results"][0]["status"] == "blocked"
+    assert result["results"][0]["blocked_by"] == ["Para enviar u ordenar, falta el año del auto."]
     ready.assert_not_called()
 
 
-def test_acknowledged_enable_stamps_each_open_question_then_marks_ready(svc):
-    service, repo, ready, _ = svc
-    answered = {**_q("old", "warning"), "status": "answered"}
-    repo.find_by_id.return_value = _draft(
-        "a", [_q("w", "warning", path="piece:p.position"), _q("i", "info"), answered]
-    )
-
-    out = service.enable_for_buyer(["a"], acknowledged=True, caller_uid="seller")
-
-    assert out["results"] == [{"folio_id": "a", "status": "enabled"}]
-    patch_doc = repo.edit.call_args.args[1]
-    stamped = {q["id"]: q for q in patch_doc["whatsapp_pending_questions"]}
-    assert stamped["w"]["acknowledged_at"] is not None
-    assert stamped["i"]["acknowledged_at"] is not None
-    assert "acknowledged_at" not in stamped["old"]
-    ready.assert_called_once_with("a")
-
-
-def test_critical_draft_is_skipped_and_reported_while_the_rest_enable(svc):
+def test_blocked_draft_is_skipped_while_the_rest_enable(svc):
     service, repo, ready, _ = svc
     repo.find_by_id.side_effect = lambda fid: {
-        "ok": _draft("ok", [_q("w", "warning", path="piece:p.position")]),
-        "bad": _draft("bad", [_q("c", "critical", path="vehicle.year"), _q("w2", "warning")]),
+        "ok": _draft("ok", vehicle=FULL_CAR),
+        "bad": _draft("bad", vehicle={"maker": "VW", "year": "2015"}),
     }[fid]
 
-    out = service.enable_for_buyer(["ok", "bad"], acknowledged=True, caller_uid="seller")
+    out = service.enable_for_buyer(["ok", "bad"], acknowledged=False, caller_uid="seller")
 
     assert out["results"] == [
         {"folio_id": "ok", "status": "enabled"},
-        {"folio_id": "bad", "status": "blocked", "blocked_by": ["copy c"]},
+        {
+            "folio_id": "bad",
+            "status": "blocked",
+            "blocked_by": ["Para enviar u ordenar, falta el modelo del auto."],
+        },
     ]
     ready.assert_called_once_with("ok")
-    assert [call.args[0] for call in repo.edit.call_args_list] == ["ok"]
-
-
-def test_blocked_draft_alone_does_not_demand_an_acknowledgment(svc):
-    service, repo, ready, _ = svc
-    repo.find_by_id.return_value = _draft("bad", [_q("c", "critical", path="vehicle.year")])
-    out = service.enable_for_buyer(["bad"], acknowledged=False, caller_uid="seller")
-    assert out["results"][0]["status"] == "blocked"
-    ready.assert_not_called()
 
 
 def test_already_enabled_draft_is_left_alone(svc):
@@ -147,7 +151,7 @@ def test_already_enabled_draft_is_left_alone(svc):
 
 def test_other_shop_cannot_enable_a_draft(svc):
     service, repo, ready, member = svc
-    repo.find_by_id.return_value = _draft("a")
+    repo.find_by_id.return_value = _draft("a", vehicle=FULL_CAR)
     member.side_effect = HTTPException(status_code=403, detail="nope")
     with pytest.raises(HTTPException) as err:
         service.enable_for_buyer(["a"], acknowledged=True, caller_uid="intruder")
@@ -168,7 +172,7 @@ def test_missing_folio_and_empty_selection_are_rejected(svc):
 
 def test_duplicate_ids_are_enabled_once(svc):
     service, repo, ready, _ = svc
-    repo.find_by_id.return_value = _draft("a")
+    repo.find_by_id.return_value = _draft("a", vehicle=FULL_CAR)
     service.enable_for_buyer(["a", "a", " a "], acknowledged=False, caller_uid="seller")
     ready.assert_called_once_with("a")
 

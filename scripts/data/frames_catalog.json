@@ -876,19 +876,51 @@
  },
  {
   "code": "V.N3.F2.S",
-  "name": "Compartir folio",
-  "description": "Compartir con el cliente o invitar a otra tienda",
+  "name": "Enviar al cliente",
+  "description": "Hoja para enviar la cotización al cliente o mandarla a un negocio en Red",
   "pov": "vendedor",
-  "route": "/pos",
+  "route": "/pos-v2",
   "sample": "folio",
-  "element": "Diálogo 'Compartir folio'",
-  "steps": "Abrir compartir",
+  "element": "Hoja 'Enviar al cliente'",
+  "steps": "Tocar 'Enviar al cliente'",
   "grants": [
    "pos.share"
   ],
   "status": "active",
   "notes": null,
   "sort_order": 49
+ },
+ {
+  "code": "V.N3.F2.O",
+  "name": "Confirmar pedido",
+  "description": "Ordenar todas las piezas con un deslizar",
+  "pov": "vendedor",
+  "route": "/pos-v2",
+  "sample": "folio",
+  "element": "Hoja 'Confirmar pedido'",
+  "steps": "Deslizar 'Desliza para ordenar'",
+  "grants": [
+   "pos.close_sale"
+  ],
+  "status": "active",
+  "notes": null,
+  "sort_order": 74
+ },
+ {
+  "code": "V.N3.F2.M",
+  "name": "Mover a otra tienda",
+  "description": "Mover a otra tienda",
+  "pov": "vendedor",
+  "route": "/pos-v2",
+  "sample": "folio",
+  "element": "Hoja 'Mover a otra tienda'",
+  "steps": "Tocar ⋮ 'Más opciones' → 'Mover a otra tienda'",
+  "grants": [
+   "pos.create"
+  ],
+  "status": "active",
+  "notes": null,
+  "sort_order": 75
  },
  {
   "code": "V.N3.F2.V",

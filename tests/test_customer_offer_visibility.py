@@ -218,8 +218,9 @@ def test_enable_for_buyer_stores_the_choice_only_on_drafts_with_offers():
     with patch("app.dependencies.group_auth.assert_group_membership"), patch(
         "app.services.MostradorFolioService.folioRepository"
     ) as repo, patch("app.services.MostradorFolioService.mark_customer_ready") as ready:
-        with_offers = {**_folio(), "_id": "a", "origin_group_id": "s", "whatsapp_pending_questions": []}
-        empty = {"_id": "b", "origin_group_id": "s", "status": "draft",
+        car = {"year": "2015", "maker": "Volkswagen", "model": "Jetta"}
+        with_offers = {**_folio(), "_id": "a", "origin_group_id": "s", "vehicle": car, "whatsapp_pending_questions": []}
+        empty = {"_id": "b", "origin_group_id": "s", "status": "draft", "vehicle": car,
                  "pieces": [{"piece_id": "p", "options": []}], "whatsapp_pending_questions": []}
         repo.find_by_id.side_effect = lambda fid: {"a": with_offers, "b": empty}[fid]
 

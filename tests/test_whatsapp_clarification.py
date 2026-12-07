@@ -1245,7 +1245,7 @@ def test_position_warning_only_when_the_part_requires_it():
     )
     questions = clarify.derive_pending_questions(folio, proposal, mysql_db=None)
     assert all(item["path"] != "piece:p1.position" for item in questions)
-    assert clarify.folio_share_ready({"whatsapp_pending_questions": questions}) is True
+    assert clarify.folio_share_ready({"vehicle": folio["vehicle"], "whatsapp_pending_questions": questions}) is True
 
 
 def test_off_catalog_position_unit_and_miss_are_info():
@@ -1284,7 +1284,7 @@ def test_off_catalog_position_unit_and_miss_are_info():
     assert by_path["piece:p2.catalog"]["severity"] == "info"
     assert "sensor de detonación" in by_path["piece:p2.catalog"]["copy_text"]
     assert "piece:p1.position" not in by_path
-    assert clarify.folio_share_ready({"whatsapp_pending_questions": questions}) is True
+    assert clarify.folio_share_ready({"vehicle": folio["vehicle"], "whatsapp_pending_questions": questions}) is True
 
 
 def test_alert_lines_keep_emoji_sentence_and_can_follow_a_url():
@@ -1320,6 +1320,7 @@ def test_alert_lines_keep_emoji_sentence_and_can_follow_a_url():
 
 def test_old_engine_question_does_not_block_sharing():
     folio = {
+        "vehicle": {"maker": "Nissan", "model": "Versa", "year": "2018"},
         "whatsapp_pending_questions": [
             {
                 "id": "q1",
@@ -1567,13 +1568,14 @@ def test_answering_vehicle_type_with_gibberish_is_not_applied():
     assert ok is False
 
 
-def test_vehicle_type_question_blocks_share_until_answered():
+def test_vehicle_type_warning_does_not_block_share():
     question = {
         "path": clarify.VEHICLE_TYPE_PATH,
         "status": "open",
         "severity": "warning",
     }
-    assert clarify.folio_share_ready({"whatsapp_pending_questions": [question]}) is False
+    folio = {"vehicle": {"maker": "Nissan", "model": "Versa", "year": "2018"}}
+    assert clarify.folio_share_ready({**folio, "whatsapp_pending_questions": [question]}) is True
 
 
 def _flush_after_versa_draft(
