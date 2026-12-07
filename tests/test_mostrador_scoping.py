@@ -525,6 +525,7 @@ def test_claim_owner_links_unclaimed_folio(monkeypatch):
         "customer": None,
     }
     monkeypatch.setattr(svc.folioRepository, "find_by_id", lambda fid: doc)
+    monkeypatch.setattr("app.dependencies.group_auth.user_belongs_to_group", lambda uid, gid: False)
     monkeypatch.setattr(
         svc,
         "_link_folio_to_customer",
@@ -1064,3 +1065,47 @@ def test_confirm_with_nothing_to_materialize_writes_nothing(monkeypatch):
 
     svc.confirm("fid", allow_when_assigned=True)
     assert writes == []
+
+
+def _stub_claim_collaborators(monkeypatch, user_doc):
+    from app.services import UserService as userService
+    from app.repositories import UserRepository as userRepository
+
+    doc = {"_id": "fid", "origin_group_id": "origin-1", "pieces": [], "customer": None}
+    monkeypatch.setattr(svc.folioRepository, "find_by_id", lambda fid: doc)
+    monkeypatch.setattr(svc.folioRepository, "edit", lambda fid, patch: doc)
+    monkeypatch.setattr(svc, "_propagate_customer_to_orders", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "sync_assigned_folio", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "_ensure_mostrador_orders_materialized", lambda *a, **k: None)
+    monkeypatch.setattr(svc, "_migrate_guest_notifications", lambda *a, **k: [])
+    monkeypatch.setattr(svc, "_other_sibling_docs", lambda d: [])
+    monkeypatch.setattr(svc, "_dispatch_notifications", lambda r: r)
+    monkeypatch.setattr(svc, "_hydrate", lambda d: d)
+    monkeypatch.setattr(userService, "get_user_with_groups", lambda uid: user_doc)
+    monkeypatch.setattr(userRepository, "find_one", lambda q: {"name": "T", "phone": "5"})
+    monkeypatch.setattr("app.dependencies.group_auth.user_belongs_to_group", lambda uid, gid: False)
+
+
+def test_claim_owner_result_is_json_safe_with_datetime_user_fields(monkeypatch):
+    import json
+    from datetime import datetime
+
+    user = {"uid": "uid-1", "pos_whatsapp_verified_at": datetime(2026, 12, 7, 10, 0, 0)}
+    _stub_claim_collaborators(monkeypatch, user)
+
+    result = svc.claim_owner("fid", "uid-1", "group-buyer", "Taller", "555")
+
+    json.dumps(result)
+    assert result["user"]["uid"] == "uid-1"
+
+
+def test_finish_claim_seller_result_is_json_safe_with_datetime_user_fields(monkeypatch):
+    import json
+    from datetime import datetime
+
+    user = {"uid": "uid-1", "pos_whatsapp_verified_at": datetime(2026, 12, 7, 10, 0, 0)}
+    _stub_claim_collaborators(monkeypatch, user)
+
+    result = svc.finish_claim("fid", "uid-1", "group-seller", "seller")
+
+    json.dumps(result)

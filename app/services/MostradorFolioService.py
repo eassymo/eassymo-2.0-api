@@ -1,3 +1,4 @@
+import copy
 import re
 from app.repositories import MostradorFolioRepository as folioRepository
 from app.services.CatalogLabelService import record_option_labels
@@ -521,7 +522,9 @@ def update_pieces(folio_id: str, pieces: List[dict]) -> dict:
     doc = folioRepository.find_by_id(folio_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Folio not found")
-    _require_seller_folio_editable(doc)
+    _require_seller_edit_allowed(doc)
+    pieces = _merge_hidden_options(doc, pieces)
+    _reject_sent_quote_changes(doc, pieces=pieces)
     _reject_new_pieces_when_ordered(doc, pieces)
     _reject_ordered_piece_option_changes(doc, pieces)
     # validate through schema by round-tripping the whole doc
@@ -547,8 +550,11 @@ def update(folio_id: str, patch: Dict[str, Any]) -> dict:
     doc = folioRepository.find_by_id(folio_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Folio not found")
+    if isinstance(patch.get("pieces"), list):
+        patch = {**patch, "pieces": _merge_hidden_options(doc, patch["pieces"])}
     if any(k in patch for k in ("pieces", "vehicle")):
-        _require_seller_folio_editable(doc)
+        _require_seller_edit_allowed(doc)
+        _reject_sent_quote_changes(doc, pieces=patch.get("pieces"), vehicle=patch.get("vehicle"))
     if "pieces" in patch:
         _reject_new_pieces_when_ordered(doc, patch["pieces"])
         _reject_ordered_piece_option_changes(doc, patch["pieces"])
@@ -817,6 +823,10 @@ def _filter_pieces_for_visibility(folio_doc: dict, key: str) -> dict:
     return {**folio_doc, "pieces": pieces}
 
 
+def _option_of_shop(option: dict, shop_key: str) -> bool:
+    return option.get("source_shop_id") == shop_key
+
+
 def _scope_options_for_shop(folio_doc: dict, shop_key: str) -> dict:
     """A participant shop only ever sees ITS OWN options — never other shops' bids."""
     pieces = []
@@ -825,7 +835,7 @@ def _scope_options_for_shop(folio_doc: dict, shop_key: str) -> dict:
             **p,
             "options": [
                 o for o in (p.get("options") or [])
-                if o.get("source_shop_id") == shop_key
+                if _option_of_shop(o, shop_key)
             ],
         })
     return {**folio_doc, "pieces": pieces}
@@ -1199,6 +1209,14 @@ def claim_owner(
             }
         raise HTTPException(status_code=409, detail="El folio ya tiene dueño")
 
+    from app.dependencies.group_auth import user_belongs_to_group
+
+    origin_group_id = str(doc.get("origin_group_id") or "")
+    if origin_group_id and (
+        str(group_id) == origin_group_id or user_belongs_to_group(uid, origin_group_id)
+    ):
+        raise HTTPException(status_code=409, detail="Esta cotización es de tu tienda.")
+
     result = _link_folio_to_customer(
         folio_id,
         doc,
@@ -1235,8 +1253,8 @@ def claim_guest(folio_id: str, guest_device_id: str) -> dict:
 
     guest_customer = {
         "type": "guest",
-        "name": None,
-        "phone": None,
+        "name": customer.get("name"),
+        "phone": customer.get("phone"),
         "user_uid": str(guest_device_id),
         "group_id": None,
     }
@@ -1908,6 +1926,14 @@ def _resolve_existing_group_id(uid: str, group_type: int) -> Optional[str]:
     return None
 
 
+def _claim_user(uid: str) -> Optional[dict]:
+    """User doc for a claim response, made JSON-safe (datetimes, ObjectIds)."""
+    from app.services import UserService as userService
+    from app.utils import TypeUtilities as typeUtilities
+    user = userService.get_user_with_groups(uid)
+    return typeUtilities.parse_json(user) if user is not None else None
+
+
 def _link_folio_to_customer(
     folio_id: str,
     doc: dict,
@@ -1945,12 +1971,11 @@ def _link_folio_to_customer(
                 group_id,
                 include_siblings=False,
             )
-    from app.services import UserService as userService
     return _dispatch_notifications({
         "folio": _hydrate(refreshed or updated),
         "group_id": group_id,
         "needs_group": False,
-        "user": userService.get_user_with_groups(uid),
+        "user": _claim_user(uid),
         "notifications": notifications,
     })
 
@@ -1972,7 +1997,6 @@ def finish_claim(
         raise HTTPException(status_code=404, detail="Folio not found")
 
     from app.repositories import UserRepository as userRepository
-    from app.services import UserService as userService
     user_doc = userRepository.find_one({"uid": uid}) or {}
     name = user_doc.get("name")
     phone = user_doc.get("phone")
@@ -1987,7 +2011,7 @@ def finish_claim(
         "folio": _hydrate(refreshed or doc),
         "group_id": group_id,
         "needs_group": False,
-        "user": userService.get_user_with_groups(uid),
+        "user": _claim_user(uid),
         "notifications": notifications,
     })
 
@@ -2014,7 +2038,11 @@ def share(
     share_token = doc.get("share_token") or uuid4().hex
     patch: Dict[str, Any] = {
         "share_token": share_token,
-        "status": FolioStatus.SHARED.value,
+        "status": (
+            doc["status"]
+            if str(doc.get("status") or "") in _SETTLED_STATUSES
+            else FolioStatus.SHARED.value
+        ),
         "updated_at": _now(),
         **_visibility_patch(doc, share_prices, share_codes),
     }
@@ -2355,8 +2383,6 @@ def claim_account(
     _ensure_platform_user(uid, name, phone)
     group_id = _resolve_existing_group_id(uid, _GROUP_TYPE_BUYER)
 
-    from app.services import UserService as userService
-
     if group_id:
         _require_not_claimed_by_other(doc, uid, group_id, allow_guest_reassign=True)
         return _link_folio_to_customer(
@@ -2382,7 +2408,7 @@ def claim_account(
         "folio": _hydrate(refreshed or updated),
         "group_id": None,
         "needs_group": True,
-        "user": userService.get_user_with_groups(uid),
+        "user": _claim_user(uid),
         "notifications": [],
     }
 
@@ -2408,8 +2434,6 @@ def create_taller_account(
     _ensure_platform_user(uid, name, phone)
     group_id = _resolve_existing_group_id(uid, _GROUP_TYPE_SELLER)
 
-    from app.services import UserService as userService
-
     if group_id:
         notifications = _migrate_guest_notifications(folio_id, uid, group_id)
         refreshed = folioRepository.find_by_id(folio_id)
@@ -2417,7 +2441,7 @@ def create_taller_account(
             "folio": _hydrate(refreshed or doc),
             "group_id": group_id,
             "needs_group": False,
-            "user": userService.get_user_with_groups(uid),
+            "user": _claim_user(uid),
             "notifications": notifications,
         })
 
@@ -2426,7 +2450,7 @@ def create_taller_account(
         "folio": _hydrate(refreshed or doc),
         "group_id": None,
         "needs_group": True,
-        "user": userService.get_user_with_groups(uid),
+        "user": _claim_user(uid),
         "notifications": [],
     }
 
@@ -2589,6 +2613,156 @@ def _copy_customer_to_open_siblings(doc: dict, customer: dict) -> None:
 
 def _require_seller_folio_editable(doc: dict) -> None:
     if _is_assigned_to_buyer(doc):
+        raise HTTPException(
+            status_code=403,
+            detail="Este folio ya fue asignado a un comprador y ya no puede editarse desde mostrador",
+        )
+
+
+_SENT_STATUSES = {"shared", "confirmed", "closed"}
+_SETTLED_STATUSES = {"confirmed", "closed"}
+_VEHICLE_KEYS = ("year", "maker", "model", "version", "engine")
+
+
+def _quote_sent(doc: dict) -> bool:
+    """The customer can already see this quote."""
+    customer = doc.get("customer") or {}
+    return bool(
+        doc.get("customer_ready") is True
+        or str(doc.get("status") or "") in _SENT_STATUSES
+        or customer.get("group_id")
+        or customer.get("user_uid")
+    )
+
+
+def _seller_origin(doc: dict) -> str:
+    return str(doc.get("origin_group_id") or "")
+
+
+def _seller_visible_options(piece: dict, origin: str) -> List[dict]:
+    """The options the seller screen shows: the origin store's own (see _scope_options_for_shop)."""
+    return [o for o in (piece.get("options") or []) if _option_of_shop(o, origin)]
+
+
+def _option_key(option: dict) -> tuple:
+    return tuple(
+        str(option.get(field) or "").strip().lower()
+        for field in ("source_shop_id", "brand", "code")
+    )
+
+
+def _merge_hidden_options(doc: dict, pieces: List[dict]) -> List[dict]:
+    """The seller screen never receives other shops' or untagged options; keep them on save."""
+    origin = _seller_origin(doc)
+    stored = {p.get("piece_id"): p for p in (doc.get("pieces") or []) if p.get("piece_id")}
+    merged = []
+    for piece in pieces:
+        old = stored.get(piece.get("piece_id")) if isinstance(piece, dict) else None
+        if old is None:
+            merged.append(piece)
+            continue
+        old_options = old.get("options") or []
+        incoming = piece.get("options") or []
+        if old.get("order"):
+            # order.option_index points into the stored list: keep it exactly, unless the
+            # seller changed what they see, which the ordered-piece check then refuses.
+            if _options_unchanged(
+                [o for o in old_options if _option_of_shop(o, origin)],
+                [o for o in incoming if isinstance(o, dict) and _option_of_shop(o, origin)],
+            ):
+                piece = {**piece, "options": copy.deepcopy(old_options)}
+            merged.append(piece)
+            continue
+        present = {_option_key(o) for o in incoming if isinstance(o, dict)}
+        hidden = [
+            copy.deepcopy(o)
+            for o in old_options
+            if not _option_of_shop(o, origin) and _option_key(o) not in present
+        ]
+        merged.append({**piece, "options": [*incoming, *hidden]} if hidden else piece)
+    return merged
+
+
+def _piece_priced(piece: dict, origin: Optional[str] = None) -> bool:
+    """A seller-visible option with a brand and a price (or a hidden price), or an order."""
+    if piece.get("order"):
+        return True
+    options = piece.get("options") or []
+    if origin is not None:
+        options = _seller_visible_options(piece, origin)
+    for option in options:
+        if not str(option.get("brand") or "").strip():
+            continue
+        if option.get("price_hidden") is True or option.get("price") is not None:
+            return True
+    return False
+
+
+def _vehicle_signature(vehicle: Any) -> tuple:
+    if vehicle is not None and not isinstance(vehicle, dict):
+        vehicle = vehicle.model_dump()
+    vehicle = vehicle or {}
+    return tuple(str(vehicle.get(key) or "").strip() for key in _VEHICLE_KEYS)
+
+
+def _normalized_piece(piece: dict) -> dict:
+    """The piece as update_pieces stores it, so schema defaults never look like a change."""
+    from pydantic import ValidationError
+    from app.schemas.MostradorFolio import MostradorPiece
+
+    try:
+        return MostradorPiece(**piece).model_dump(mode="json")
+    except ValidationError:
+        return piece
+
+
+def _seller_view(piece: dict, origin: str) -> dict:
+    return {**piece, "options": _seller_visible_options(piece, origin)}
+
+
+def _reject_sent_quote_changes(
+    doc: dict,
+    *,
+    pieces: Optional[List[dict]] = None,
+    vehicle: Optional[dict] = None,
+) -> None:
+    """After sending, the car and every priced piece are fixed; unpriced pieces stay editable."""
+    if not _quote_sent(doc):
+        return
+    if vehicle is not None and _vehicle_signature(vehicle) != _vehicle_signature(doc.get("vehicle")):
+        raise HTTPException(
+            status_code=403, detail="Ya se envió al cliente: no se puede cambiar el auto."
+        )
+    if pieces is None:
+        return
+    from app.schemas.MostradorFolio import MostradorPiece
+
+    # A malformed piece raises the schema error update_pieces would raise anyway.
+    validated = [MostradorPiece(**p).model_dump(mode="json") for p in pieces]
+    origin = _seller_origin(doc)
+    stored = {p.get("piece_id"): p for p in (doc.get("pieces") or [])}
+    incoming = {p["piece_id"]: p for p in validated}
+    if len(incoming) != len(validated) or set(incoming) - set(stored):
+        raise HTTPException(
+            status_code=403, detail="Ya se envió al cliente: no se pueden agregar piezas."
+        )
+    seen = HTTPException(
+        status_code=403,
+        detail="Ya se envió al cliente: no se puede cambiar lo que ya vio.",
+    )
+    if set(stored) - set(incoming):
+        raise seen
+    for piece_id, old in stored.items():
+        if _piece_priced(old, origin):
+            if _seller_view(_normalized_piece(old), origin) != _seller_view(
+                incoming[piece_id], origin
+            ):
+                raise seen
+
+
+def _require_seller_edit_allowed(doc: dict) -> None:
+    """The seller's edit path: only a quote sent to the network is fully read-only."""
+    if doc.get("part_request_ids"):
         raise HTTPException(
             status_code=403,
             detail="Este folio ya fue asignado a un comprador y ya no puede editarse desde mostrador",
