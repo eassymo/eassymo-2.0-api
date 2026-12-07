@@ -121,12 +121,34 @@ def question_acknowledged(question: dict) -> bool:
     return bool((question or {}).get("acknowledged_at"))
 
 
+CAR_IDENTITY_FIELDS = ("year", "maker", "model")
+CAR_IDENTITY_LABEL = {"year": "el año", "maker": "la marca", "model": "el modelo"}
+
+
+def car_identity_missing(folio: dict) -> List[str]:
+    """Year, make or model the folio's vehicle still lacks, in that order."""
+    vehicle = (folio or {}).get("vehicle") or {}
+    return [
+        field
+        for field in CAR_IDENTITY_FIELDS
+        if not str(vehicle.get(field) or "").strip()
+    ]
+
+
+def car_identity_line(
+    missing: List[str], *, verb: str = "enviar u ordenar", car: Optional[str] = None
+) -> str:
+    labels = [CAR_IDENTITY_LABEL[field] for field in missing]
+    if len(labels) > 1:
+        joined = ", ".join(labels[:-1]) + " y " + labels[-1]
+    else:
+        joined = "".join(labels)
+    return f"Para {verb}, falta {joined} del {car or 'auto'}."
+
+
 def folio_share_ready(folio: dict) -> bool:
-    return not any(
-        question_severity(question) in _BLOCKING_SEVERITIES
-        and not question_acknowledged(question)
-        for question in open_questions(folio)
-    )
+    """Only a missing year, make or model blocks; warnings never do."""
+    return not car_identity_missing(folio)
 
 
 def alert_lines(folio: dict) -> List[str]:

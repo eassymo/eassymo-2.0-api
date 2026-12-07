@@ -115,3 +115,21 @@ def test_customer_can_change_a_ready_whatsapp_draft_but_not_a_ready_counter_draf
     with pytest.raises(HTTPException) as exc:
         svc.folio_id_for_customer_change("counter")
     assert exc.value.status_code == 409
+
+
+def test_already_ready_folio_without_a_year_keeps_its_customer_link(monkeypatch):
+    import pytest
+    from fastapi import HTTPException
+    from app.services import MostradorFolioService as svc
+
+    vehicle = {"maker": "VW", "model": "Jetta"}
+    docs = {
+        "ready": {"_id": "fid-r", "status": "draft", "customer_ready": True, "vehicle": vehicle},
+        "hidden": {"_id": "fid-h", "status": "draft", "vehicle": vehicle},
+    }
+    monkeypatch.setattr(svc.folioRepository, "find_by_share_token", lambda token: docs[token])
+
+    assert svc.folio_id_by_share_token("ready") == "fid-r"
+    with pytest.raises(HTTPException) as exc:
+        svc.folio_id_by_share_token("hidden")
+    assert exc.value.status_code == 404

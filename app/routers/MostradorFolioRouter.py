@@ -643,8 +643,8 @@ def mark_customer_ready(folio_id: str, data: dict = Body(default={})):
 @mostradorRouter.post(
     "/enable-for-buyer",
     description=(
-        "Seller: enable one or more drafts for the buyer. Warnings and info need "
-        "acknowledged=true; critical questions block the draft."
+        "Seller: enable one or more drafts for the buyer. Only a missing year, "
+        "make or model blocks a draft; warnings never do."
     ),
 )
 def enable_for_buyer(request: Request, data: dict = Body(...)):
@@ -656,6 +656,94 @@ def enable_for_buyer(request: Request, data: dict = Body(...)):
             caller_uid,
             share_prices=data.get("share_prices"),
             share_codes=data.get("share_codes"),
+        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
+    except Exception as e:
+        return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
+
+
+@mostradorRouter.get(
+    "/{folio_id}/move-targets",
+    description="Seller: stores this quote can be moved to.",
+)
+def move_targets(folio_id: str, request: Request):
+    try:
+        caller_uid = require_authenticated_uid(request)
+        response = folioService.move_targets(folio_id, caller_uid)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
+    except Exception as e:
+        return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
+
+
+@mostradorRouter.post(
+    "/{folio_id}/move-store",
+    description="Seller: move a quote that has not been sent to another of their stores.",
+)
+def move_to_store(folio_id: str, request: Request, data: dict = Body(...)):
+    try:
+        caller_uid = require_authenticated_uid(request)
+        response = folioService.move_to_store(folio_id, str(data.get("group_id") or ""), caller_uid)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
+    except Exception as e:
+        return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
+
+
+@mostradorRouter.get(
+    "/{folio_id}/store-switch",
+    description="Seller: the quote's store when the caller works there, to switch to it silently.",
+)
+def store_switch(folio_id: str, request: Request):
+    try:
+        caller_uid = require_authenticated_uid(request)
+        group = folioService.store_switch_target(folio_id, caller_uid)
+        return JSONResponse(
+            status_code=status.HTTP_200_OK, content=get_successful_response({"group": group})
+        )
+    except Exception as e:
+        return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
+
+
+@mostradorRouter.post(
+    "/{folio_id}/send-to-customer",
+    description=(
+        "Seller: enable this quote and its sibling quotes for the buyer and share "
+        "one link, in a single call."
+    ),
+)
+def send_to_customer(folio_id: str, request: Request, data: dict = Body(...)):
+    try:
+        caller_uid = require_authenticated_uid(request)
+        response = folioService.send_to_customer(
+            folio_id,
+            caller_uid,
+            whatsapp_phone=data.get("whatsapp_phone"),
+            customer_name=data.get("customer_name"),
+            share_prices=data.get("share_prices"),
+            share_codes=data.get("share_codes"),
+            client_origin=folioService._client_origin_from_request(request),
+        )
+        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
+    except Exception as e:
+        return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
+
+
+@mostradorRouter.post(
+    "/{folio_id}/order-batch",
+    description=(
+        "Seller: order one chosen option per piece in a single atomic write. "
+        "attempt_id makes a retry safe."
+    ),
+)
+def order_batch(folio_id: str, request: Request, data: dict = Body(...)):
+    try:
+        caller_uid = require_authenticated_uid(request)
+        response = folioService.order_pieces(
+            folio_id,
+            caller_uid,
+            attempt_id=data.get("attempt_id"),
+            picks=data.get("picks") or [],
+            delivery=data.get("delivery") or {},
+            customer_name=data.get("customer_name"),
         )
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
