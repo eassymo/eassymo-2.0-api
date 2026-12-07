@@ -61,6 +61,10 @@ def find_drafts_with_open_questions(
         "status": "draft",
         "origin_group_id": origin_group_id,
         "whatsapp_pending_questions": {"$elemMatch": {"status": "open"}},
+        # A quote already shown to the customer is no longer the bot's to edit.
+        "customer_ready": {"$ne": True},
+        "customer.user_uid": {"$in": [None, ""]},
+        "customer.group_id": {"$in": [None, ""]},
     }
     if creator_uid:
         query["creator_user"] = creator_uid

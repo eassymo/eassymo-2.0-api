@@ -27,6 +27,7 @@ from app.schemas.WhatsappExtraction import (
     WhatsappExtractionProposal,
 )
 from app.services import MostradorFolioService as folio_service
+from app.services.MostradorFolioService import _quote_sent
 from app.services.LlmExtractionService import LlmExtractionService, LlmRateLimitError
 from app.services.WhatsappCatalogMapper import (
     VEHICLE_CORRECTED,
@@ -640,7 +641,7 @@ class WhatsappIntakeProcessorService:
                 "Este borrador pertenece a otro vendedor. Ábrelo en Eassymo POS."
             )
 
-        if self._enum_value(folio.get("status")) != "draft":
+        if self._enum_value(folio.get("status")) != "draft" or _quote_sent(folio):
             return False, (
                 "Este borrador ya fue compartido o confirmado y ya no se puede editar "
                 "por WhatsApp. Ábrelo en Eassymo POS."
@@ -1614,7 +1615,7 @@ class WhatsappIntakeProcessorService:
             return None
         if self._enum_value(folio.get("source")) != "whatsapp":
             return None
-        if self._enum_value(folio.get("status")) != "draft":
+        if self._enum_value(folio.get("status")) != "draft" or _quote_sent(folio):
             return None
         if self._proposal_matches_open_draft(proposal, folio):
             return folio

@@ -2907,3 +2907,36 @@ def test_flush_resend_of_open_draft_replies_with_existing_link(
         "Ya tienes este borrador" in text and f"whatsapp-draft/{token}" in text
         for text in sent
     )
+
+
+def _bare_processor():
+    from app.services.WhatsappIntakeProcessorService import WhatsappIntakeProcessorService
+
+    with patch("app.services.WhatsappIntakeProcessorService.WhatsappService"), patch(
+        "app.services.WhatsappIntakeProcessorService.LlmExtractionService"
+    ), patch("app.services.WhatsappIntakeProcessorService.WhatsappSellerIdentityService"):
+        return WhatsappIntakeProcessorService()
+
+
+def test_resume_refuses_a_draft_already_shown_to_the_customer():
+    # Old «Mostrar al cliente» leaves the quote visible but still in status draft.
+    folio = _resume_folio(customer_ready=True)
+    ok, reason = _bare_processor()._can_resume_folio(folio, group_id="g1", creator_uid="uid-1")
+    assert ok is False
+    assert "compartido o confirmado" in reason
+
+
+def test_resend_match_refuses_a_draft_already_shown_to_the_customer():
+    service = _bare_processor()
+    folio = _resume_folio(customer_ready=True)
+    with patch(
+        "app.services.WhatsappIntakeProcessorService.clarify.find_drafts_with_open_questions",
+        return_value=[],
+    ), patch.object(service, "_latest_share_token", return_value="tok"), patch.object(
+        service, "_load_folio_by_share_token", return_value=folio
+    ), patch.object(service, "_can_resume_folio", return_value=(True, None)), patch.object(
+        service, "_proposal_matches_open_draft", return_value=True
+    ):
+        assert service._find_resend_match_folio(
+            from_number="+5217779313704", proposal=MagicMock(), group_id="g1", creator_uid="uid-1"
+        ) is None
