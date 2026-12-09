@@ -2217,9 +2217,11 @@ def order_pieces(
     def piece_name(piece: dict) -> str:
         return (piece.get("name") or piece.get("tipoParteDescripcion") or "").strip()
 
+    reordered_ids = {piece_id for piece_id, piece in pieces.items() if _canceled_piece_reordered(folio_id, piece)}
     picked_ids = {pick.get("piece_id") for pick in picks}
     for piece in pieces.values():
-        if _has_live_order(piece) or piece.get("status") in _DISCARDED_PIECE_STATUSES:
+        if _has_live_order(piece) or piece.get("piece_id") in reordered_ids \
+                or piece.get("status") in _DISCARDED_PIECE_STATUSES:
             continue
         if piece.get("piece_id") not in picked_ids:
             raise HTTPException(status_code=400, detail=f"Elige la marca de {piece_name(piece)}.")
@@ -2230,7 +2232,7 @@ def order_pieces(
         piece = pieces.get(piece_id)
         if piece is None:
             raise HTTPException(status_code=400, detail="Piece not found")
-        if _has_live_order(piece):
+        if _has_live_order(piece) or piece_id in reordered_ids:
             raise HTTPException(status_code=409, detail=f"{piece_name(piece)} ya se ordenó. Revisa el pedido.")
         options = piece.get("options") or []
         index = pick.get("option_index")
@@ -2306,6 +2308,9 @@ def order_piece(
     target = next((p for p in (doc.get("pieces") or []) if p.get("piece_id") == piece_id), None)
     if target is None:
         raise HTTPException(status_code=404, detail="Piece not found")
+    if _canceled_piece_reordered(folio_id, target):
+        name = (target.get("name") or target.get("tipoParteDescripcion") or "").strip()
+        raise HTTPException(status_code=409, detail=f"{name} ya se ordenó. Revisa el pedido.")
     options = target.get("options") or []
     if option_index < 0 or option_index >= len(options):
         raise HTTPException(status_code=400, detail="Invalid option_index")
@@ -2864,6 +2869,22 @@ def _has_live_order(piece: dict) -> bool:
     return bool(order) and order.get("status") != "cancelada"
 
 
+def _canceled_piece_reordered(folio_id: str, piece: dict) -> bool:
+    """A canceled piece the buyer picked again through the generic selection: a live order hangs from one of its
+    projected offers, though the embed still reads «cancelada»."""
+    if (piece.get("order") or {}).get("status") != "cancelada":
+        return False
+    from app.repositories import OfferRepository as offerRepository
+    from app.repositories import OrderRepository as orderRepository
+    from app.schemas.Order import live_order_for_offer_query
+
+    projected = offerRepository.find(
+        {"origin": "mostrador", "mostrador_folio_id": folio_id, "mostrador_piece_id": piece.get("piece_id")},
+        {"_id": 1},
+    )
+    return any(orderRepository.find_one(live_order_for_offer_query(str(offer["_id"]))) for offer in projected)
+
+
 def _live_order_info(piece: Optional[dict]) -> dict:
     """The piece's order embed, or {} when it has none or it was canceled (the buyer projection ignores it)."""
     return (piece or {}).get("order") or {} if _has_live_order(piece or {}) else {}
@@ -3226,8 +3247,10 @@ def _sync_offers_for_piece(
 ) -> None:
     from app.repositories import PartRequestRepository as partRequestRepository
     from app.repositories import OfferRepository as offerRepository
+    from app.repositories import OrderRepository as orderRepository
     from app.schemas.PartRequest import PartRequestStatus
     from app.schemas.Offer import Offer, OfferStatus
+    from app.schemas.Order import live_order_for_offer_query
 
     piece_id = piece.get("piece_id")
     seller_group_id = _seller_group_for_piece(folio, piece) or ""
@@ -3248,8 +3271,12 @@ def _sync_offers_for_piece(
         status = offer.get("status")
         status_val = status.value if hasattr(status, "value") else status
         # only a canceled piece is back at its pre-order stage: its selected offer is rebuilt as Created.
-        # A selected offer with no embed (picked through the generic selection) still has a live order.
-        if status_val == OfferStatus.selected.value and (piece.get("order") or {}).get("status") != "cancelada":
+        # A selected offer with no embed (picked through the generic selection) still has a live order, and so
+        # does one the buyer picked again after the counter cancel, while the embed still reads «cancelada».
+        if status_val == OfferStatus.selected.value and (
+            (piece.get("order") or {}).get("status") != "cancelada"
+            or orderRepository.find_one(live_order_for_offer_query(str(offer["_id"])))
+        ):
             protected_keys.add(_offer_match_key(
                 offer.get("brand"), offer.get("code"), offer.get("group_id")))
             protected_ids.append(str(offer["_id"]))

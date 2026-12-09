@@ -7,6 +7,8 @@ import pytest
 from fastapi import HTTPException
 
 from app.repositories import MostradorFolioRepository as folio_repo
+from app.repositories import OfferRepository as offer_repo
+from app.repositories import OrderRepository as order_repo
 from app.schemas.Order import Order
 from app.services import MostradorFolioService as service
 from app.services import OrderService
@@ -168,6 +170,7 @@ def test_an_existing_selected_offer_is_demoted_when_the_piece_is_canceled(monkey
     monkeypatch.setattr(offer_repo, "insert", lambda d: inserted.append(d))
     edit = MagicMock()
     monkeypatch.setattr(pr_repo, "edit_part_request", edit)
+    monkeypatch.setattr(order_repo, "find_one", lambda q: None)  # its order was canceled: none is live
     piece = {**_piece("a", CANCELED), "options": [option]}
     service._sync_offers_for_piece("pr1", _folio(piece), piece, "u1", "f1")
     assert "_id" not in delete_many.call_args.args[0]  # the selected offer is not protected
@@ -229,3 +232,101 @@ def test_change_status_guard_uses_the_same_mostrador_rule_as_the_cancel():
     with pytest.raises(HTTPException) as exc:
         OrderService._assert_order_status_transition(order, "IN_PERSON_CANCELED", "store-uid")
     assert exc.value.status_code == 409
+
+
+LIVE_STATUSES = {"$nin": ["CANCELED", "IN_PERSON_CANCELED"]}
+
+
+def _live_orders_for(*offer_ids):
+    """Orders lookup that answers a live order only for the given offers, and only when asked for live ones."""
+    asked = []
+
+    def find_one(query):
+        asked.append(query)
+        ids = {str(i) for i in (query.get("offer._id") or {}).get("$in", [])}
+        live = query.get("status") == LIVE_STATUSES
+        return {"_id": "o9", "status": "WAITING_FOR_CONFIRMATION"} if live and ids & set(offer_ids) else None
+
+    return find_one, asked
+
+
+def test_a_reselected_offer_on_a_canceled_piece_stays_selected(monkeypatch):
+    # cancel at the counter, then the buyer picks the projected offer again through the generic selection
+    import app.repositories.PartRequestRepository as pr_repo
+    from bson import ObjectId
+    option = {"brand": "Bosch", "price": 100, "ready": True, "source_shop_id": "s1"}
+    selected_id = ObjectId()
+    selected = {"_id": selected_id, "status": "Selected", "brand": "Bosch", "code": None, "group_id": "s1"}
+    monkeypatch.setattr(offer_repo, "find", lambda *a, **k: [selected])
+    delete_many = MagicMock()
+    monkeypatch.setattr(offer_repo, "delete_many", delete_many)
+    inserted = []
+    monkeypatch.setattr(offer_repo, "insert", lambda d: inserted.append(d))
+    edit = MagicMock()
+    monkeypatch.setattr(pr_repo, "edit_part_request", edit)
+    find_one, _ = _live_orders_for(str(selected_id))
+    monkeypatch.setattr(order_repo, "find_one", find_one)
+    piece = {**_piece("a", CANCELED), "options": [option]}
+    service._sync_offers_for_piece("pr1", _folio(piece), piece, "u1", "f1")
+    assert delete_many.call_args.args[0]["_id"] == {"$nin": [selected_id]}
+    assert inserted == []
+    assert edit.call_args.args[1]["status"] == "Offer_selected"
+
+
+def _reordered_folio(monkeypatch):
+    from bson import ObjectId
+    projected_id = ObjectId()
+    doc = _folio(_piece("a", CANCELED), _piece("b"))
+    monkeypatch.setattr(folio_repo, "find_by_id", lambda fid: doc if fid == "f1" else None)
+    monkeypatch.setattr(offer_repo, "find", lambda filters, *a, **k: (
+        [{"_id": projected_id}] if filters.get("mostrador_piece_id") == "a" else []))
+    find_one, _ = _live_orders_for(str(projected_id))
+    monkeypatch.setattr(order_repo, "find_one", find_one)
+    set_piece_order, set_piece_orders = MagicMock(), MagicMock()
+    monkeypatch.setattr(folio_repo, "set_piece_order", set_piece_order)
+    monkeypatch.setattr(folio_repo, "set_piece_orders", set_piece_orders)
+    return set_piece_order, set_piece_orders
+
+
+def test_order_piece_refuses_a_canceled_piece_the_buyer_already_reordered(monkeypatch):
+    set_piece_order, _ = _reordered_folio(monkeypatch)
+    with pytest.raises(HTTPException) as exc:
+        service.order_piece("f1", "a", 0)
+    assert exc.value.status_code == 409 and exc.value.detail == "a ya se ordenó. Revisa el pedido."
+    set_piece_order.assert_not_called()
+
+
+def _order_pieces_deps(monkeypatch):
+    import app.dependencies.group_auth as group_auth
+    import app.services.WhatsappClarificationService as clarification
+    monkeypatch.setattr(group_auth, "assert_group_membership", lambda *a: None)
+    monkeypatch.setattr(clarification, "car_identity_missing", lambda d: [])
+
+
+def test_order_pieces_refuses_a_canceled_piece_the_buyer_already_reordered(monkeypatch):
+    _, set_piece_orders = _reordered_folio(monkeypatch)
+    _order_pieces_deps(monkeypatch)
+    with pytest.raises(HTTPException) as exc:
+        service.order_pieces("f1", "u1", attempt_id="t1",
+                             picks=[{"piece_id": "a", "option_index": 0}, {"piece_id": "b", "option_index": 0}],
+                             delivery={}, customer_name=None)
+    assert exc.value.status_code == 409 and exc.value.detail == "a ya se ordenó. Revisa el pedido."
+    set_piece_orders.assert_not_called()
+
+
+def test_order_pieces_does_not_ask_for_a_canceled_piece_the_buyer_already_reordered(monkeypatch):
+    _reordered_folio(monkeypatch)
+    _order_pieces_deps(monkeypatch)
+    # only piece b is picked: a is already ordered by the buyer, so it is not "missing a brand"
+    with pytest.raises(HTTPException) as exc:
+        service.order_pieces("f1", "u1", attempt_id="t1", picks=[{"piece_id": "b", "option_index": 9}],
+                             delivery={}, customer_name=None)
+    assert exc.value.detail == "Invalid option_index"
+
+
+def test_offer_service_live_order_ignores_counter_canceled_orders(monkeypatch):
+    from app.services import OfferService
+    find_one, asked = _live_orders_for("64b000000000000000000001")
+    monkeypatch.setattr(order_repo, "find_one", find_one)
+    assert OfferService._live_order_for_offer("64b000000000000000000001")["_id"] == "o9"
+    assert asked[0]["status"] == LIVE_STATUSES

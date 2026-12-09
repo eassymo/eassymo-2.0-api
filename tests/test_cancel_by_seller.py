@@ -1,4 +1,4 @@
-"""cancel_by_seller: the selling store backs out of an order that is has not been delivered."""
+"""cancel_by_seller: the selling store backs out of an order that has not been delivered."""
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 

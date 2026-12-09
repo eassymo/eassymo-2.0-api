@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
 from app.config import database
+from app.schemas.Order import live_order_status_filter
 from bson import ObjectId
 
 
@@ -197,7 +198,7 @@ def edit(id: ObjectId, new_data, *, unless_canceled: bool = False):
     # built from an older read must never write back (and erase) a newer attempt.
     new_data = {k: v for k, v in new_data.items() if k != "delivery_failures"}
     # unless_canceled: a save built from an older read must not bring a canceled order back.
-    query = {"_id": id, "status": {"$ne": "CANCELED"}} if unless_canceled else {"_id": id}
+    query = {"_id": id, "status": live_order_status_filter()} if unless_canceled else {"_id": id}
     return database.db["Orders"].find_one_and_update(
         query,
         {"$set": new_data},

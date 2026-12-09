@@ -111,7 +111,7 @@ def _assert_order_status_transition(
     current = order.status
     if not isinstance(current, OrderStatus):
         current = OrderStatus(current)
-    if current == OrderStatus.CANCELED:
+    if current in (OrderStatus.CANCELED, OrderStatus.IN_PERSON_CANCELED):
         raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
 
     if new_enum == OrderStatus.WAITING_FOR_CUSTOMER_PICKUP:

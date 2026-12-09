@@ -213,3 +213,17 @@ class Order(BaseModel):
 def is_mostrador_order(origin: Optional[str], mostrador_folio_id: Optional[str]) -> bool:
     """The one rule for a counter (mostrador) order: it says so, or it hangs from a mostrador folio."""
     return origin == "mostrador" or bool(mostrador_folio_id)
+
+
+CANCELED_ORDER_STATUSES = ("CANCELED", "IN_PERSON_CANCELED")
+
+
+def live_order_status_filter() -> dict:
+    """The one rule for a live order: it was not canceled, online or at the counter."""
+    return {"$nin": list(CANCELED_ORDER_STATUSES)}
+
+
+def live_order_for_offer_query(offer_id: str) -> dict:
+    """Finds the live order placed on this offer; orders keep the offer id as a string (older ones as an ObjectId)."""
+    ids: list = [offer_id] + ([ObjectId(offer_id)] if ObjectId.is_valid(offer_id) else [])
+    return {"offer._id": {"$in": ids}, "status": live_order_status_filter()}

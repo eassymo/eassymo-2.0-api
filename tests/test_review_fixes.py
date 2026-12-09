@@ -44,8 +44,57 @@ def test_edit_unless_canceled_filters_on_status():
     with patch.object(repo.database, "db", fake):
         repo.edit(OID, {"status": "CONFIRMED"}, unless_canceled=True)
         repo.edit(OID, {"status": "CONFIRMED"})
-    assert coll.find_one_and_update.call_args_list[0].args[0] == {"_id": OID, "status": {"$ne": "CANCELED"}}
+    assert coll.find_one_and_update.call_args_list[0].args[0] == {
+        "_id": OID, "status": {"$nin": ["CANCELED", "IN_PERSON_CANCELED"]}}
     assert coll.find_one_and_update.call_args_list[1].args[0] == {"_id": OID}
+
+
+def test_a_counter_canceled_order_cannot_move_again():
+    doc = {**_doc(status="IN_PERSON_CANCELED"), "origin": "mostrador"}
+    with patch.object(OrderService.orderRepository, "find_by_id", return_value=[doc]), \
+         patch.object(OrderService, "_user_uid_in_group", return_value=True), \
+         patch.object(OrderService.orderRepository, "edit") as edit:
+        with pytest.raises(HTTPException) as exc:
+            OrderService.change_order_status(str(OID), "IN_PERSON_COMPLETED", None, None, None,
+                                             requesting_user_uid="seller-uid")
+    assert exc.value.status_code == 409 and exc.value.detail == "Esta orden ya fue cancelada."
+    edit.assert_not_called()
+
+
+class _OrdersWhereTheCancelLands:
+    """Orders collection: the read sees IN_PERSON_PENDING, then the counter cancel lands before the save."""
+
+    def __init__(self, doc):
+        self.doc = doc
+
+    def read(self, _id):
+        snapshot = dict(self.doc)
+        self.doc["status"] = "IN_PERSON_CANCELED"
+        return [snapshot]
+
+    def find_one_and_update(self, query, update, return_document=True):
+        status = query.get("status")
+        if isinstance(status, dict) and (
+            status.get("$ne") == self.doc["status"] or self.doc["status"] in status.get("$nin", [])
+        ):
+            return None
+        self.doc.update(update["$set"])
+        return self.doc
+
+
+def test_a_change_status_save_that_races_a_counter_cancel_does_not_bring_it_back():
+    orders = _OrdersWhereTheCancelLands({**_doc(status="IN_PERSON_PENDING"), "origin": "mostrador"})
+    fake_db = MagicMock(__getitem__=lambda self, n: orders)
+    with patch.object(OrderService.orderRepository, "find_by_id", side_effect=orders.read), \
+         patch.object(OrderService, "_user_uid_in_group", return_value=True), \
+         patch.object(repo.database, "db", fake_db), \
+         patch("app.services.notification_fanout.fanout_order_status_change") as fanout:
+        with pytest.raises(HTTPException) as exc:
+            OrderService.change_order_status(str(OID), "IN_PERSON_COMPLETED", None, None, None,
+                                             requesting_user_uid="seller-uid")
+    assert exc.value.status_code == 409 and exc.value.detail == "Esta orden ya fue cancelada."
+    assert orders.doc["status"] == "IN_PERSON_CANCELED"
+    fanout.assert_not_called()
 
 
 def test_clear_request_cancellation_updates_every_order_of_the_request():

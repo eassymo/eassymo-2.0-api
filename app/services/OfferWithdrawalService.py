@@ -13,6 +13,7 @@ from app.repositories import OfferArchiveRepository as offerArchiveRepository
 from app.repositories import OfferRepository as offerRepository
 from app.repositories import OrderRepository as orderRepository
 from app.schemas.Offer import Offer, OfferStatus
+from app.schemas.Order import live_order_for_offer_query
 from app.services import PickupCodeService
 
 WITHDRAWABLE = frozenset({OfferStatus.pending_changes.value, OfferStatus.created.value})
@@ -46,10 +47,7 @@ def _status(doc: Dict[str, Any]) -> str:
 
 
 def _has_live_order(offer_id: str) -> bool:
-    ids = [offer_id]
-    if ObjectId.is_valid(offer_id):
-        ids.append(ObjectId(offer_id))
-    return orderRepository.find_one({"offer._id": {"$in": ids}, "status": {"$ne": "CANCELED"}}) is not None
+    return orderRepository.find_one(live_order_for_offer_query(offer_id)) is not None
 
 
 def withdraw(offer_id: str, uid: str, group_id: str) -> Dict[str, Any]:

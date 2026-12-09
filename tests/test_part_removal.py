@@ -171,7 +171,7 @@ def test_canceled_order_does_not_block(env):
     svc.remove(PR_ID, "u1", BUYER)
 
     query = env["orders"].find_one.call_args.args[0]
-    assert query["status"] == {"$ne": "CANCELED"}
+    assert query["status"] == {"$nin": ["CANCELED", "IN_PERSON_CANCELED"]}
     env["archive"].upsert.assert_called_once()
 
 

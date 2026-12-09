@@ -17,7 +17,7 @@ from uuid import uuid4
 from app.schemas.Offer import OfferStatus, OfferType
 from app.repositories import OrderRepository as orderRepository
 from app.repositories import CallCenterConnectionRepository as callCenterConnectionRepository
-from app.schemas.Order import Order, OrderStatus
+from app.schemas.Order import Order, OrderStatus, live_order_for_offer_query, live_order_status_filter
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from typing import List, Optional, Dict
@@ -478,14 +478,13 @@ def find_offer_by_id(offer_uid: str):
 
 
 def _live_order_for_offer(offer_id: str) -> dict | None:
-    """The order (not canceled) placed on this offer; orders keep the offer id as a string."""
-    ids = [offer_id] + ([ObjectId(offer_id)] if ObjectId.is_valid(offer_id) else [])
-    return orderRepository.find_one({"offer._id": {"$in": ids}, "status": {"$ne": "CANCELED"}})
+    """The live order placed on this offer."""
+    return orderRepository.find_one(live_order_for_offer_query(offer_id))
 
 
 def _find_existing_order_for_selection(request_id: str) -> dict | None:
     # A canceled order (the store backed out, online or at the counter) leaves the request free to choose another offer.
-    not_canceled = {"$nin": ["CANCELED", "IN_PERSON_CANCELED"]}
+    not_canceled = live_order_status_filter()
     for query in (
         {"part_request._id": request_id, "status": not_canceled},
         {"part_request.id": request_id, "status": not_canceled},
