@@ -40,7 +40,7 @@ def env():
     mocks = {n: p.start() for n, p in fans.items()}
     store = {"doc": _doc()}
 
-    def edit(_id, data):
+    def edit(_id, data, **kw):
         saved.clear()
         saved.update(data)
         store["doc"] = {**data, "_id": _id}
@@ -220,3 +220,25 @@ def test_route_account_rider_confirms_with_the_code(api):
     res = client.post("/delivery/confirm-pickup", json={"order_id": str(OID), "code": code})
     assert res.status_code == 200
     assert res.json()["body"]["status"] == "DISPATCHED"
+
+
+def test_pickup_confirmation_after_a_cancel_is_a_409_and_keeps_the_code(env):
+    code = _with_code(env)
+    with patch.object(svc.orderRepository, "edit", return_value=None) as edit:
+        with pytest.raises(HTTPException) as err:
+            svc.confirm_pickup(str(OID), guest_token=TOKEN, code=code)
+    assert edit.call_args.kwargs.get("unless_canceled") is True
+    assert err.value.status_code == 409
+    assert err.value.detail == "Esta orden ya fue cancelada."
+    assert env.repo.find(str(OID)) is not None
+    env.fan["fanout_order_status_change"].assert_not_called()
+
+
+def test_linking_skips_an_order_canceled_meanwhile():
+    eligible = {"eligible_orders": [{"_id": str(OID)}], "has_any_eligible_order": True}
+    with patch.object(svc, "get_invite_eligibility", return_value=eligible), \
+         patch.object(svc.orderRepository, "find_one", return_value=_doc()), \
+         patch.object(svc.orderRepository, "edit", return_value=None) as edit:
+        result = svc.link_authenticated_delivery_person("tok", "rider-1")
+    assert edit.call_args.kwargs.get("unless_canceled") is True
+    assert result == {"linked_orders": []}

@@ -46,7 +46,7 @@ def test_store_hears_title_and_body(sent):
     assert n["type"] == "ORDER_CANCELED_BY_BUYER" and n["side"] == "sell"
     assert n["title"] == "Taller Mecánico Hernández canceló su pedido"
     assert n["body"] == "Balatas delanteras: ya la compró en otro lado."
-    assert n["navigateToUrl"].endswith("order-1?currentRole=2") or "order-1" in n["navigateToUrl"]
+    assert n["navigateToUrl"] == "/order-management-v3/order-1?currentRole=2"
     assert not n.get("decision_key")
 
 

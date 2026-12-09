@@ -238,3 +238,17 @@ def test_a_failing_side_effect_never_fails_the_cancel(env):
     fake.resolve.side_effect = RuntimeError("db")
     assert _go()["status"] == "CANCELED"
     assert fake.fanout.called
+
+
+def test_repository_filter_only_matches_unassigned_orders_in_an_allowed_status():
+    from bson import ObjectId
+    from app.repositories import OrderRepository
+
+    oid = ObjectId()
+    allowed = ["CONFIRMED", "READY_TO_BE_DISPATCHED"]
+    collection = MagicMock()
+    with patch.object(OrderRepository.database, "db", {"Orders": collection}):
+        OrderRepository.cancel_if_status_unassigned(oid, allowed, {"status": "CANCELED", "delivery_failures": []})
+    query, update = collection.find_one_and_update.call_args.args
+    assert query == {"_id": oid, "status": {"$in": allowed}, "delivery_assignment": None}
+    assert update == {"$set": {"status": "CANCELED"}}

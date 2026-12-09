@@ -491,14 +491,6 @@ def assign_delivery(
             group_id=offer_group_id,
         )
 
-        if assignment_type == "guest" and guest_phone and guest_name and assignment.guest_token:
-            invite_url = f"https://eassymo.mx/delivery-invite/{assignment.guest_token}"
-            WhatsappService().send_delivery_invite(
-                guest_phone=guest_phone,
-                guest_name=guest_name,
-                invite_url=invite_url,
-            )
-
         order.delivery_assignment = assignment
 
         preparing = order.status == OrderStatus.CONFIRMED
@@ -514,8 +506,19 @@ def assign_delivery(
         order_data = order.toJson()
         order_data.pop("_id", None)
 
-        updated_doc = orderRepository.edit(oid, order_data)
+        updated_doc = orderRepository.edit(oid, order_data, unless_canceled=True)
+        if updated_doc is None:
+            # the buyer canceled between our read and this save: no rider is invited or alerted
+            raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
         result = Order(**updated_doc).toJson()
+
+        if assignment_type == "guest" and guest_phone and guest_name and assignment.guest_token:
+            invite_url = f"https://eassymo.mx/delivery-invite/{assignment.guest_token}"
+            WhatsappService().send_delivery_invite(
+                guest_phone=guest_phone,
+                guest_name=guest_name,
+                invite_url=invite_url,
+            )
 
         new_assignment = result.get("delivery_assignment")
         if not _same_rider(previous_assignment, new_assignment):
@@ -546,7 +549,9 @@ def change_delivery_time(order_id: str | ObjectId, new_delivery_time: datetime, 
 
             order_data.pop("_id")
 
-            edited_order = orderRepository.edit(order_id, order_data)
+            edited_order = orderRepository.edit(order_id, order_data, unless_canceled=True)
+            if edited_order is None:
+                raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
 
             result = Order(**edited_order).toJson()
 
@@ -561,6 +566,8 @@ def change_delivery_time(order_id: str | ObjectId, new_delivery_time: datetime, 
                 )
 
             return result
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f'Error while changing order delivery time {e}')
