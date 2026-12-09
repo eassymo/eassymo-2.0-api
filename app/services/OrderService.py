@@ -491,6 +491,14 @@ def assign_delivery(
             group_id=offer_group_id,
         )
 
+        if assignment_type == "guest" and guest_phone and guest_name and assignment.guest_token:
+            invite_url = f"https://eassymo.mx/delivery-invite/{assignment.guest_token}"
+            WhatsappService().send_delivery_invite(
+                guest_phone=guest_phone,
+                guest_name=guest_name,
+                invite_url=invite_url,
+            )
+
         order.delivery_assignment = assignment
 
         preparing = order.status == OrderStatus.CONFIRMED
@@ -508,17 +516,9 @@ def assign_delivery(
 
         updated_doc = orderRepository.edit(oid, order_data, unless_canceled=True)
         if updated_doc is None:
-            # the buyer canceled between our read and this save: no rider is invited or alerted
+            # the buyer canceled between our read and this save: no rider alert goes out
             raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
         result = Order(**updated_doc).toJson()
-
-        if assignment_type == "guest" and guest_phone and guest_name and assignment.guest_token:
-            invite_url = f"https://eassymo.mx/delivery-invite/{assignment.guest_token}"
-            WhatsappService().send_delivery_invite(
-                guest_phone=guest_phone,
-                guest_name=guest_name,
-                invite_url=invite_url,
-            )
 
         new_assignment = result.get("delivery_assignment")
         if not _same_rider(previous_assignment, new_assignment):

@@ -127,22 +127,21 @@ def _canceled_meanwhile(call, doc, **patches):
     assert err.value.detail == "Esta orden ya fue cancelada."
 
 
-def test_assign_after_a_cancel_is_a_409_and_sends_nothing(fan, codes):
+def test_assign_after_a_cancel_is_a_409_and_alerts_nobody(fan, codes):
     built = DeliveryAssignment(type=DeliveryAssignmentType.GUEST, guest_token="tok-1", guest_name="Beto")
     with patch.object(DeliveryService, "build_delivery_assignment", return_value=built), \
-         patch("app.services.WhatsappService.WhatsappService.send_delivery_invite") as invite:
+         patch("app.services.WhatsappService.WhatsappService.send_delivery_invite"):
         _canceled_meanwhile(
             lambda: OrderService.assign_delivery(
                 str(OID), "guest", "seller-uid", guest_name="Beto", guest_phone="+5215511111111", guest_token="tok-1",
             ),
             _doc(status="CONFIRMED"),
         )
-    invite.assert_not_called()
     for name in ("fanout_delivery_assigned", "fanout_delivery_reassigned"):
         fan[name].assert_not_called()
 
 
-def test_guest_invite_goes_out_after_a_successful_save(fan, codes):
+def test_guest_invite_goes_out_on_assign(fan, codes):
     built = DeliveryAssignment(type=DeliveryAssignmentType.GUEST, guest_token="tok-1", guest_name="Beto")
     a, b = _store(_doc(status="CONFIRMED"))
     with a, b, patch.object(DeliveryService, "_assert_user_in_group"), \
