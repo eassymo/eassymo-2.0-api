@@ -7,15 +7,18 @@ from app.schemas.VehiculoPartesSearch import HistoricoBusquedaInput, SearchParte
 from app.services import BrandService as brandService
 from app.services import GuaranteeService as guaranteeService
 from app.services import MostradorFolioService as folioService
+from app.services import NotificationService
 from app.services import UploadPictureService as uploadPictureService
 from app.services import WhatsappFolioThreadService as whatsappThreadService
 from app.services.VehiculoPartesService import search_partes_paginator
 from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_response
 from app.dependencies.group_auth import assert_group_membership, require_authenticated_uid
 from app.utils.firebase_admin import verify_firebase_token
+import logging
 from typing import Annotated, List, Optional
 
 mostradorRouter = APIRouter(prefix="/mostrador", tags=["Mostrador"])
+logger = logging.getLogger(__name__)
 
 
 def _err_status(e: Exception) -> int:
@@ -489,10 +492,23 @@ async def tube_upload_photos(
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
+def _close_review_action(request: Request, folio_id: str, group_id: Optional[str]) -> None:
+    """Opening a list, from the notice or anywhere else, settles its «Revisar» in the opener's inbox."""
+    user = getattr(request.state, "user", None) or {}
+    uid = user.get("uid") if isinstance(user, dict) else None
+    if not uid or not group_id:
+        return
+    try:
+        NotificationService.resolve_decisions_for_owner(f"folio:{folio_id}:open", owner=uid, owner_group=group_id)
+    except Exception:
+        logger.exception("closing the review action of folio %s failed", folio_id)
+
+
 @mostradorRouter.get("/{folio_id}/for-group", description="Invited Eassymo group: visibility-scoped folio view")
-def get_for_group(folio_id: str, groupselected: str = Header(None)):
+def get_for_group(folio_id: str, request: Request, groupselected: str = Header(None)):
     try:
         response = folioService.get_for_group(folio_id, groupselected)
+        _close_review_action(request, folio_id, groupselected)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
@@ -526,9 +542,10 @@ def claim_owner(folio_id: str, request: Request, groupselected: str = Header(Non
 
 
 @mostradorRouter.get("/{folio_id}", description="Get a folio by id")
-def get_one(folio_id: str):
+def get_one(folio_id: str, request: Request, groupselected: Optional[str] = Header(None)):
     try:
         response = folioService.get(folio_id)
+        _close_review_action(request, folio_id, groupselected)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
