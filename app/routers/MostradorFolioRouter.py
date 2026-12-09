@@ -22,6 +22,20 @@ def _err_status(e: Exception) -> int:
     return e.status_code if hasattr(e, "status_code") else status.HTTP_500_INTERNAL_SERVER_ERROR
 
 
+def _signed_in_uid(request: Request) -> Optional[str]:
+    """Public routes skip the auth middleware: read the caller's token when one is sent.
+
+    A missing or unreadable token means an anonymous guest.
+    """
+    authorization = request.headers.get("Authorization", "")
+    if not authorization.startswith("Bearer "):
+        return None
+    try:
+        return verify_firebase_token(authorization.removeprefix("Bearer ")).get("uid")
+    except ValueError:
+        return None
+
+
 @mostradorRouter.post("", description="Create a Mostrador folio (Solicitud + -> Nueva)")
 @mostradorRouter.post("/", include_in_schema=False)
 def create(request: Request, data: dict = Body(...), groupselected: str = Header(None)):
@@ -327,12 +341,13 @@ def public_invite_shop(share_token: str, request: Request, data: dict = Body(...
     "/public/{share_token}/claim-guest",
     description="Guest: claim an unclaimed folio for this device (no account)",
 )
-def public_claim_guest(share_token: str, data: dict = Body(...)):
+def public_claim_guest(share_token: str, request: Request, data: dict = Body(...)):
     try:
         folio_id = folioService.folio_id_for_customer_change(share_token)
         response = folioService.claim_guest(
             folio_id,
             guest_device_id=data.get("guest_device_id"),
+            caller_uid=_signed_in_uid(request),
         )
         return JSONResponse(
             status_code=status.HTTP_200_OK,
@@ -520,12 +535,10 @@ def get_one(folio_id: str):
 
 
 @mostradorRouter.put("/{folio_id}", description="Patch a folio (pieces and/or top-level fields)")
-def patch(folio_id: str, data: dict = Body(...)):
+def patch(folio_id: str, request: Request, data: dict = Body(...)):
     try:
-        if "pieces" in data and len(data.keys()) == 1:
-            response = folioService.update_pieces(folio_id, data["pieces"])
-        else:
-            response = folioService.update(folio_id, data)
+        caller_uid = require_authenticated_uid(request)
+        response = folioService.patch_for_seller(folio_id, data, caller_uid)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))

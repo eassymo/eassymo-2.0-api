@@ -5,6 +5,7 @@ from app.services.CatalogLabelService import record_option_labels
 from app.schemas.MostradorFolio import MostradorFolio, FolioStatus, FolioSource
 from fastapi import HTTPException
 from bson import ObjectId
+from bson.errors import InvalidId
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -558,6 +559,7 @@ def update(folio_id: str, patch: Dict[str, Any]) -> dict:
     if "pieces" in patch:
         _reject_new_pieces_when_ordered(doc, patch["pieces"])
         _reject_ordered_piece_option_changes(doc, patch["pieces"])
+    _reject_sent_field_changes(doc, patch)
     allowed = {
         "vehicle",
         "customer",
@@ -599,6 +601,19 @@ def update(folio_id: str, patch: Dict[str, Any]) -> dict:
     data.pop("_id", None)
     updated = folioRepository.edit(folio_id, data)
     return _hydrate(updated)
+
+
+def patch_for_seller(folio_id: str, patch: Dict[str, Any], caller_uid: str) -> dict:
+    """PUT /mostrador/{id}: only a member of the selling store edits its quote."""
+    from app.dependencies.group_auth import assert_group_membership
+
+    doc = folioRepository.find_by_id(folio_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Folio not found")
+    assert_group_membership(caller_uid, _seller_origin(doc))
+    if set(patch) == {"pieces"}:
+        return update_pieces(folio_id, patch["pieces"])
+    return update(folio_id, patch)
 
 
 def _visibility_patch(
@@ -1181,10 +1196,17 @@ def claim_owner(
     phone: Optional[str] = None,
 ) -> dict:
     """Claim an unclaimed folio for the authenticated user's selected group."""
+    from app.dependencies.group_auth import assert_group_membership
+
     if not uid:
         raise HTTPException(status_code=400, detail="uid is required")
     if not group_id:
         raise HTTPException(status_code=400, detail="group_id is required")
+    # The GroupSelected header is the caller's word only: check it before any answer.
+    try:
+        assert_group_membership(uid, str(group_id))
+    except InvalidId:
+        raise HTTPException(status_code=400, detail="La tienda seleccionada no es válida.")
 
     doc = folioRepository.find_by_id(folio_id)
     if not doc:
@@ -1209,13 +1231,7 @@ def claim_owner(
             }
         raise HTTPException(status_code=409, detail="El folio ya tiene dueño")
 
-    from app.dependencies.group_auth import user_belongs_to_group
-
-    origin_group_id = str(doc.get("origin_group_id") or "")
-    if origin_group_id and (
-        str(group_id) == origin_group_id or user_belongs_to_group(uid, origin_group_id)
-    ):
-        raise HTTPException(status_code=409, detail="Esta cotización es de tu tienda.")
+    _refuse_selling_store(doc, uid)
 
     result = _link_folio_to_customer(
         folio_id,
@@ -1231,8 +1247,13 @@ def claim_owner(
     }
 
 
-def claim_guest(folio_id: str, guest_device_id: str) -> dict:
-    """Claim an unclaimed folio for an anonymous guest (device-scoped, no account)."""
+def claim_guest(
+    folio_id: str, guest_device_id: str, caller_uid: Optional[str] = None
+) -> dict:
+    """Claim an unclaimed folio for an anonymous guest (device-scoped, no account).
+
+    caller_uid is the signed-in user behind the request, when there is one.
+    """
     if not guest_device_id:
         raise HTTPException(status_code=400, detail="guest_device_id is required")
 
@@ -1250,6 +1271,8 @@ def claim_guest(folio_id: str, guest_device_id: str) -> dict:
                 "claimed": False,
             }
         raise HTTPException(status_code=409, detail="El folio ya tiene dueño")
+
+    _refuse_selling_store(doc, caller_uid)
 
     guest_customer = {
         "type": "guest",
@@ -1436,6 +1459,7 @@ def _merge_piece_options(
 
     merged_options = others + incoming
     merged_piece = {**target, "options": merged_options}
+    _reject_sent_option_changes(doc, target, merged_piece)
     new_status = _recompute_piece_status(merged_piece)
 
     from app.schemas.MostradorFolio import MostradorPiece
@@ -2639,6 +2663,44 @@ def _seller_origin(doc: dict) -> str:
     return str(doc.get("origin_group_id") or "")
 
 
+def _refuse_selling_store(doc: dict, uid: Optional[str]) -> None:
+    """The store that made the quote never claims it as its own customer."""
+    from app.dependencies.group_auth import user_belongs_to_group
+
+    origin = _seller_origin(doc)
+    if origin and uid and user_belongs_to_group(uid, origin):
+        raise HTTPException(status_code=409, detail="Esta cotización es de tu tienda.")
+
+
+_SENT_FIXED_FIELDS = ("status", "customer", "part_request_ids")
+
+
+def _comparable(value: Any) -> Any:
+    """A field as the sent lock compares it: None, "", [] and {} all mean "not set"."""
+    if isinstance(value, dict):
+        kept = {key: _comparable(item) for key, item in value.items()}
+        value = {key: item for key, item in kept.items() if item is not None}
+    if value is None or value == "" or value == [] or value == {}:
+        return None
+    return value
+
+
+def _reject_sent_field_changes(doc: dict, patch: Dict[str, Any]) -> None:
+    """After sending, update() keeps who the quote is for, its status and its part requests.
+
+    The flows that set them after sending (share, send_to_customer, the claims and
+    assign_to_group) write through the repository, not through update().
+    """
+    if not _quote_sent(doc):
+        return
+    for key in _SENT_FIXED_FIELDS:
+        if key in patch and _comparable(patch[key]) != _comparable(doc.get(key)):
+            raise HTTPException(
+                status_code=403,
+                detail="Ya se envió al cliente: no se puede cambiar el cliente ni el estado.",
+            )
+
+
 def _seller_visible_options(piece: dict, origin: str) -> List[dict]:
     """The options the seller screen shows: the origin store's own (see _scope_options_for_shop)."""
     return [o for o in (piece.get("options") or []) if _option_of_shop(o, origin)]
@@ -2718,6 +2780,29 @@ def _normalized_piece(piece: dict) -> dict:
 
 def _seller_view(piece: dict, origin: str) -> dict:
     return {**piece, "options": _seller_visible_options(piece, origin)}
+
+
+# Tags the options routes compute themselves: a re-sent option that differs only there is the same.
+_ROUTE_OPTION_TAGS = ("source_shop_name", "ready")
+
+
+def _seen_options(piece: dict, origin: str) -> List[dict]:
+    return [
+        {key: value for key, value in option.items() if key not in _ROUTE_OPTION_TAGS}
+        for option in _seller_visible_options(_normalized_piece(piece), origin)
+    ]
+
+
+def _reject_sent_option_changes(doc: dict, old: dict, new: dict) -> None:
+    """The options routes follow update_pieces: once sent, a priced piece keeps what the seller sees."""
+    origin = _seller_origin(doc)
+    if not _quote_sent(doc) or not _piece_priced(old, origin):
+        return
+    if _seen_options(old, origin) != _seen_options(new, origin):
+        raise HTTPException(
+            status_code=403,
+            detail="Ya se envió al cliente: no se puede cambiar lo que ya vio.",
+        )
 
 
 def _reject_sent_quote_changes(
