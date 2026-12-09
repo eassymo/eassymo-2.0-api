@@ -2,6 +2,7 @@ from datetime import datetime
 from typing import Any, Dict, Optional, Tuple
 
 from app.config import database
+from app.schemas.Order import live_order_status_filter
 from bson import ObjectId
 
 
@@ -197,7 +198,7 @@ def edit(id: ObjectId, new_data, *, unless_canceled: bool = False):
     # built from an older read must never write back (and erase) a newer attempt.
     new_data = {k: v for k, v in new_data.items() if k != "delivery_failures"}
     # unless_canceled: a save built from an older read must not bring a canceled order back.
-    query = {"_id": id, "status": {"$ne": "CANCELED"}} if unless_canceled else {"_id": id}
+    query = {"_id": id, "status": live_order_status_filter()} if unless_canceled else {"_id": id}
     return database.db["Orders"].find_one_and_update(
         query,
         {"$set": new_data},
@@ -252,7 +253,20 @@ def aggregate(pipeline: list):
     return list(database.db["Orders"].aggregate(pipeline))
 
 
-def cancel_if_status(id: ObjectId, allowed: list, set_: Dict[str, Any]):
-    """Cancels only while the order is still in one of the allowed statuses; None when someone got there first."""
+def edit_if_status(id: ObjectId, allowed: list, set_: Dict[str, Any]):
+    """Saves only while the order is still in one of the allowed statuses; None when someone got there first."""
+    set_ = {k: v for k, v in set_.items() if k != "delivery_failures"}  # append-only, see edit
     return database.db["Orders"].find_one_and_update(
         {"_id": id, "status": {"$in": allowed}}, {"$set": set_}, return_document=True)
+
+
+def cancel_if_status(id: ObjectId, allowed: list, set_: Dict[str, Any]):
+    """Cancels only while the order is still in one of the allowed statuses; None when someone got there first."""
+    return edit_if_status(id, allowed, set_)
+
+
+def cancel_if_status_unassigned(id: ObjectId, allowed: list, set_: Dict[str, Any]):
+    """Like cancel_if_status, and only while no rider is assigned; None when someone got there first."""
+    set_ = {k: v for k, v in set_.items() if k != "delivery_failures"}
+    return database.db["Orders"].find_one_and_update(
+        {"_id": id, "status": {"$in": allowed}, "delivery_assignment": None}, {"$set": set_}, return_document=True)

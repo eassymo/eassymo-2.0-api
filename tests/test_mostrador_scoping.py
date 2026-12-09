@@ -516,6 +516,14 @@ def test_get_redirect_info_not_found(monkeypatch):
     assert exc.value.status_code == 404
 
 
+def _member_of_buyer_group_only(monkeypatch):
+    """claim_owner checks the caller belongs to the group they select."""
+    monkeypatch.setattr(
+        "app.dependencies.group_auth.user_belongs_to_group",
+        lambda uid, gid: gid == "group-buyer",
+    )
+
+
 def test_claim_owner_links_unclaimed_folio(monkeypatch):
     doc = {
         "_id": "fid",
@@ -525,7 +533,7 @@ def test_claim_owner_links_unclaimed_folio(monkeypatch):
         "customer": None,
     }
     monkeypatch.setattr(svc.folioRepository, "find_by_id", lambda fid: doc)
-    monkeypatch.setattr("app.dependencies.group_auth.user_belongs_to_group", lambda uid, gid: False)
+    _member_of_buyer_group_only(monkeypatch)
     monkeypatch.setattr(
         svc,
         "_link_folio_to_customer",
@@ -552,6 +560,7 @@ def test_claim_owner_idempotent_same_group(monkeypatch):
     }
     monkeypatch.setattr(svc.folioRepository, "find_by_id", lambda fid: doc)
     monkeypatch.setattr(svc, "_hydrate", lambda d: d)
+    _member_of_buyer_group_only(monkeypatch)
 
     result = svc.claim_owner("fid", "uid-1", "group-buyer")
 
@@ -566,6 +575,7 @@ def test_claim_owner_rejects_claimed_by_other(monkeypatch):
         "pieces": [],
     }
     monkeypatch.setattr(svc.folioRepository, "find_by_id", lambda fid: doc)
+    _member_of_buyer_group_only(monkeypatch)
 
     with pytest.raises(HTTPException) as exc:
         svc.claim_owner("fid", "uid-1", "group-buyer")
@@ -1083,7 +1093,7 @@ def _stub_claim_collaborators(monkeypatch, user_doc):
     monkeypatch.setattr(svc, "_hydrate", lambda d: d)
     monkeypatch.setattr(userService, "get_user_with_groups", lambda uid: user_doc)
     monkeypatch.setattr(userRepository, "find_one", lambda q: {"name": "T", "phone": "5"})
-    monkeypatch.setattr("app.dependencies.group_auth.user_belongs_to_group", lambda uid, gid: False)
+    _member_of_buyer_group_only(monkeypatch)
 
 
 def test_claim_owner_result_is_json_safe_with_datetime_user_fields(monkeypatch):

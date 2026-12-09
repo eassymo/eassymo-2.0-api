@@ -111,3 +111,53 @@ def test_a_guest_pre_assigned_order_marked_ready_alerts_the_guest_feed(fan):
     result = _mark(_doc(status="CONFIRMED", assignment=_guest("tok-1")), "READY_TO_BE_DISPATCHED")
     assert result["status"] == "WAITING_FOR_COLLECTION"
     fan["fanout_delivery_ready"].assert_called_once()
+
+
+# --- a cancel that lands between the read and the save must win -------------------------------
+
+def _canceled_meanwhile(call, doc, **patches):
+    """The repository's conditional edit finds no live order (the buyer canceled after our read)."""
+    edit = patch.object(OrderService.orderRepository, "edit", return_value=None)
+    find = patch.object(OrderService.orderRepository, "find_by_id", return_value=[doc])
+    with find, edit as edit_mock, patch.object(DeliveryService, "_assert_user_in_group"):
+        with pytest.raises(HTTPException) as err:
+            call()
+    assert edit_mock.call_args.kwargs.get("unless_canceled") is True
+    assert err.value.status_code == 409
+    assert err.value.detail == "Esta orden ya fue cancelada."
+
+
+def test_assign_after_a_cancel_is_a_409_and_alerts_nobody(fan, codes):
+    built = DeliveryAssignment(type=DeliveryAssignmentType.GUEST, guest_token="tok-1", guest_name="Beto")
+    with patch.object(DeliveryService, "build_delivery_assignment", return_value=built), \
+         patch("app.services.WhatsappService.WhatsappService.send_delivery_invite"):
+        _canceled_meanwhile(
+            lambda: OrderService.assign_delivery(
+                str(OID), "guest", "seller-uid", guest_name="Beto", guest_phone="+5215511111111", guest_token="tok-1",
+            ),
+            _doc(status="CONFIRMED"),
+        )
+    for name in ("fanout_delivery_assigned", "fanout_delivery_reassigned"):
+        fan[name].assert_not_called()
+
+
+def test_guest_invite_goes_out_on_assign(fan, codes):
+    built = DeliveryAssignment(type=DeliveryAssignmentType.GUEST, guest_token="tok-1", guest_name="Beto")
+    a, b = _store(_doc(status="CONFIRMED"))
+    with a, b, patch.object(DeliveryService, "_assert_user_in_group"), \
+         patch.object(DeliveryService, "build_delivery_assignment", return_value=built), \
+         patch("app.services.WhatsappService.WhatsappService.send_delivery_invite") as invite:
+        OrderService.assign_delivery(
+            str(OID), "guest", "seller-uid", guest_name="Beto", guest_phone="+5215511111111", guest_token="tok-1",
+        )
+    invite.assert_called_once()
+    assert invite.call_args.kwargs["invite_url"].endswith("/delivery-invite/tok-1")
+
+
+def test_delivery_time_change_after_a_cancel_is_a_409(fan):
+    from datetime import datetime, timezone
+    _canceled_meanwhile(
+        lambda: OrderService.change_delivery_time(str(OID), datetime(2026, 11, 19, 21, 0, tzinfo=timezone.utc), False),
+        _doc(status="CONFIRMED"),
+    )
+    fan["fanout_delivery_time_changed"].assert_not_called()

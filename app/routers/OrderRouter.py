@@ -8,7 +8,7 @@ from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_re
 from typing import Any, Dict, Literal, Optional
 from pydantic import BaseModel, Field
 from app.authz import grant_keys as grant_keys
-from app.schemas.Order import CancelReason
+from app.schemas.Order import BuyerCancelReason, CancelReason
 
 # Role value for delivery persons (DEALER_SHOP)
 _DELIVERY_PERSON_ROLE = "215"
@@ -272,7 +272,7 @@ class CancelBySellerBody(BaseModel):
     note: Optional[str] = Field(None, max_length=200)
 
 
-@orderRouter.post("/{id}/cancel-by-seller", description="The selling store cancels an order that is still at the store",
+@orderRouter.post("/{id}/cancel-by-seller", description="The selling store cancels an order that has not been delivered",
                   tags=["Orders"], dependencies=[Depends(authz.require_grant(grant_keys.ORDERS_CHANGE_STATUS))])
 def cancel_by_seller(request: Request, id: str, data: CancelBySellerBody):
     try:
@@ -280,6 +280,26 @@ def cancel_by_seller(request: Request, id: str, data: CancelBySellerBody):
 
         uid = authz.caller_uid(request)
         response = OrderCancellationService.cancel_by_seller(id, uid, data.reason, data.note)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
+    except Exception as e:
+        return error_json_response(e)
+
+
+class CancelByBuyerBody(BaseModel):
+    reason: BuyerCancelReason
+    note: Optional[str] = Field(None, max_length=200)
+    reopen: bool = True
+
+
+@orderRouter.post("/{id}/cancel-by-buyer", description="The buyer cancels an order before a rider is assigned",
+                  tags=["Orders"])
+def cancel_by_buyer(request: Request, id: str, data: CancelByBuyerBody,
+                    group_id: str = Depends(authz.require_grant(grant_keys.ORDERS_RECEIVE))):
+    try:
+        from app.services import OrderCancellationService
+
+        uid = authz.caller_uid(request)
+        response = OrderCancellationService.cancel_by_buyer(id, uid, group_id, data.reason, data.note, data.reopen)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return error_json_response(e)

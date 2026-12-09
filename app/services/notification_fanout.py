@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from app.factories.NotificationsCreator import (
+    BUYER_CANCEL_REASON_STORE_TEXT,
     create_callcenter_connected_group_selected_notification,
     create_callcenter_offer_approval_approved_notification,
     create_delivery_notification,
@@ -735,8 +736,9 @@ def fanout_delivery_reassigned(*, order: Dict[str, Any], previous_assignment: Op
     ))
 
 
-def fanout_delivery_canceled(*, order: Dict[str, Any]) -> None:
-    after_pickup = bool(order.get("picked_up_at"))
+def fanout_delivery_canceled(*, order: Dict[str, Any], left_store: bool = False) -> None:
+    """left_store: the order was already En ruta when canceled, so the part goes back even if pickup was never scanned."""
+    after_pickup = left_store or bool(order.get("picked_up_at"))
     _send_one(_rider_notification(
         order.get("delivery_assignment"), order, NotificationType.DELIVERY_CANCELED,
         "Cancelaron la orden",
@@ -799,6 +801,17 @@ def _notify_selling_group(
             ))
     if notifications:
         send_notifications_batch(notifications)
+
+
+def fanout_order_canceled_by_buyer(*, order: Dict[str, Any]) -> None:
+    """The buyer backed out of the order: tell every user of the selling store (never the rider)."""
+    reason = str((order.get("cancellation") or {}).get("reason") or "other")
+    text = BUYER_CANCEL_REASON_STORE_TEXT.get(reason, BUYER_CANCEL_REASON_STORE_TEXT["other"])
+    _notify_selling_group(
+        order, NotificationType.ORDER_CANCELED_BY_BUYER,
+        f"{display_name(_buyer_name(order))} canceló su pedido",
+        f"{sentence_case(_part_name(order))}: {text}.",
+    )
 
 
 def fanout_delivery_handed_off(*, order: Dict[str, Any], unverified: bool = False) -> None:

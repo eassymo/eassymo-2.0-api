@@ -42,9 +42,9 @@ def test_without_the_grant_is_403(env):
 
 def test_service_409_passes_through_with_its_detail(env):
     client, cancel, _ = env
-    cancel.side_effect = HTTPException(status_code=409, detail="La pieza ya salió de la tienda.")
+    cancel.side_effect = HTTPException(status_code=409, detail="Esta orden ya se entregó.")
     r = client.post(f"/order/{OID}/cancel-by-seller", json={"reason": "no_stock"})
-    assert r.status_code == 409 and "La pieza ya salió de la tienda." in r.text
+    assert r.status_code == 409 and "Esta orden ya se entregó." in r.text
 
 
 def test_note_over_200_chars_is_422(env):

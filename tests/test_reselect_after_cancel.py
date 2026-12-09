@@ -43,7 +43,7 @@ def test_canceled_order_does_not_block_reselection(sel):
     _, _, orders, _ = sel
     svc.change_offer_status("req-1", "offer-b", "selected", "tok")
     queries = [c.args[0] for c in orders.find_one.call_args_list]
-    assert all(q.get("status") == {"$ne": "CANCELED"} for q in queries)
+    assert all(q.get("status") == {"$nin": ["CANCELED", "IN_PERSON_CANCELED"]} for q in queries)
     orders.insert.assert_called_once()
 
 
@@ -159,3 +159,13 @@ def test_monitor_groups_include_followers_once():
         result = svc.find_request_offers_by_groups("req-1")
     assert [g["_id"] for g in result["have_not_offered"]] == ["gA", "gB", "gF"]
     assert [g["_id"] for g in result["have_offered"]] == ["gQ"]
+
+
+def test_a_canceled_counter_order_does_not_block_reselecting():
+    orders = MagicMock()
+    orders.find_one.return_value = None
+    with patch.object(svc, "orderRepository", orders):
+        assert svc._find_existing_order_for_selection("pr-1") is None
+    for call in orders.find_one.call_args_list:
+        assert call.args[0]["status"] == {"$nin": ["CANCELED", "IN_PERSON_CANCELED"]}
+    assert orders.find_one.called

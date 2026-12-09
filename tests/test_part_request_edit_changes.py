@@ -273,7 +273,7 @@ def test_ordered_part_saved_unchanged_is_not_blocked():
 def test_canceled_order_does_not_block_a_change():
     with World(_doc(), [_offer(STORE_A)]) as w:
         _save([_edit(amount=3)])
-    assert w.orders.find_one.call_args.args[0]["status"] == {"$ne": "CANCELED"}
+    assert w.orders.find_one.call_args.args[0]["status"] == {"$nin": ["CANCELED", "IN_PERSON_CANCELED"]}
     assert w.writes[0]["set"]["last_change"]["fields"] == [{"field": "amount", "before": 1, "after": 3}]
 
 

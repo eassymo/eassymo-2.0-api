@@ -728,6 +728,22 @@
   "sort_order": 39
  },
  {
+  "code": "C.N3.S4.X",
+  "name": "Cancelar mi pedido",
+  "description": "El comprador cancela un pedido antes de que haya repartidor",
+  "pov": "comprador",
+  "route": "/order-management-v3/{order}",
+  "sample": "pedido sin repartidor",
+  "element": "Hoja de motivo",
+  "steps": "Detalle de la orden > Cancelar mi pedido",
+  "grants": [
+   "orders.receive"
+  ],
+  "status": "active",
+  "notes": null,
+  "sort_order": 40
+ },
+ {
   "code": "V.N3.S4.T",
   "name": "Cambiar hora de entrega",
   "description": "Mover la hora prometida",

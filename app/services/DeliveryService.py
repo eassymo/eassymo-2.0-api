@@ -408,7 +408,9 @@ def link_authenticated_delivery_person(token: str, user_uid: str) -> dict:
         )
         order_data = order.toJson()
         order_data.pop("_id", None)
-        updated_doc = orderRepository.edit(oid, order_data)
+        updated_doc = orderRepository.edit(oid, order_data, unless_canceled=True)
+        if updated_doc is None:
+            continue  # canceled meanwhile: nothing to link
         linked.append(Order(**updated_doc).toJson())
 
     return {"linked_orders": linked}
@@ -517,7 +519,9 @@ def confirm_pickup(
     order_data = order.toJson()
     order_data.pop("_id", None)
 
-    updated_doc = orderRepository.edit(order_doc["_id"], order_data)
+    updated_doc = orderRepository.edit(order_doc["_id"], order_data, unless_canceled=True)
+    if updated_doc is None:
+        raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
     result_json = Order(**updated_doc).toJson()
     PickupCodeService.delete_code(oid_str)
 

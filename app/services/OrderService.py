@@ -1,7 +1,7 @@
 from app.repositories import OrderRepository as orderRepository
 from app.repositories import GroupRepository as groupRepository
 from fastapi import HTTPException
-from app.schemas.Order import Order, OrderStatus
+from app.schemas.Order import Order, OrderStatus, is_mostrador_order
 from app.schemas.PartRequest import FulfillmentType
 from app.schemas.Groups import GroupSchema
 from bson import ObjectId
@@ -37,8 +37,7 @@ def _send_delivery_alert(name: str, order_id: Any, **kwargs) -> None:
 
 def _is_mostrador_checkout_handoff(order: Order) -> bool:
     """Mostrador in-person handoff (tienda/pickup) doesn't need signed proof; domicilio does."""
-    is_mostrador = order.origin == "mostrador" or bool(order.mostrador_folio_id)
-    if not is_mostrador:
+    if not is_mostrador_order(order.origin, order.mostrador_folio_id):
         return False
     mode = (order.part_request.mostrador_delivery_mode if order.part_request else None) or "tienda"
     return mode != "domicilio"
@@ -112,7 +111,7 @@ def _assert_order_status_transition(
     current = order.status
     if not isinstance(current, OrderStatus):
         current = OrderStatus(current)
-    if current == OrderStatus.CANCELED:
+    if current in (OrderStatus.CANCELED, OrderStatus.IN_PERSON_CANCELED):
         raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
 
     if new_enum == OrderStatus.WAITING_FOR_CUSTOMER_PICKUP:
@@ -191,10 +190,11 @@ def _assert_order_status_transition(
         )
 
     if new_enum == OrderStatus.IN_PERSON_CANCELED:
-        if current not in (
-            OrderStatus.IN_PERSON_PENDING,
-            OrderStatus.IN_PERSON_READY_FOR_PICKUP,
-        ):
+        from app.services.OrderCancellationService import MOSTRADOR_CANCELABLE
+        if is_mostrador_order(order.origin, order.mostrador_folio_id):
+            # that path would skip the cancellation record and the folio piece
+            raise HTTPException(status_code=409, detail="Cancela esta orden desde «No puedo surtir esta orden».")
+        if current not in MOSTRADOR_CANCELABLE:
             raise HTTPException(
                 status_code=400,
                 detail="Can only cancel in-person orders that are pending or ready for pickup",
@@ -514,7 +514,10 @@ def assign_delivery(
         order_data = order.toJson()
         order_data.pop("_id", None)
 
-        updated_doc = orderRepository.edit(oid, order_data)
+        updated_doc = orderRepository.edit(oid, order_data, unless_canceled=True)
+        if updated_doc is None:
+            # the buyer canceled between our read and this save: no rider alert goes out
+            raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
         result = Order(**updated_doc).toJson()
 
         new_assignment = result.get("delivery_assignment")
@@ -546,7 +549,9 @@ def change_delivery_time(order_id: str | ObjectId, new_delivery_time: datetime, 
 
             order_data.pop("_id")
 
-            edited_order = orderRepository.edit(order_id, order_data)
+            edited_order = orderRepository.edit(order_id, order_data, unless_canceled=True)
+            if edited_order is None:
+                raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
 
             result = Order(**edited_order).toJson()
 
@@ -561,6 +566,8 @@ def change_delivery_time(order_id: str | ObjectId, new_delivery_time: datetime, 
                 )
 
             return result
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f'Error while changing order delivery time {e}')

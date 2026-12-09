@@ -198,7 +198,11 @@ def test_claim_owner_refuses_origin_member(env, monkeypatch):
 
 
 def test_claim_owner_refuses_origin_group_itself(env, monkeypatch):
-    monkeypatch.setattr("app.dependencies.group_auth.user_belongs_to_group", lambda uid, gid: False)
+    # The caller belongs to the store they select: the origin store itself.
+    monkeypatch.setattr(
+        "app.dependencies.group_auth.user_belongs_to_group",
+        lambda uid, gid: gid == "64b000000000000000000001",
+    )
     env["state"]["folio"] = _folio()
     err = _refusal(lambda: service.claim_owner("f1", "u1", "64b000000000000000000001"))
     assert err.status_code == 409 and err.detail == "Esta cotización es de tu tienda."

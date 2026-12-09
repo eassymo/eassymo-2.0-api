@@ -4,7 +4,7 @@ from app.schemas.PartRequest import PartRequest
 from enum import Enum
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from typing import List, Literal, Optional
+from typing import List, Literal, Optional, Union
 from bson import ObjectId
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -35,14 +35,16 @@ class DeliveryAssignment(BaseModel):
 
 
 CancelReason = Literal["sold", "no_stock", "damaged", "other"]
+BuyerCancelReason = Literal["bought_elsewhere", "wrong_part", "other"]
 
 
 class OrderCancellation(BaseModel):
-    by: Literal["seller", "support"]
+    by: Literal["seller", "support", "buyer"]
     group_id: str
     user_id: str
-    reason: CancelReason
+    reason: Union[CancelReason, BuyerCancelReason]
     note: Optional[str] = None
+    reopen: Optional[bool] = None  # buyer cancels only, and only for "other": whether the request keeps going
     at: datetime = Field(default_factory=lambda: datetime.now(ZoneInfo('UTC')))
 
     def toJson(self):
@@ -208,3 +210,22 @@ class Order(BaseModel):
             self.current_deliver_promise_delayed = current_deliver_promise_delayed
         except Exception as e:
             raise ValueError(detail=f'Error while changing delivery time {e}')
+
+
+def is_mostrador_order(origin: Optional[str], mostrador_folio_id: Optional[str]) -> bool:
+    """The one rule for a counter (mostrador) order: it says so, or it hangs from a mostrador folio."""
+    return origin == "mostrador" or bool(mostrador_folio_id)
+
+
+CANCELED_ORDER_STATUSES = ("CANCELED", "IN_PERSON_CANCELED")
+
+
+def live_order_status_filter() -> dict:
+    """The one rule for a live order: it was not canceled, online or at the counter."""
+    return {"$nin": list(CANCELED_ORDER_STATUSES)}
+
+
+def live_order_for_offer_query(offer_id: str) -> dict:
+    """Finds the live order placed on this offer; orders keep the offer id as a string (older ones as an ObjectId)."""
+    ids: list = [offer_id] + ([ObjectId(offer_id)] if ObjectId.is_valid(offer_id) else [])
+    return {"offer._id": {"$in": ids}, "status": live_order_status_filter()}

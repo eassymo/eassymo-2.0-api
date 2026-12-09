@@ -1,10 +1,12 @@
 import copy
+import logging
 import re
 from app.repositories import MostradorFolioRepository as folioRepository
 from app.services.CatalogLabelService import record_option_labels
 from app.schemas.MostradorFolio import MostradorFolio, FolioStatus, FolioSource
 from fastapi import HTTPException
 from bson import ObjectId
+from bson.errors import InvalidId
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
@@ -16,6 +18,9 @@ from app.services.mostrador_customer_ready import (
     edition_update,
     seller_offer_count,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def _now():
@@ -558,6 +563,7 @@ def update(folio_id: str, patch: Dict[str, Any]) -> dict:
     if "pieces" in patch:
         _reject_new_pieces_when_ordered(doc, patch["pieces"])
         _reject_ordered_piece_option_changes(doc, patch["pieces"])
+    _reject_sent_field_changes(doc, patch)
     allowed = {
         "vehicle",
         "customer",
@@ -599,6 +605,19 @@ def update(folio_id: str, patch: Dict[str, Any]) -> dict:
     data.pop("_id", None)
     updated = folioRepository.edit(folio_id, data)
     return _hydrate(updated)
+
+
+def patch_for_seller(folio_id: str, patch: Dict[str, Any], caller_uid: str) -> dict:
+    """PUT /mostrador/{id}: only a member of the selling store edits its quote."""
+    from app.dependencies.group_auth import assert_group_membership
+
+    doc = folioRepository.find_by_id(folio_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Folio not found")
+    assert_group_membership(caller_uid, _seller_origin(doc))
+    if set(patch) == {"pieces"}:
+        return update_pieces(folio_id, patch["pieces"])
+    return update(folio_id, patch)
 
 
 def _visibility_patch(
@@ -1181,10 +1200,17 @@ def claim_owner(
     phone: Optional[str] = None,
 ) -> dict:
     """Claim an unclaimed folio for the authenticated user's selected group."""
+    from app.dependencies.group_auth import assert_group_membership
+
     if not uid:
         raise HTTPException(status_code=400, detail="uid is required")
     if not group_id:
         raise HTTPException(status_code=400, detail="group_id is required")
+    # The GroupSelected header is the caller's word only: check it before any answer.
+    try:
+        assert_group_membership(uid, str(group_id))
+    except InvalidId:
+        raise HTTPException(status_code=400, detail="La tienda seleccionada no es válida.")
 
     doc = folioRepository.find_by_id(folio_id)
     if not doc:
@@ -1209,13 +1235,7 @@ def claim_owner(
             }
         raise HTTPException(status_code=409, detail="El folio ya tiene dueño")
 
-    from app.dependencies.group_auth import user_belongs_to_group
-
-    origin_group_id = str(doc.get("origin_group_id") or "")
-    if origin_group_id and (
-        str(group_id) == origin_group_id or user_belongs_to_group(uid, origin_group_id)
-    ):
-        raise HTTPException(status_code=409, detail="Esta cotización es de tu tienda.")
+    _refuse_selling_store(doc, uid)
 
     result = _link_folio_to_customer(
         folio_id,
@@ -1231,8 +1251,13 @@ def claim_owner(
     }
 
 
-def claim_guest(folio_id: str, guest_device_id: str) -> dict:
-    """Claim an unclaimed folio for an anonymous guest (device-scoped, no account)."""
+def claim_guest(
+    folio_id: str, guest_device_id: str, caller_uid: Optional[str] = None
+) -> dict:
+    """Claim an unclaimed folio for an anonymous guest (device-scoped, no account).
+
+    caller_uid is the signed-in user behind the request, when there is one.
+    """
     if not guest_device_id:
         raise HTTPException(status_code=400, detail="guest_device_id is required")
 
@@ -1250,6 +1275,8 @@ def claim_guest(folio_id: str, guest_device_id: str) -> dict:
                 "claimed": False,
             }
         raise HTTPException(status_code=409, detail="El folio ya tiene dueño")
+
+    _refuse_selling_store(doc, caller_uid)
 
     guest_customer = {
         "type": "guest",
@@ -1436,6 +1463,7 @@ def _merge_piece_options(
 
     merged_options = others + incoming
     merged_piece = {**target, "options": merged_options}
+    _reject_sent_option_changes(doc, target, merged_piece)
     new_status = _recompute_piece_status(merged_piece)
 
     from app.schemas.MostradorFolio import MostradorPiece
@@ -1603,7 +1631,7 @@ def remove_guest_piece(folio_id: str, piece_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Piece not found")
     if not target.get("added_by_guest"):
         raise HTTPException(status_code=403, detail="Solo puedes quitar piezas que agregaste")
-    if target.get("order"):
+    if _has_live_order(target):
         raise HTTPException(status_code=403, detail="No se puede quitar una pieza ya ordenada")
 
     pieces = [p for p in (doc.get("pieces") or []) if p.get("piece_id") != piece_id]
@@ -2189,9 +2217,11 @@ def order_pieces(
     def piece_name(piece: dict) -> str:
         return (piece.get("name") or piece.get("tipoParteDescripcion") or "").strip()
 
+    reordered_ids = {piece_id for piece_id, piece in pieces.items() if _canceled_piece_reordered(folio_id, piece)}
     picked_ids = {pick.get("piece_id") for pick in picks}
     for piece in pieces.values():
-        if piece.get("order") or piece.get("status") in _DISCARDED_PIECE_STATUSES:
+        if _has_live_order(piece) or piece.get("piece_id") in reordered_ids \
+                or piece.get("status") in _DISCARDED_PIECE_STATUSES:
             continue
         if piece.get("piece_id") not in picked_ids:
             raise HTTPException(status_code=400, detail=f"Elige la marca de {piece_name(piece)}.")
@@ -2202,7 +2232,7 @@ def order_pieces(
         piece = pieces.get(piece_id)
         if piece is None:
             raise HTTPException(status_code=400, detail="Piece not found")
-        if piece.get("order"):
+        if _has_live_order(piece) or piece_id in reordered_ids:
             raise HTTPException(status_code=409, detail=f"{piece_name(piece)} ya se ordenó. Revisa el pedido.")
         options = piece.get("options") or []
         index = pick.get("option_index")
@@ -2278,6 +2308,9 @@ def order_piece(
     target = next((p for p in (doc.get("pieces") or []) if p.get("piece_id") == piece_id), None)
     if target is None:
         raise HTTPException(status_code=404, detail="Piece not found")
+    if _canceled_piece_reordered(folio_id, target):
+        name = (target.get("name") or target.get("tipoParteDescripcion") or "").strip()
+        raise HTTPException(status_code=409, detail=f"{name} ya se ordenó. Revisa el pedido.")
     options = target.get("options") or []
     if option_index < 0 or option_index >= len(options):
         raise HTTPException(status_code=400, detail="Invalid option_index")
@@ -2639,6 +2672,44 @@ def _seller_origin(doc: dict) -> str:
     return str(doc.get("origin_group_id") or "")
 
 
+def _refuse_selling_store(doc: dict, uid: Optional[str]) -> None:
+    """The store that made the quote never claims it as its own customer."""
+    from app.dependencies.group_auth import user_belongs_to_group
+
+    origin = _seller_origin(doc)
+    if origin and uid and user_belongs_to_group(uid, origin):
+        raise HTTPException(status_code=409, detail="Esta cotización es de tu tienda.")
+
+
+_SENT_FIXED_FIELDS = ("status", "customer", "part_request_ids")
+
+
+def _comparable(value: Any) -> Any:
+    """A field as the sent lock compares it: None, "", [] and {} all mean "not set"."""
+    if isinstance(value, dict):
+        kept = {key: _comparable(item) for key, item in value.items()}
+        value = {key: item for key, item in kept.items() if item is not None}
+    if value is None or value == "" or value == [] or value == {}:
+        return None
+    return value
+
+
+def _reject_sent_field_changes(doc: dict, patch: Dict[str, Any]) -> None:
+    """After sending, update() keeps who the quote is for, its status and its part requests.
+
+    The flows that set them after sending (share, send_to_customer, the claims and
+    assign_to_group) write through the repository, not through update().
+    """
+    if not _quote_sent(doc):
+        return
+    for key in _SENT_FIXED_FIELDS:
+        if key in patch and _comparable(patch[key]) != _comparable(doc.get(key)):
+            raise HTTPException(
+                status_code=403,
+                detail="Ya se envió al cliente: no se puede cambiar el cliente ni el estado.",
+            )
+
+
 def _seller_visible_options(piece: dict, origin: str) -> List[dict]:
     """The options the seller screen shows: the origin store's own (see _scope_options_for_shop)."""
     return [o for o in (piece.get("options") or []) if _option_of_shop(o, origin)]
@@ -2663,7 +2734,7 @@ def _merge_hidden_options(doc: dict, pieces: List[dict]) -> List[dict]:
             continue
         old_options = old.get("options") or []
         incoming = piece.get("options") or []
-        if old.get("order"):
+        if _has_live_order(old):
             # order.option_index points into the stored list: keep it exactly, unless the
             # seller changed what they see, which the ordered-piece check then refuses.
             if _options_unchanged(
@@ -2720,6 +2791,29 @@ def _seller_view(piece: dict, origin: str) -> dict:
     return {**piece, "options": _seller_visible_options(piece, origin)}
 
 
+# Tags the options routes compute themselves: a re-sent option that differs only there is the same.
+_ROUTE_OPTION_TAGS = ("source_shop_name", "ready")
+
+
+def _seen_options(piece: dict, origin: str) -> List[dict]:
+    return [
+        {key: value for key, value in option.items() if key not in _ROUTE_OPTION_TAGS}
+        for option in _seller_visible_options(_normalized_piece(piece), origin)
+    ]
+
+
+def _reject_sent_option_changes(doc: dict, old: dict, new: dict) -> None:
+    """The options routes follow update_pieces: once sent, a priced piece keeps what the seller sees."""
+    origin = _seller_origin(doc)
+    if not _quote_sent(doc) or not _piece_priced(old, origin):
+        return
+    if _seen_options(old, origin) != _seen_options(new, origin):
+        raise HTTPException(
+            status_code=403,
+            detail="Ya se envió al cliente: no se puede cambiar lo que ya vio.",
+        )
+
+
 def _reject_sent_quote_changes(
     doc: dict,
     *,
@@ -2769,8 +2863,35 @@ def _require_seller_edit_allowed(doc: dict) -> None:
         )
 
 
+def _has_live_order(piece: dict) -> bool:
+    """The piece has an order that was not canceled; a canceled piece is back at its pre-order stage."""
+    order = piece.get("order")
+    return bool(order) and order.get("status") != "cancelada"
+
+
+def _canceled_piece_reordered(folio_id: str, piece: dict) -> bool:
+    """A canceled piece the buyer picked again through the generic selection: a live order hangs from one of its
+    projected offers, though the embed still reads «cancelada»."""
+    if (piece.get("order") or {}).get("status") != "cancelada":
+        return False
+    from app.repositories import OfferRepository as offerRepository
+    from app.repositories import OrderRepository as orderRepository
+    from app.schemas.Order import live_order_for_offer_query
+
+    projected = offerRepository.find(
+        {"origin": "mostrador", "mostrador_folio_id": folio_id, "mostrador_piece_id": piece.get("piece_id")},
+        {"_id": 1},
+    )
+    return any(orderRepository.find_one(live_order_for_offer_query(str(offer["_id"]))) for offer in projected)
+
+
+def _live_order_info(piece: Optional[dict]) -> dict:
+    """The piece's order embed, or {} when it has none or it was canceled (the buyer projection ignores it)."""
+    return (piece or {}).get("order") or {} if _has_live_order(piece or {}) else {}
+
+
 def _has_ordered_pieces(doc: dict) -> bool:
-    return any(p.get("order") for p in (doc.get("pieces") or []))
+    return any(_has_live_order(p) for p in (doc.get("pieces") or []))
 
 
 def _reject_new_pieces_when_ordered(doc: dict, pieces: List[dict]) -> None:
@@ -2786,7 +2907,7 @@ def _reject_new_pieces_when_ordered(doc: dict, pieces: List[dict]) -> None:
 
 
 def _piece_has_order(piece: dict) -> bool:
-    return bool(piece.get("order"))
+    return _has_live_order(piece)
 
 
 def _options_unchanged(old: List[dict], new: List[dict]) -> bool:
@@ -3059,7 +3180,7 @@ def _ensure_part_request_for_piece(
     sibling_uid = str(folio.get("sibling_uid") or "").strip()
     vehicle_id = _ensure_folio_group_vehicle(folio, buyer_group_id, buyer_uid, folio_id)
     vehicle_information = _load_vehicle_information(folio.get("vehicle") or {})
-    order_info = piece.get("order") or {}
+    order_info = _live_order_info(piece)
     is_ordered = bool(order_info.get("order_doc_id") or order_info.get("option_index") is not None)
     pr_status = (
         PartRequestStatus.OFFER_SELECTED.value
@@ -3126,13 +3247,15 @@ def _sync_offers_for_piece(
 ) -> None:
     from app.repositories import PartRequestRepository as partRequestRepository
     from app.repositories import OfferRepository as offerRepository
+    from app.repositories import OrderRepository as orderRepository
     from app.schemas.PartRequest import PartRequestStatus
     from app.schemas.Offer import Offer, OfferStatus
+    from app.schemas.Order import live_order_for_offer_query
 
     piece_id = piece.get("piece_id")
     seller_group_id = _seller_group_for_piece(folio, piece) or ""
     unit = piece.get("unitOfMeasure") or "Pieza"
-    order_info = piece.get("order") or {}
+    order_info = _live_order_info(piece)
     ordered_option_index = order_info.get("option_index")
     is_ordered = ordered_option_index is not None
 
@@ -3147,7 +3270,13 @@ def _sync_offers_for_piece(
     for offer in existing_offers:
         status = offer.get("status")
         status_val = status.value if hasattr(status, "value") else status
-        if status_val == OfferStatus.selected.value:
+        # only a canceled piece is back at its pre-order stage: its selected offer is rebuilt as Created.
+        # A selected offer with no embed (picked through the generic selection) still has a live order, and so
+        # does one the buyer picked again after the counter cancel, while the embed still reads «cancelada».
+        if status_val == OfferStatus.selected.value and (
+            (piece.get("order") or {}).get("status") != "cancelada"
+            or orderRepository.find_one(live_order_for_offer_query(str(offer["_id"])))
+        ):
             protected_keys.add(_offer_match_key(
                 offer.get("brand"), offer.get("code"), offer.get("group_id")))
             protected_ids.append(str(offer["_id"]))
@@ -3223,7 +3352,7 @@ def _deactivate_piece_projection(
         return
     pr = existing[0]
     pr_id = str(pr["_id"])
-    order_info = (piece or {}).get("order") or {}
+    order_info = _live_order_info(piece)
     if order_info.get("order_doc_id"):
         return
 
@@ -3277,7 +3406,7 @@ def sync_assigned_folio(folio_id: str) -> None:
         pr_ids.append(pr_id)
         _sync_offers_for_piece(pr_id, doc, piece, seller_uid, folio_id_str)
 
-        order_doc_id = (piece.get("order") or {}).get("order_doc_id")
+        order_doc_id = _live_order_info(piece).get("order_doc_id")
         if order_doc_id:
             _relink_order_for_piece(
                 order_doc_id, pr_id, buyer_group_id, buyer_uid, folio_id_str, piece_id)
@@ -3326,7 +3455,7 @@ def _materialize_part_requests_for_folio(
         if with_options:
             _sync_offers_for_piece(pr_id, folio, piece, seller_uid, folio_id)
 
-        order_doc_id = (piece.get("order") or {}).get("order_doc_id")
+        order_doc_id = _live_order_info(piece).get("order_doc_id")
         if order_doc_id:
             _relink_order_for_piece(
                 order_doc_id, pr_id, buyer_group_id, buyer_uid, folio_id, piece_id)
@@ -3671,6 +3800,36 @@ def confirm(folio_id: str, *, allow_when_assigned: bool = False) -> dict:
     })
 
 
+# An ordered piece in one of these embed states is finished: never pending, never re-delivered, never revived.
+_FINAL_PIECE_ORDER_STATUSES = frozenset({"entregada", "cancelada"})
+
+
+def mark_piece_order_canceled(folio_id: str, order_id: str, at: datetime) -> None:
+    """Mark the folio piece that points at this order as canceled (its embed keeps the rest of its data)."""
+    if folioRepository.mark_piece_order_canceled(folio_id, order_id, at, _now()) is None:
+        logger.warning("no folio piece to mark canceled for order %s in folio %s", order_id, folio_id)
+
+
+# An in-person order can be handed over only while it is in one of these states.
+_DELIVERABLE_ORDER_STATUSES = ["IN_PERSON_PENDING", "IN_PERSON_READY_FOR_PICKUP"]
+
+
+def _order_doc_is_canceled(order_doc: dict) -> bool:
+    status = order_doc.get("status")
+    return getattr(status, "value", status) in ("IN_PERSON_CANCELED", "CANCELED")
+
+
+def _order_doc_is_completed(order_doc: dict) -> bool:
+    status = order_doc.get("status")
+    return getattr(status, "value", status) == "IN_PERSON_COMPLETED"
+
+
+def _mark_piece_canceled_from_order(folio_id: str, order_doc: dict) -> None:
+    """The Order was canceled: make its folio piece say so, so it is never delivered."""
+    at = (order_doc.get("cancellation") or {}).get("at") or _now()
+    mark_piece_order_canceled(folio_id, str(order_doc["_id"]), at)
+
+
 def _is_pending_store_piece(piece: dict) -> bool:
     """
     An ordered piece that is handed over in store and not delivered yet (no delivery_mode means tienda).
@@ -3682,7 +3841,7 @@ def _is_pending_store_piece(piece: dict) -> bool:
     chosen = options[index] if isinstance(index, int) and 0 <= index < len(options) else {}
     if (chosen or {}).get("captured_by_buyer"):
         return False
-    return bool(order) and (order.get("delivery_mode") or "tienda") == "tienda" and order.get("status") != "entregada"
+    return bool(order) and (order.get("delivery_mode") or "tienda") == "tienda" and order.get("status") not in _FINAL_PIECE_ORDER_STATUSES
 
 
 def complete_in_person_delivery(folio_id: str) -> dict:
@@ -3711,9 +3870,8 @@ def complete_in_person_delivery(folio_id: str) -> dict:
         if not doc:
             raise HTTPException(status_code=404, detail="Folio not found")
 
-    pieces = [dict(p) for p in (doc.get("pieces") or [])]
     delivered_count = 0
-    for piece in pieces:
+    for piece in doc.get("pieces") or []:
         order_embed = piece.get("order")
         if not order_embed or not _is_pending_store_piece(piece):
             continue
@@ -3721,19 +3879,33 @@ def complete_in_person_delivery(folio_id: str) -> dict:
         if order_doc_id:
             order_doc = orderRepository.find_one({"_id": ObjectId(order_doc_id)})
             if order_doc:
+                if _order_doc_is_canceled(order_doc):
+                    _mark_piece_canceled_from_order(folio_id, order_doc)
+                    continue
                 order = Order(**order_doc)
                 order.change_status(OrderStatus.IN_PERSON_COMPLETED.name)
                 order_data = order.toJson()
                 order_data.pop("_id", None)
-                orderRepository.edit(ObjectId(order_doc_id), order_data)
-        piece["order"] = {**order_embed, "status": "entregada", "delivered_at": _now()}
+                saved = orderRepository.edit_if_status(ObjectId(order_doc_id), _DELIVERABLE_ORDER_STATUSES, order_data)
+                if saved is None:
+                    # a teammate moved the order after our read
+                    latest = orderRepository.find_one({"_id": ObjectId(order_doc_id)})
+                    if latest and _order_doc_is_canceled(latest):
+                        _mark_piece_canceled_from_order(folio_id, latest)
+                        continue
+                    if not (latest and _order_doc_is_completed(latest)):
+                        continue
+                    # completed by an attempt whose piece write failed: finish that write below
+        now = _now()
+        # one piece at a time: never write back the pieces array we read, a teammate may have changed others
+        folioRepository.set_piece_order_fields(
+            folio_id, {"piece_id": piece.get("piece_id")}, {"status": "entregada", "delivered_at": now}, now)
         delivered_count += 1
 
     if delivered_count == 0:
         raise HTTPException(status_code=400, detail="No in-store pieces to deliver")
 
-    updated = folioRepository.edit(folio_id, {"pieces": pieces, "updated_at": _now()})
-    return {"folio": _hydrate(updated), "delivered_count": delivered_count}
+    return {"folio": _hydrate(folioRepository.find_by_id(folio_id)), "delivered_count": delivered_count}
 
 
 def confirm_pickup(
@@ -3762,8 +3934,13 @@ def confirm_pickup(
         _require_seller_folio_editable(folio)
         # Another device may have confirmed this pickup already: never overwrite its evidence.
         embed = next((p.get("order") or {} for p in (folio.get("pieces") or []) if (p.get("order") or {}).get("order_doc_id") == order_id), {})
-        if embed.get("status") == "entregada":
-            raise HTTPException(status_code=400, detail="Order already delivered")
+        if embed.get("status") in _FINAL_PIECE_ORDER_STATUSES:
+            raise HTTPException(status_code=400, detail=f"Order already {'delivered' if embed['status'] == 'entregada' else 'canceled'}")
+
+    if _order_doc_is_canceled(order_doc):
+        if folio:
+            _mark_piece_canceled_from_order(folio_id, order_doc)
+        raise HTTPException(status_code=400, detail="Order already canceled")
 
     order_doc = {
         **order_doc,
@@ -3777,15 +3954,24 @@ def confirm_pickup(
     order.change_status(OrderStatus.IN_PERSON_COMPLETED.name)
     order_data = order.toJson()
     order_data.pop("_id", None)
-    edited = orderRepository.edit(ObjectId(order_id), order_data)
+    edited = orderRepository.edit_if_status(ObjectId(order_id), _DELIVERABLE_ORDER_STATUSES, order_data)
+    if edited is None:
+        # a teammate moved the order after our read; never complete a canceled one
+        latest = orderRepository.find_one({"_id": ObjectId(order_id)})
+        if latest and _order_doc_is_canceled(latest):
+            if folio:
+                _mark_piece_canceled_from_order(folio_id, latest)
+            raise HTTPException(status_code=400, detail="Order already canceled")
+        if not (latest and _order_doc_is_completed(latest)):
+            raise HTTPException(status_code=409, detail="Order changed meanwhile")
+        # completed by an attempt whose piece write failed: finish that write and answer as a success
+        edited = latest
 
     # reflect completion on the folio piece order (best-effort)
     if folio:
-        pieces = [dict(p) for p in (folio.get("pieces") or [])]
-        for piece in pieces:
-            if (piece.get("order") or {}).get("order_doc_id") == order_id:
-                piece["order"] = {**piece["order"], "status": "entregada", "delivered_at": _now()}
-        folioRepository.edit(folio_id, {"pieces": pieces, "updated_at": _now()})
+        now = _now()
+        folioRepository.set_piece_order_fields(
+            folio_id, {"order.order_doc_id": order_id}, {"status": "entregada", "delivered_at": now}, now)
 
     return Order(**edited).toJson()
 

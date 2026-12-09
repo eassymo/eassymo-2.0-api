@@ -722,6 +722,13 @@ def create_delivery_notification(
     )
 
 
+BUYER_CANCEL_REASON_STORE_TEXT = {
+    "bought_elsewhere": "ya la compró en otro lado",
+    "wrong_part": "pidió la pieza equivocada",
+    "other": "otro motivo",
+}
+
+
 CANCEL_REASON_TEXT = {
     "sold": "ya se vendió",
     "no_stock": "no hay existencia",

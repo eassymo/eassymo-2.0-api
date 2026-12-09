@@ -1,6 +1,7 @@
 """Prices and product codes of the seller's offers: what the customer sees."""
 
 import json
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -152,7 +153,9 @@ def test_public_claim_response_is_filtered(monkeypatch):
     monkeypatch.setattr(router.folioService, "folio_id_for_customer_change", lambda t: "fid")
     monkeypatch.setattr(router.folioService, "claim_guest", lambda *a, **k: wrapped)
 
-    body = json.loads(router.public_claim_guest("tok", {"guest_device_id": "d1"}).body)["body"]
+    anonymous = SimpleNamespace(headers={})
+    response = router.public_claim_guest("tok", anonymous, {"guest_device_id": "d1"})
+    body = json.loads(response.body)["body"]
     assert _options(body["folio"])[0]["code"] is None
 
 

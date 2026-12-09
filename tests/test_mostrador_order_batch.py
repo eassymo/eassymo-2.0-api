@@ -132,6 +132,29 @@ def test_pick_on_piece_ordered_meanwhile_is_409(svc):
     svc["write"].assert_not_called()
 
 
+def test_a_canceled_piece_can_be_ordered_again(svc):
+    svc["state"]["doc"] = _folio(
+        pieces=[
+            _piece("p1", "Filtro de aceite", order={"option_index": 0, "status": "cancelada", "order_doc_id": "o1"}),
+            _piece("p2", "Balatas traseras"),
+        ]
+    )
+    _order()
+    written = svc["write"].call_args.args[1]
+    assert set(written) == {"p1", "p2"}
+    assert written["p1"]["status"] == "ordenada" and written["p1"]["order_doc_id"] is None
+    svc["materialize"].assert_called_once_with("f1")
+
+
+def test_a_canceled_piece_still_needs_a_pick_to_be_ordered_again(svc):
+    svc["state"]["doc"] = _folio(
+        pieces=[_piece("p1", "Filtro de aceite", order={"option_index": 0, "status": "cancelada"})]
+    )
+    with pytest.raises(HTTPException) as err:
+        _order(picks=[{"piece_id": "p9", "option_index": 0}])
+    assert err.value.status_code == 400
+
+
 def test_option_not_ready_is_400(svc):
     svc["state"]["doc"] = _folio(
         pieces=[_piece("p1", "Filtro de aceite", [_option(brand="")]), _piece("p2", "Balatas traseras")]

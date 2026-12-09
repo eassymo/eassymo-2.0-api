@@ -86,7 +86,7 @@ def test_live_order_lookup_skips_canceled_orders(repos):
     offers.find_offer_by_id.return_value = _doc("Created")
     svc.withdraw(OFFER_ID, "u1", STORE)
     query = orders.find_one.call_args.args[0]
-    assert query["status"] == {"$ne": "CANCELED"}
+    assert query["status"] == {"$nin": ["CANCELED", "IN_PERSON_CANCELED"]}
     assert OFFER_ID in query["offer._id"]["$in"]
 
 
