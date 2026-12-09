@@ -31,6 +31,10 @@ SELLER_CANCELABLE = frozenset({
     OrderStatus.WAITING_FOR_CUSTOMER_PICKUP,
     OrderStatus.DISPATCHED,
 })
+MOSTRADOR_CANCELABLE = frozenset({
+    OrderStatus.IN_PERSON_PENDING,
+    OrderStatus.IN_PERSON_READY_FOR_PICKUP,
+})
 NOTE_MAX = 200
 ALREADY_DELIVERED = "Esta orden ya se entregó."
 CHANGED_MEANWHILE = "La orden cambió mientras la cancelabas. Revisa su estado."
@@ -66,6 +70,25 @@ def _mark_group_without_stock(group_id: str, request_id: str) -> None:
             RequestStatusByGroup(group_id=group_id, request_id=request_id, status=OfferStatus.no_inventory))
 
 
+def _cancel_mostrador(oid: ObjectId, doc: Dict[str, Any], order: Order, status: str,
+                      cancellation: OrderCancellation) -> Dict[str, Any]:
+    """A counter order is canceled in place: its folio piece is marked, and nothing reopens or notifies."""
+    order.change_status(OrderStatus.IN_PERSON_CANCELED.name)
+    order_json = order.toJson()
+    updated = orderRepository.cancel_if_status(oid, [status], {
+        "status": order_json["status"],
+        "status_history": order_json["status_history"],
+        "updated_at": order_json["updated_at"],
+        "cancellation": cancellation.model_dump(),
+    })
+    if updated is None:
+        raise HTTPException(status_code=409, detail=CHANGED_MEANWHILE)
+    PickupCodeService.delete_code(str(oid))
+    from app.services import MostradorFolioService
+    MostradorFolioService.mark_piece_order_canceled(doc["mostrador_folio_id"], str(oid), cancellation.at)
+    return Order(**updated).toJson()
+
+
 def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) -> Dict[str, Any]:
     clean_note = _validate(reason, note)
     try:
@@ -77,8 +100,6 @@ def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) 
         raise HTTPException(status_code=404, detail="Order not found")
     doc = docs[0]
 
-    if doc.get("origin") == "mostrador":
-        raise HTTPException(status_code=409, detail="Las órdenes de mostrador se cancelan desde el mostrador.")
     offer = doc.get("offer") or {}
     seller_group = str(offer.get("group_id") or "")
     if not _user_in_group(uid, seller_group):
@@ -86,14 +107,18 @@ def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) 
 
     status = doc.get("status")
     status = status.value if isinstance(status, OrderStatus) else status
-    if status == OrderStatus.CANCELED.value:
+    if status in (OrderStatus.CANCELED.value, OrderStatus.IN_PERSON_CANCELED.value):
         raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
-    if status not in {s.value for s in SELLER_CANCELABLE}:
+    is_mostrador = doc.get("origin") == "mostrador"
+    cancelable = MOSTRADOR_CANCELABLE if is_mostrador else SELLER_CANCELABLE
+    if status not in {s.value for s in cancelable}:
         raise HTTPException(status_code=409, detail=ALREADY_DELIVERED)
 
     cancellation = OrderCancellation(by="seller", group_id=seller_group, user_id=uid, reason=reason,
                                      note=clean_note, at=datetime.now(timezone.utc))
     order = Order(**doc)
+    if is_mostrador:
+        return _cancel_mostrador(oid, doc, order, status, cancellation)
     order.change_status("CANCELED")
     order_json = order.toJson()
     request_id = str((doc.get("part_request") or {}).get("_id") or offer.get("request_id"))

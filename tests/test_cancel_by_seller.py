@@ -7,7 +7,7 @@ from bson import ObjectId
 from fastapi import HTTPException
 
 from app.services import OrderCancellationService as svc
-from app.services import NotificationService, PickupCodeService, notification_fanout
+from app.services import MostradorFolioService, NotificationService, PickupCodeService, notification_fanout
 from tests.test_report_failed_delivery import OID, SELLER, _doc
 
 STORE, STRANGER = "store-uid", "stranger-uid"
@@ -99,11 +99,69 @@ def test_not_cancelable_status_is_409(env, status, detail):
     assert not fake.fanout.called
 
 
-def test_mostrador_is_409(env):
-    env(origin="mostrador")
+def _mostrador(env, status="IN_PERSON_PENDING"):
+    fake = env(status, origin="mostrador", mostrador_folio_id="folio-1")
+    fake.mark_piece = MagicMock()
+    patcher = patch.object(MostradorFolioService, "mark_piece_order_canceled", fake.mark_piece)
+    patcher.start()
+    fake.patches.append(patcher)
+    return fake
+
+
+def test_mostrador_pending_order_cancels_to_in_person_canceled(env):
+    fake = _mostrador(env)
+    result = _go()
+    assert result["status"] == "IN_PERSON_CANCELED"
+    assert fake.doc["status_history"][-1]["status"] == "IN_PERSON_CANCELED"
+    c = fake.doc["cancellation"]
+    assert (c["by"], c["group_id"], c["user_id"], c["reason"], c["note"]) == ("seller", SELLER, STORE, "sold", "Se vendió en mostrador")
+    fake.mark_piece.assert_called_once_with("folio-1", str(OID), c["at"])
+    # nothing reopens and nobody is told
+    assert not fake.offers.edit_offer.called
+    assert not fake.pr.edit_part_request.called
+    assert not fake.rsg.insert.called
+    assert "part_request.last_cancellation" not in fake.calls[0][2]
+    assert not fake.fanout.called and not fake.rider_alert.called
+
+
+def test_mostrador_ready_for_pickup_cancel_deletes_pickup_code(env):
+    fake = _mostrador(env, "IN_PERSON_READY_FOR_PICKUP")
+    assert _go()["status"] == "IN_PERSON_CANCELED"
+    fake.delete_code.assert_called_once_with(str(OID))
+    assert fake.mark_piece.called
+
+
+def test_mostrador_completed_order_cannot_be_canceled(env):
+    fake = _mostrador(env, "IN_PERSON_COMPLETED")
     with pytest.raises(HTTPException) as exc:
         _go()
-    assert exc.value.status_code == 409 and exc.value.detail == "Las órdenes de mostrador se cancelan desde el mostrador."
+    assert exc.value.status_code == 409 and exc.value.detail == "Esta orden ya se entregó."
+    assert not fake.mark_piece.called
+
+
+def test_mostrador_already_canceled_is_409(env):
+    fake = _mostrador(env, "IN_PERSON_CANCELED")
+    with pytest.raises(HTTPException) as exc:
+        _go()
+    assert exc.value.status_code == 409 and exc.value.detail == "Esta orden ya fue cancelada."
+    assert not fake.mark_piece.called
+
+
+def test_mostrador_cancel_by_non_member_is_403(env):
+    fake = _mostrador(env)
+    with pytest.raises(HTTPException) as exc:
+        _go(uid=STRANGER)
+    assert exc.value.status_code == 403 and exc.value.detail == "Solo la tienda que vende puede cancelar esta orden."
+    assert not fake.mark_piece.called
+
+
+def test_mostrador_cancel_loses_race_and_leaves_the_piece_alone(env):
+    fake = _mostrador(env)
+    fake.race_lost = True
+    with pytest.raises(HTTPException) as exc:
+        _go()
+    assert exc.value.status_code == 409 and exc.value.detail == svc.CHANGED_MEANWHILE
+    assert not fake.mark_piece.called and not fake.delete_code.called
 
 
 def test_not_seller_is_403(env):

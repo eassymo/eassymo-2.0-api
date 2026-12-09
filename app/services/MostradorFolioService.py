@@ -2215,7 +2215,7 @@ def order_pieces(
 
     picked_ids = {pick.get("piece_id") for pick in picks}
     for piece in pieces.values():
-        if piece.get("order") or piece.get("status") in _DISCARDED_PIECE_STATUSES:
+        if _has_live_order(piece) or piece.get("status") in _DISCARDED_PIECE_STATUSES:
             continue
         if piece.get("piece_id") not in picked_ids:
             raise HTTPException(status_code=400, detail=f"Elige la marca de {piece_name(piece)}.")
@@ -2226,7 +2226,7 @@ def order_pieces(
         piece = pieces.get(piece_id)
         if piece is None:
             raise HTTPException(status_code=400, detail="Piece not found")
-        if piece.get("order"):
+        if _has_live_order(piece):
             raise HTTPException(status_code=409, detail=f"{piece_name(piece)} ya se ordenó. Revisa el pedido.")
         options = piece.get("options") or []
         index = pick.get("option_index")
@@ -3756,6 +3756,21 @@ def confirm(folio_id: str, *, allow_when_assigned: bool = False) -> dict:
     })
 
 
+# An ordered piece in one of these embed states is finished: never pending, never re-delivered, never revived.
+_FINAL_PIECE_ORDER_STATUSES = frozenset({"entregada", "cancelada"})
+
+
+def _has_live_order(piece: dict) -> bool:
+    """The piece has an order that was not canceled; a canceled piece is back at its pre-order stage."""
+    order = piece.get("order")
+    return bool(order) and order.get("status") != "cancelada"
+
+
+def mark_piece_order_canceled(folio_id: str, order_id: str, at: datetime) -> None:
+    """Mark the folio piece that points at this order as canceled (its embed keeps the rest of its data)."""
+    folioRepository.mark_piece_order_canceled(folio_id, order_id, at, _now())
+
+
 def _is_pending_store_piece(piece: dict) -> bool:
     """
     An ordered piece that is handed over in store and not delivered yet (no delivery_mode means tienda).
@@ -3767,7 +3782,7 @@ def _is_pending_store_piece(piece: dict) -> bool:
     chosen = options[index] if isinstance(index, int) and 0 <= index < len(options) else {}
     if (chosen or {}).get("captured_by_buyer"):
         return False
-    return bool(order) and (order.get("delivery_mode") or "tienda") == "tienda" and order.get("status") != "entregada"
+    return bool(order) and (order.get("delivery_mode") or "tienda") == "tienda" and order.get("status") not in _FINAL_PIECE_ORDER_STATUSES
 
 
 def complete_in_person_delivery(folio_id: str) -> dict:
@@ -3847,8 +3862,8 @@ def confirm_pickup(
         _require_seller_folio_editable(folio)
         # Another device may have confirmed this pickup already: never overwrite its evidence.
         embed = next((p.get("order") or {} for p in (folio.get("pieces") or []) if (p.get("order") or {}).get("order_doc_id") == order_id), {})
-        if embed.get("status") == "entregada":
-            raise HTTPException(status_code=400, detail="Order already delivered")
+        if embed.get("status") in _FINAL_PIECE_ORDER_STATUSES:
+            raise HTTPException(status_code=400, detail=f"Order already {'delivered' if embed['status'] == 'entregada' else 'canceled'}")
 
     order_doc = {
         **order_doc,

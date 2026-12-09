@@ -165,6 +165,20 @@ def set_piece_order(id: str, piece_id: str, order: Optional[dict], updated_at) -
     )
 
 
+def mark_piece_order_canceled(id: str, order_id: str, at, updated_at) -> Optional[dict]:
+    """Flag the piece order that points at this Order doc as canceled, keeping the rest of the embed."""
+    return _col().find_one_and_update(
+        {"_id": ObjectId(id)},
+        {"$set": {
+            "pieces.$[p].order.status": "cancelada",
+            "pieces.$[p].order.canceled_at": at,
+            "updated_at": updated_at,
+        }},
+        array_filters=[{"p.order.order_doc_id": order_id}],
+        return_document=ReturnDocument.AFTER,
+    )
+
+
 def set_piece_orders(
     id: str,
     orders: Dict[str, dict],

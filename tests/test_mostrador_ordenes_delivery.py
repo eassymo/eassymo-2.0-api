@@ -74,6 +74,22 @@ def test_deliver_skips_parts_already_delivered(repo):
     assert res["delivered_count"] == 1
 
 
+def test_deliver_with_only_canceled_parts_is_400(repo):
+    repo.doc = _folio([_piece("c", "tienda", status="cancelada")])
+    with pytest.raises(HTTPException) as e:
+        svc.complete_in_person_delivery("fid")
+    assert e.value.status_code == 400 and e.value.detail == "No in-store pieces to deliver"
+    assert repo.saved is None
+
+
+def test_deliver_skips_canceled_parts_and_never_revives_them(repo):
+    repo.doc = _folio([_piece("c", "tienda", status="cancelada"), _piece("t", "tienda")])
+    res = svc.complete_in_person_delivery("fid")
+    states = {p["piece_id"]: p["order"]["status"] for p in repo.saved["pieces"]}
+    assert states == {"c": "cancelada", "t": "entregada"}
+    assert res["delivered_count"] == 1
+
+
 @pytest.fixture
 def order_env(monkeypatch, repo):
     """An in-person order whose folio piece points at it."""

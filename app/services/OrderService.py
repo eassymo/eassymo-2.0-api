@@ -191,10 +191,8 @@ def _assert_order_status_transition(
         )
 
     if new_enum == OrderStatus.IN_PERSON_CANCELED:
-        if current not in (
-            OrderStatus.IN_PERSON_PENDING,
-            OrderStatus.IN_PERSON_READY_FOR_PICKUP,
-        ):
+        from app.services.OrderCancellationService import MOSTRADOR_CANCELABLE
+        if current not in MOSTRADOR_CANCELABLE:
             raise HTTPException(
                 status_code=400,
                 detail="Can only cancel in-person orders that are pending or ready for pickup",
