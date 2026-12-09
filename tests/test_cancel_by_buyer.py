@@ -66,7 +66,7 @@ def env():
             patch.object(svc, "partRequestRepository", pr),
             patch.object(PartRequestService, "close_request_side_effects"),
             patch.object(PickupCodeService, "delete_code"),
-            patch.object(notification_fanout, "fanout_order_canceled_by_buyer", create=True),
+            patch.object(notification_fanout, "fanout_order_canceled_by_buyer"),
             patch.object(NotificationService, "resolve_decisions"),
         ]
         mocks = [p.start() for p in patches]
