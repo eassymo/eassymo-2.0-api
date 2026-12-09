@@ -2182,13 +2182,19 @@ def send_seller_reminder(part_request_id: str, pending_group_ids: List[str], sto
 def close_part_request(part_request_id: str, uid: str, group_id: str) -> Dict[str, Any]:
     """The buyer closes a request. A reopened one (a store canceled) had a pending 'choose' decision: settle it.
     `group_id` is the store the caller acts for (where the grant was checked); the request must be that store's."""
-    from app.services import NotificationService
-
     doc = partRequestRepository.find_one_by_id(part_request_id)
     if not doc:
         raise HTTPException(status_code=404, detail="Part request not found")
     if str(doc.get("creatorGroup") or "") != group_id or not _user_in_group(uid, group_id):
         raise HTTPException(status_code=403, detail="Solo quien creó la solicitud puede cerrarla.")
+    close_request_side_effects(part_request_id)
+    return {"_id": part_request_id, "isActive": False}
+
+
+def close_request_side_effects(part_request_id: str) -> None:
+    """Close a request and settle what hung on it. No auth check: the caller has already proven the right to close."""
+    from app.services import NotificationService
+
     partRequestRepository.edit_part_request(
         part_request_id,
         {"isActive": False, "last_cancellation": None, "updatedAt": datetime.now(ZoneInfo("UTC"))},
@@ -2200,4 +2206,3 @@ def close_part_request(part_request_id: str, uid: str, group_id: str) -> Dict[st
         OrderRepository.clear_request_cancellation(part_request_id, closed=True)
     except Exception:
         pass
-    return {"_id": part_request_id, "isActive": False}

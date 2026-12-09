@@ -4,7 +4,7 @@ from app.schemas.PartRequest import PartRequest
 from enum import Enum
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from typing import List, Literal, Optional
+from typing import List, Literal, Optional, Union
 from bson import ObjectId
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -35,14 +35,16 @@ class DeliveryAssignment(BaseModel):
 
 
 CancelReason = Literal["sold", "no_stock", "damaged", "other"]
+BuyerCancelReason = Literal["bought_elsewhere", "wrong_part", "other"]
 
 
 class OrderCancellation(BaseModel):
-    by: Literal["seller", "support"]
+    by: Literal["seller", "support", "buyer"]
     group_id: str
     user_id: str
-    reason: CancelReason
+    reason: Union[CancelReason, BuyerCancelReason]
     note: Optional[str] = None
+    reopen: Optional[bool] = None  # buyer cancels only, and only for "other": whether the request keeps going
     at: datetime = Field(default_factory=lambda: datetime.now(ZoneInfo('UTC')))
 
     def toJson(self):

@@ -263,3 +263,10 @@ def edit_if_status(id: ObjectId, allowed: list, set_: Dict[str, Any]):
 def cancel_if_status(id: ObjectId, allowed: list, set_: Dict[str, Any]):
     """Cancels only while the order is still in one of the allowed statuses; None when someone got there first."""
     return edit_if_status(id, allowed, set_)
+
+
+def cancel_if_status_unassigned(id: ObjectId, allowed: list, set_: Dict[str, Any]):
+    """Like cancel_if_status, and only while no rider is assigned; None when someone got there first."""
+    set_ = {k: v for k, v in set_.items() if k != "delivery_failures"}
+    return database.db["Orders"].find_one_and_update(
+        {"_id": id, "status": {"$in": allowed}, "delivery_assignment": None}, {"$set": set_}, return_document=True)

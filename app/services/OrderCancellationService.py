@@ -17,9 +17,9 @@ from app.repositories import OrderRepository as orderRepository
 from app.repositories import PartRequestRepository as partRequestRepository
 from app.repositories import RequestStatusByGroupRepository as requestStatusByGroupRepository
 from app.schemas.Offer import OfferStatus
-from app.schemas.Order import CancelReason, Order, OrderCancellation, OrderStatus, is_mostrador_order
+from app.schemas.Order import BuyerCancelReason, CancelReason, Order, OrderCancellation, OrderStatus, is_mostrador_order
 from app.schemas.RequestStatusByGroup import RequestStatusByGroup
-from app.services import MostradorFolioService, NotificationService, PickupCodeService, notification_fanout
+from app.services import MostradorFolioService, NotificationService, PartRequestService, PickupCodeService, notification_fanout
 from app.utils.display_text import display_name
 
 logger = logging.getLogger(__name__)
@@ -38,6 +38,12 @@ MOSTRADOR_CANCELABLE = frozenset({
 })
 NOTE_MAX = 200
 ALREADY_DELIVERED = "Esta orden ya se entregó."
+BUYER_CANCELABLE = frozenset({
+    OrderStatus.WAITING_FOR_CONFIRMATION,
+    OrderStatus.CONFIRMED,
+    OrderStatus.READY_TO_BE_DISPATCHED,
+})
+RIDER_ASSIGNED = "La tienda ya asignó repartidor. Ya no se puede cancelar."
 CHANGED_MEANWHILE = "La orden cambió mientras la cancelabas. Revisa su estado."
 
 
@@ -52,8 +58,8 @@ def _alert(name: str, oid: Any, **kwargs) -> None:
         logger.warning("cancel alert %s failed for order %s: %s", name, oid, type(exc).__name__)
 
 
-def _validate(reason: str, note: Optional[str]) -> Optional[str]:
-    if reason not in get_args(CancelReason):
+def _validate(reason: str, note: Optional[str], reasons=CancelReason) -> Optional[str]:
+    if reason not in get_args(reasons):
         raise HTTPException(status_code=422, detail="Motivo no válido.")
     clean = (note or "").strip()
     if len(clean) > NOTE_MAX:
@@ -201,4 +207,108 @@ def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) 
     remaining = len(list(offerRepository.find(
         {"request_id": request_id, "status": {"$in": [OfferStatus.created.value, OfferStatus.pending_approval.value]}})))
     _alert("fanout_order_canceled", oid, order=result, remaining_offers=remaining)
+    return result
+
+
+def _status_value(doc: Dict[str, Any]) -> Optional[str]:
+    status = doc.get("status")
+    return status.value if isinstance(status, OrderStatus) else status
+
+
+def _is_pickup(doc: Dict[str, Any]) -> bool:
+    return (doc.get("part_request") or {}).get("fulfillment_type") == "pickup"
+
+
+def _buyer_block(doc: Dict[str, Any]) -> Optional[str]:
+    """The 409 sentence for why the buyer cannot cancel this order now, or None when they can."""
+    status = _status_value(doc)
+    if is_mostrador_order(doc.get("origin"), doc.get("mostrador_folio_id")):
+        return "Esta orden se cancela desde su folio."
+    if status in (OrderStatus.CANCELED.value, OrderStatus.IN_PERSON_CANCELED.value):
+        return "Esta orden ya fue cancelada."
+    if status == OrderStatus.DISPATCHED.value:
+        return "Tu pedido ya va en camino. Ya no se puede cancelar."
+    if status == OrderStatus.WAITING_FOR_COLLECTION.value:
+        return RIDER_ASSIGNED
+    cancelable = {s.value for s in BUYER_CANCELABLE}
+    if _is_pickup(doc):
+        cancelable.add(OrderStatus.WAITING_FOR_CUSTOMER_PICKUP.value)
+    if status not in cancelable:
+        return ALREADY_DELIVERED
+    if not _is_pickup(doc) and doc.get("delivery_assignment"):
+        return RIDER_ASSIGNED
+    return None
+
+
+def _canceled_by_buyer(doc: Dict[str, Any]) -> bool:
+    return _status_value(doc) == OrderStatus.CANCELED.value and (doc.get("cancellation") or {}).get("by") == "buyer"
+
+
+def _best_effort(what: str, oid: Any, fn, *args) -> None:
+    """Everything after the order flipped is cleanup: a failure is logged and never fails the cancel."""
+    try:
+        fn(*args)
+    except Exception as exc:
+        logger.warning("%s failed for order %s: %s", what, oid, type(exc).__name__)
+
+
+def cancel_by_buyer(order_id: str, uid: str, group_id: str, reason: str, note: Optional[str],
+                    reopen: bool = True) -> Dict[str, Any]:
+    clean_note = _validate(reason, note, BuyerCancelReason)
+    try:
+        oid = ObjectId(order_id)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Order not found")
+    docs = list(orderRepository.find_by_id(oid))
+    if not docs:
+        raise HTTPException(status_code=404, detail="Order not found")
+    doc = docs[0]
+
+    buyer_group = str(doc.get("group") or "")
+    if not buyer_group or group_id != buyer_group or not _user_in_group(uid, buyer_group):
+        raise HTTPException(status_code=403, detail="Solo quien hizo el pedido puede cancelarlo.")
+    if _canceled_by_buyer(doc):
+        return Order(**doc).toJson()  # a retry: it is already done and nothing runs twice
+    block = _buyer_block(doc)
+    if block:
+        raise HTTPException(status_code=409, detail=block)
+
+    status = _status_value(doc)
+    pickup = _is_pickup(doc)
+    reopens = reason == "wrong_part" or (reason == "other" and reopen)
+    cancellation = OrderCancellation(by="buyer", group_id=buyer_group, user_id=uid, reason=reason, note=clean_note,
+                                     reopen=reopen if reason == "other" else None, at=datetime.now(timezone.utc))
+    order = Order(**doc)
+    order.change_status("CANCELED")
+    order_json = order.toJson()
+    update = orderRepository.cancel_if_status if pickup else orderRepository.cancel_if_status_unassigned
+    # Only the state we just read may be canceled: a rider assigned or a teammate acting meanwhile means we change nothing.
+    updated = update(oid, [status], {
+        "status": order_json["status"],
+        "status_history": order_json["status_history"],
+        "updated_at": order_json["updated_at"],
+        "cancellation": cancellation.model_dump(),
+        "part_request.isActive": reopens,
+    })
+    if updated is None:
+        fresh = list(orderRepository.find_by_id(oid))
+        if fresh and _canceled_by_buyer(fresh[0]):
+            return Order(**fresh[0]).toJson()  # a double tap: the other one won
+        raise HTTPException(status_code=409, detail=(_buyer_block(fresh[0]) if fresh else None) or CHANGED_MEANWHILE)
+
+    offer = doc.get("offer") or {}
+    request_id = str((doc.get("part_request") or {}).get("_id") or offer.get("request_id"))
+    if reopens:
+        _best_effort("request reopen", oid, partRequestRepository.edit_part_request, request_id,
+                     {"status": "Created", "isActive": True})
+    else:
+        _best_effort("request close", oid, PartRequestService.close_request_side_effects, request_id)
+    # the store did nothing wrong: its offer goes back to being quotable, never to "no stock"
+    _best_effort("offer reset", oid, offerRepository.edit_offer, str(offer.get("_id")),
+                 {"status": OfferStatus.created.value})
+    _best_effort("pickup code cleanup", oid, PickupCodeService.delete_code, str(oid))
+    _best_effort("resolve decisions", oid, NotificationService.resolve_decisions, f"order:{oid}:confirm")
+
+    result = Order(**updated).toJson()
+    _alert("fanout_order_canceled_by_buyer", oid, order=result)
     return result
