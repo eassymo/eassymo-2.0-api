@@ -105,7 +105,7 @@ def test_edit_offer_clears_flag():
         written.update(data)
         return {"_id": ObjectId(OID), **data}
 
-    with patch.object(OfferService.offerRepository, "edit_offer", side_effect=fake_edit), \
+    with patch.object(OfferService.offerRepository, "edit_offer_from", side_effect=fake_edit), \
          patch.object(OfferService.brandService, "insert"), \
          patch.object(OfferService.guaranteeService, "insert"):
         result = OfferService.edit_offer(OID, payload)

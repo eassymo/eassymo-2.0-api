@@ -128,6 +128,13 @@ def edit_offer(offer_uid: str, offer_data: dict):
     return database.db["Offers"].find_one_and_update({"_id": offer_id}, {"$set": offer_data}, return_document=ReturnDocument.AFTER)
 
 
+def edit_offer_from(offer_uid: str, offer_data: dict):
+    """Apply the edit and return the offer as it was before it (None when it is gone), so the caller sees the status
+    it moved from without a race: of two concurrent sends, only one finds the draft."""
+    return database.db["Offers"].find_one_and_update(
+        {"_id": ObjectId(offer_uid)}, {"$set": offer_data}, return_document=ReturnDocument.BEFORE)
+
+
 def claim_status(offer_id: str, from_status: str, to_status: str) -> bool:
     """Move the offer to `to_status` only if it is still `from_status`; False when someone moved or removed it first."""
     return database.db["Offers"].find_one_and_update(
