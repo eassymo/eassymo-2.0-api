@@ -1,3 +1,4 @@
+import re
 """Authorization and security invariant tests."""
 
 import pytest
@@ -82,6 +83,9 @@ def test_assert_group_membership_denies_outsider(mock_find_group, mock_find_user
 def test_cors_allowlist_is_not_wildcard():
     assert "*" not in CORS_ALLOW_ORIGINS
     assert "localhost" in CORS_LOCALHOST_REGEX
-    assert "eassymo.com" in CORS_EASSYMO_REGEX
+    for origin in ("https://eassymo.com", "https://www.eassymo.com", "https://eassymo.mx", "https://www.eassymo.mx"):
+        assert re.fullmatch(CORS_EASSYMO_REGEX, origin)
+    for origin in ("https://evil-eassymo.com", "https://eassymo.com.evil.io", "http://eassymo.com"):
+        assert not re.fullmatch(CORS_EASSYMO_REGEX, origin)
     assert "https://eassymo.com" in CORS_ALLOW_ORIGINS
     assert "https://eassymo.mx" in CORS_ALLOW_ORIGINS

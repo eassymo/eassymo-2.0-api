@@ -424,8 +424,8 @@ STORED_DATES = dict(
     last_widened_at=datetime(2026, 11, 27, 12, 30, tzinfo=timezone.utc),
     last_cancellation={"order_id": "o1", "store_group_id": OTHER_STORE, "store_name": "Otra", "reason": "no_stock",
                        "note": "", "at": datetime(2026, 11, 27, 13, 0, tzinfo=timezone.utc)},
-    change_log=[{"by": "b1", "at": CHANGED_AT, "fields": []}],
-    removing={"by": "b1", "at": REMOVED_AT},
+    change_log=[{"by": "buyer-user-1", "at": CHANGED_AT, "fields": []}],
+    removing={"by": "buyer-user-1", "at": REMOVED_AT},
 )
 
 
@@ -441,7 +441,8 @@ def test_unenriched_read_of_a_stored_doc_with_dates_is_200(uid, group):
     assert body["last_widened_at"] == "2026-11-27T12:30:00.000Z"
     assert body["offers"] == []
     assert "removing" not in body and "change_log" not in body
-    assert "b1" not in str({k: v for k, v in body.items() if k not in ("creatorUser", "vehicleInformation")})
+    # The editor's id lives only in change_log/removing; a plain "b1" also matched generated ids ("6b1…").
+    assert "buyer-user-1" not in str({k: v for k, v in body.items() if k not in ("creatorUser", "vehicleInformation")})
 
 
 NON_COMPATIBLE = [{"group_id": STORE, "reason": "armadora"}, {"group_id": OTHER_STORE, "reason": "sistemas"}]
