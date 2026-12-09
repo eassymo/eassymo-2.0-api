@@ -169,3 +169,15 @@ def test_a_canceled_counter_order_does_not_block_reselecting():
     for call in orders.find_one.call_args_list:
         assert call.args[0]["status"] == {"$nin": ["CANCELED", "IN_PERSON_CANCELED"]}
     assert orders.find_one.called
+
+
+def test_selecting_writes_only_the_changed_fields_so_dates_stay_dates(sel):
+    _, pr_repo, _, _ = sel
+    svc.change_offer_status("req-1", "offer-b", "selected", "tok")
+    pr_repo.edit_part_request.assert_called_once()
+    request_id, saved = pr_repo.edit_part_request.call_args.args
+    assert request_id == "req-1"
+    assert set(saved) == {"status", "last_cancellation", "updatedAt"}
+    assert saved["status"] == "Offer_selected"
+    assert isinstance(saved["updatedAt"], datetime)
+    assert "createdAt" not in saved

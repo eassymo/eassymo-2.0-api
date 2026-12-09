@@ -111,6 +111,17 @@ def find_by_request_ids(request_ids, group_id, additional_filters: None | Dict[s
     return database.db["Offers"].find(filters).sort("_id", DESCENDING)
 
 
+def find_state_offers(request_ids, group_id=None):
+    """Just what the dashboard state reads from each offer; one group's offers when `group_id` is given."""
+    if not request_ids:
+        return []
+    filters = {"request_id": {"$in": list(request_ids)}}
+    if group_id:
+        filters["group_id"] = group_id
+    return list(database.db["Offers"].find(
+        filters, {"request_id": 1, "status": 1, "call_center_that_posted_offer": 1}))
+
+
 def distinct_request_ids_for_group(group_id: str, request_ids):
     """Which of `request_ids` this seller group has answered (any offer status, "sin stock" included)."""
     if not request_ids:

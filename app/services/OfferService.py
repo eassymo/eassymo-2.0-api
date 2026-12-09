@@ -605,10 +605,15 @@ def change_offer_status(request_id: str, offer_id: str, status: str, user_token:
                 order_json.pop("_id")
                 inserted_order = orderRepository.insert(order_json)
                 order_id = str(inserted_order.inserted_id)
-                part_request_json = part_request.toJson()
-                part_request_json.pop('_id')
+                # Only what choosing changes. Writing toJson() back stored createdAt/updatedAt as ISO text.
                 partRequestRepository.edit_part_request(
-                    request_id, part_request_json)
+                    request_id,
+                    {
+                        "status": PartRequestStatus.OFFER_SELECTED.value,
+                        "last_cancellation": None,
+                        "updatedAt": part_request.updatedAt,
+                    },
+                )
 
         offer_json = offer.toJson()
         offer_json.pop('_id')
