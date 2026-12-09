@@ -50,6 +50,13 @@ import unicodedata
 import pymongo
 
 from app.services import RouteService
+from app.services import dashboard_states
+from app.services.dashboard_states import (
+    count_offers_for_dashboard as __count_offers_for_grouped_dashboard,
+    offer_posted_via_call_center as _offer_posted_via_call_center,
+    offer_status_value as _offer_status_value,
+    part_request_has_commissioner as _part_request_has_commissioner,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -684,7 +691,9 @@ def find_grouped(
         created_at: str,
         search_argument: str,
         page: int = 1,
-        limit: int = 10
+        limit: int = 10,
+        state: Optional[str] = None,
+        open_only: bool = False
 ):
     try:
         filters = __format_grouped_filters(
@@ -699,13 +708,29 @@ def find_grouped(
 
         role = int(group_role)
 
-        if (role == 2):
+        # Sellers only ever see open requests. Buyers do on Inicio (open_only, or a state filter); Transacciones and the
+        # vehicle monitor read this same route and keep the ordered ones.
+        valid_state = state in dashboard_states.states_for_role(role)
+        if role == GroupType.CAR_SHOP.value or open_only or valid_state:
             filters["status"] = PartRequestStatus.CREATED.value
 
         skip = (page - 1) * limit
 
-        part_requests = list(
-            partRequestRepository.find_grouped(filters, skip, limit))
+        query_filters = filters
+        total_count = None
+        if valid_state:
+            if role == GroupType.CAR_SHOP.value:
+                filters["$and"].append({"creatorGroup": {"$ne": group_id}})
+            states = __dashboard_states_by_request_id(filters, group_id, role)
+            matching_ids = [ObjectId(rid) for rid, value in states.items() if value == state]
+            total_count = len(matching_ids)
+            query_filters = {"$and": [filters, {"_id": {"$in": matching_ids}}]}
+
+        if total_count == 0:
+            part_requests = []
+        else:
+            part_requests = list(
+                partRequestRepository.find_grouped(query_filters, skip, limit))
 
         if len(part_requests) == 0:
             return {
@@ -718,14 +743,10 @@ def find_grouped(
                 }
             }
 
-        print(part_requests)
-
         grouped_by_created_date = {}
 
         part_requests = [PartRequest(**part_request)
                          for part_request in part_requests]
-
-        print(part_requests)
 
         found_offers = __find_offers_for_requests(
             part_requests, group_id if role == GroupType.CAR_SHOP.value else None)
@@ -735,7 +756,7 @@ def find_grouped(
 
         for part_request in part_requests:
 
-            date_string = part_request.createdAt.strftime('%Y-%m-%d')
+            date_string = __mexico_day(part_request.createdAt)
 
             if grouped_by_created_date.get(date_string) == None:
                 grouped_by_created_date[date_string] = [part_request]
@@ -750,7 +771,8 @@ def find_grouped(
                 part_requests=grouped_by_created_date[date_key]
             ))
 
-        total_count = partRequestRepository.count_grouped(filters)
+        if total_count is None:
+            total_count = partRequestRepository.count_grouped(filters)
 
         return {
             "data": [grouped_part_request.toJson() for grouped_part_request in grouped_part_requests],
@@ -764,6 +786,50 @@ def find_grouped(
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f'Error finding grouped requests {e}')
+
+
+_DASHBOARD_TZ = ZoneInfo("America/Mexico_City")
+
+
+def __mexico_day(created_at: datetime) -> str:
+    """Day bucket in Mexico time; values stored without a zone are UTC."""
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=ZoneInfo("UTC"))
+    return created_at.astimezone(_DASHBOARD_TZ).strftime('%Y-%m-%d')
+
+
+def __dashboard_states_by_request_id(filters, group_id: str, role: int) -> Dict[str, Optional[str]]:
+    """{request id: Inicio state} for every open request the filters match (bounded by the open backlog)."""
+    docs = list(partRequestRepository.find_open_for_states(filters))
+    ids = [str(doc["_id"]) for doc in docs]
+    offers_by_request: Dict[str, list] = {}
+    for offer in offerRepository.find_state_offers(
+            ids, group_id if role == GroupType.CAR_SHOP.value else None):
+        offers_by_request.setdefault(str(offer.get("request_id")), []).append(offer)
+    return {
+        str(doc["_id"]): dashboard_states.dashboard_state(doc, offers_by_request.get(str(doc["_id"]), []), role)
+        for doc in docs
+    }
+
+
+def count_grouped_states(group_id: str, group_role: str) -> Dict[str, int]:
+    """Chip counts for Inicio: same open requests as the list for that role, no search."""
+    try:
+        role = int(group_role)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="group_role must be 1 or 2")
+    names = dashboard_states.states_for_role(role)
+    if not names:
+        raise HTTPException(status_code=400, detail="group_role must be 1 or 2")
+    filters = __format_grouped_filters(group_id, str(role), None, None, None, None, None)
+    filters["status"] = PartRequestStatus.CREATED.value
+    if role == GroupType.CAR_SHOP.value:
+        filters["$and"].append({"creatorGroup": {"$ne": group_id}})
+    counts = {name: 0 for name in names}
+    for value in __dashboard_states_by_request_id(filters, group_id, role).values():
+        if value in counts:
+            counts[value] += 1
+    return counts
 
 
 def find_unquoted_for_seller(group_id: str, limit: int = 200):
@@ -914,62 +980,10 @@ def __filter_part_offer_by_request_id(offers: List[Offer], request: PartRequest,
     return matching_offers
 
 
-def _part_request_has_commissioner(request: PartRequest) -> bool:
-    raw = getattr(request, "commissioner_group", None)
-    if raw is None:
-        return False
-    return len(str(raw).strip()) > 0
-
-
-def _offer_status_value(offer: Offer) -> str:
-    status = offer.status
-    return status.value if isinstance(status, OfferStatus) else str(status)
-
-
 def _normalize_group_id_for_offer_filter(raw) -> str:
     if raw is None:
         return ""
     return str(raw).strip()
-
-
-def _group_nested_has_id(group_nested) -> bool:
-    """True if nested group/call_center object carries an id (from DB _id)."""
-    if group_nested is None:
-        return False
-    if isinstance(group_nested, dict):
-        oid = group_nested.get("_id") or group_nested.get("id")
-        return bool(oid is not None and str(oid).strip())
-    oid = getattr(group_nested, "id", None)
-    if oid is not None:
-        return bool(str(oid).strip())
-    alt = getattr(group_nested, "_id", None)
-    return bool(str(alt or "").strip())
-
-
-def _offer_posted_via_call_center(offer: Offer) -> bool:
-    return _group_nested_has_id(getattr(offer, "call_center_that_posted_offer", None))
-
-
-def __count_offers_for_grouped_dashboard(offers_for_request: List[Offer], request: PartRequest) -> int:
-    """
-    Dashboard list badge for GET /partRequest/grouped counts:
-    - Created,
-    - Pending_Approval when the request has a commissioner or the offer was
-      posted via a call center,
-    - Workshop_Approval_Pending (awaiting workshop technical validation).
-    """
-    has_commissioner = _part_request_has_commissioner(request)
-    n = 0
-    for offer in offers_for_request:
-        sv = _offer_status_value(offer)
-        if sv == OfferStatus.created.value:
-            n += 1
-        elif sv == OfferStatus.workshop_approval_pending.value:
-            n += 1
-        elif sv == OfferStatus.pending_approval.value:
-            if has_commissioner or _offer_posted_via_call_center(offer):
-                n += 1
-    return n
 
 
 def __format_grouped_filters(

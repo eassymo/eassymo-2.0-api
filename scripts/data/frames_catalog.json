@@ -1182,12 +1182,12 @@
  },
  {
   "code": "V.N3.I1",
-  "name": "Invitaciones pendientes (vales)",
-  "description": "Vales de las invitaciones a cotizar pendientes en Vendiendo",
+  "name": "Invitaciones pendientes",
+  "description": "Enlace 'Invitaciones N' al final de los filtros de Vendiendo; abre las invitaciones a cotizar",
   "pov": "vendedor",
   "route": "/dashboard-v3",
   "sample": null,
-  "element": "Vales 'Te invitaron a cotizar'",
+  "element": "Enlace 'Invitaciones N'",
   "steps": null,
   "grants": [
    "offers.view_incoming",
@@ -1304,13 +1304,13 @@
  },
  {
   "code": "V.N3.S1.P",
-  "name": "Piezas por cotizar",
-  "description": "Hoja con todas las piezas que aún no cotizas",
+  "name": "Filtro Por cotizar",
+  "description": "Filtro de Inicio que deja solo las solicitudes que aún no cotizas",
   "pov": "vendedor",
   "route": "/dashboard-v3",
   "sample": "solicitud entrante",
-  "element": "Hoja 'Por cotizar'",
-  "steps": "Abrir piezas por cotizar",
+  "element": "Filtro 'Por cotizar N'",
+  "steps": "Tocar el filtro Por cotizar",
   "grants": [
    "offers.view_incoming",
    "offers.view_all"

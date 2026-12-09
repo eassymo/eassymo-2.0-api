@@ -65,7 +65,11 @@ def find_grouped(
         None, title="created_at"),
     page: Optional[int] = Query(1, title="page", description="Page number"),
     limit: Optional[int] = Query(
-        10, title="limit", description="Items per page")
+        10, title="limit", description="Items per page"),
+    state: Optional[str] = Query(
+        None, title="state", description="Inicio filter: offers|waiting (buyer), unquoted|approval|sent|unsent (seller)"),
+    open_only: Optional[bool] = Query(
+        False, title="open_only", description="Inicio: only open (Created) requests; sellers always get only those")
 ):
     try:
         part_requests = partRequestService.find_grouped(
@@ -77,10 +81,24 @@ def find_grouped(
             created_at,
             search_argument,
             page,
-            limit
+            limit,
+            state=state,
+            open_only=bool(open_only),
         )
 
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(part_requests))
+    except Exception as e:
+        return error_json_response(e)
+
+
+@partRequestRouter.get("/grouped/counts", response_description="Inicio filter chip counts for a group", tags=["PartRequest"])
+def find_grouped_counts(
+    group_id: str = Query(..., title="group_id"),
+    group_role: str = Query(..., title="group_role", description="1 buyer, 2 seller"),
+):
+    try:
+        counts = partRequestService.count_grouped_states(group_id, group_role)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(counts))
     except Exception as e:
         return error_json_response(e)
 

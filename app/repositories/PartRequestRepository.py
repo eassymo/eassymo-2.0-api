@@ -110,6 +110,10 @@ def find_sister_part_requests(specific_order_uid: str, status: Optional[str]):
     return database.db["PartRequests"].find(filters, {"part": 1, "_id": 1})
 
 
+# createdAt as a date even where it was stored as ISO text; one unparseable value sorts last instead of failing the page.
+_SORT_AT = {"$convert": {"input": "$createdAt", "to": "date", "onError": None, "onNull": None}}
+
+
 def find_grouped(filters, skip: int = 0, limit: int = 10):
     return database.db["PartRequests"].aggregate([
         {
@@ -135,17 +139,16 @@ def find_grouped(filters, skip: int = 0, limit: int = 10):
                 "preserveNullAndEmptyArrays": True
             }
         },
-        {
-            "$sort": {
-                "createdAt": -1
-            }
-        },
+        # Some requests stored createdAt as ISO text: read both forms as a date so the order is true.
+        {"$addFields": {"_sortAt": _SORT_AT}},
+        {"$sort": {"_sortAt": -1, "_id": -1}},
         {
             "$skip": skip
         },
         {
             "$limit": limit
-        }
+        },
+        {"$project": {"_sortAt": 0}},
     ])
 
 
@@ -158,6 +161,11 @@ def find_open_ids(filters):
     return [doc["_id"] for doc in database.db["PartRequests"].find(filters, {"_id": 1})]
 
 
+def find_open_for_states(filters):
+    """What the dashboard state needs from each matching request (no offers, no joins)."""
+    return list(database.db["PartRequests"].find(filters, {"_id": 1, "status": 1, "commissioner_group": 1}))
+
+
 def _unquoted_match(filters, excluded_ids):
     return {"$and": [filters, {"_id": {"$nin": list(excluded_ids)}}]} if excluded_ids else filters
 
@@ -166,7 +174,8 @@ def find_unquoted(filters, excluded_ids, limit: int = 200):
     """Newest first, with the buyer's group as group_info (same lookup as find_grouped)."""
     return database.db["PartRequests"].aggregate([
         {"$match": _unquoted_match(filters, excluded_ids)},
-        {"$sort": {"createdAt": -1}},
+        {"$addFields": {"_sortAt": _SORT_AT}},
+        {"$sort": {"_sortAt": -1, "_id": -1}},
         {"$limit": limit},
         {
             "$lookup": {
@@ -177,6 +186,7 @@ def find_unquoted(filters, excluded_ids, limit: int = 200):
             }
         },
         {"$unwind": {"path": "$group_info", "preserveNullAndEmptyArrays": True}},
+        {"$project": {"_sortAt": 0}},
     ])
 
 
