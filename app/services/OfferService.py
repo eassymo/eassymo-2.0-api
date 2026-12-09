@@ -1,3 +1,4 @@
+import logging
 from bson import ObjectId
 from app.repositories import OfferRepository as offerRepository
 from app.repositories import GroupRepository as groupRepository
@@ -31,6 +32,8 @@ from app.utils.notifications import send_notification
 
 from app.repositories import ListsRepository as listsRepository
 from app.repositories import RequestStatusByGroupRepository as requestStatusByGroupRepository
+
+logger = logging.getLogger(__name__)
 
 
 def _group_acts_as_callcenter(group: GroupSchema) -> bool:
@@ -350,6 +353,32 @@ def __format_offer_list(offer_list):
     return formatted_offers
 
 
+# The offer creator saves the option being typed as a draft and sends it later through edit_offer, so the
+# buyer's «Nueva oferta» (or the approvers' request) goes out when a draft becomes a sent offer, once.
+_SENT_FROM_DRAFT = {OfferStatus.created.value, OfferStatus.pending_approval.value}
+
+
+def _notify_if_draft_was_sent(previous: dict, edited: dict, offer_id: str) -> None:
+    if _status_value(previous.get("status")) != OfferStatus.pending_changes.value:
+        return
+    if _status_value(edited.get("status")) not in _SENT_FROM_DRAFT:
+        return
+    try:
+        part_request_data = partRequestRepository.find_one_by_id(str(edited.get("request_id") or ""))
+        if part_request_data is None:
+            return
+        from app.services import notification_fanout
+
+        notification_fanout.fanout_offer_after_insert(
+            offer_payload={k: v for k, v in edited.items() if k != "_id"},
+            part_request=PartRequest(**part_request_data).toJson(),
+            offer_id=offer_id,
+        )
+    except Exception:
+        # The offer is saved; a missed notice must not turn the send into an error.
+        logger.exception("offer %s sent from draft: notice failed", offer_id)
+
+
 def _resolve_decisions_quietly(key: str) -> None:
     try:
         NotificationService.resolve_decisions(key)
@@ -444,10 +473,12 @@ def edit_offer(offer_uid: str, payload: Offer):
         offer_json.pop("_id")
         # An edited offer is the store's answer to any change the buyer made to the part.
         offer_json["before_change"] = False
-        edited_offer = offerRepository.edit_offer(offer_uid, offer_json)
-        if edited_offer is None:
+        previous = offerRepository.edit_offer_from(offer_uid, offer_json)
+        if previous is None:
             # The store withdrew it (moved to OffersArchive) while this editor was still open.
             raise HTTPException(status_code=404, detail="Esta opción ya no existe.")
+        edited_offer = {**previous, **offer_json}
+        _notify_if_draft_was_sent(previous, edited_offer, offer_uid)
 
         brand_payload = Brand(label=payload.brand, user_uid=payload.user_uid)
         brandService.insert(brand_payload)
