@@ -1,4 +1,4 @@
-"""The selling store backs out of an order while the part is still at the store.
+"""The selling store backs out of an order that has not been delivered.
 
 The order flips to CANCELED with one conditional update (so two members acting at once cannot both win),
 and only then does the buyer's request reopen and the notices go out.
@@ -29,9 +29,11 @@ SELLER_CANCELABLE = frozenset({
     OrderStatus.READY_TO_BE_DISPATCHED,
     OrderStatus.WAITING_FOR_COLLECTION,
     OrderStatus.WAITING_FOR_CUSTOMER_PICKUP,
+    OrderStatus.DISPATCHED,
 })
 NOTE_MAX = 200
-LEFT_THE_STORE = "La pieza ya salió de la tienda."
+ALREADY_DELIVERED = "Esta orden ya se entregó."
+CHANGED_MEANWHILE = "La orden cambió mientras la cancelabas. Revisa su estado."
 
 
 def _user_in_group(uid: Optional[str], group_id: Optional[str]) -> bool:
@@ -87,7 +89,7 @@ def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) 
     if status == OrderStatus.CANCELED.value:
         raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
     if status not in {s.value for s in SELLER_CANCELABLE}:
-        raise HTTPException(status_code=409, detail=LEFT_THE_STORE)
+        raise HTTPException(status_code=409, detail=ALREADY_DELIVERED)
 
     cancellation = OrderCancellation(by="seller", group_id=seller_group, user_id=uid, reason=reason,
                                      note=clean_note, at=datetime.now(timezone.utc))
@@ -115,7 +117,7 @@ def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) 
         "part_request.isActive": True,
     })
     if updated is None:
-        raise HTTPException(status_code=409, detail=LEFT_THE_STORE)
+        raise HTTPException(status_code=409, detail=CHANGED_MEANWHILE)
 
     offer_id = offer.get("_id")
     offerRepository.edit_offer(str(offer_id), {"status": OfferStatus.no_inventory.value})
@@ -130,8 +132,9 @@ def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) 
 
     result = Order(**updated).toJson()
     if doc.get("delivery_assignment"):
-        # the rider's copy keeps the assignment so the alert can say whether to return the part
-        _alert("fanout_delivery_canceled", oid, order={**result, "delivery_assignment": doc["delivery_assignment"]})
+        # the rider's copy keeps the assignment; a dispatched order is already on the road, so the part goes back
+        _alert("fanout_delivery_canceled", oid, order={**result, "delivery_assignment": doc["delivery_assignment"]},
+               left_store=status == OrderStatus.DISPATCHED.value)
     try:
         NotificationService.resolve_decisions(f"order:{oid}:confirm")
     except Exception as exc:

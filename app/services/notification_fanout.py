@@ -735,8 +735,9 @@ def fanout_delivery_reassigned(*, order: Dict[str, Any], previous_assignment: Op
     ))
 
 
-def fanout_delivery_canceled(*, order: Dict[str, Any]) -> None:
-    after_pickup = bool(order.get("picked_up_at"))
+def fanout_delivery_canceled(*, order: Dict[str, Any], left_store: bool = False) -> None:
+    """left_store: the order was already En ruta when canceled, so the part goes back even if pickup was never scanned."""
+    after_pickup = left_store or bool(order.get("picked_up_at"))
     _send_one(_rider_notification(
         order.get("delivery_assignment"), order, NotificationType.DELIVERY_CANCELED,
         "Cancelaron la orden",

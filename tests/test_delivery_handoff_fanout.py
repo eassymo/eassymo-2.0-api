@@ -56,6 +56,12 @@ def test_canceled_after_pickup_says_devuelvela_a_la_tienda(sent):
     assert "No la recojas" not in stored[0]["metaData"]["body"]
 
 
+def test_canceled_while_en_route_says_devuelvela_even_without_pickup(sent):
+    stored, _ = sent
+    fanout.fanout_delivery_canceled(order=_order(ACCOUNT), left_store=True)
+    assert stored[0]["metaData"]["body"].endswith("Devuélvela a la tienda.")
+
+
 def test_handed_off_tells_the_store_and_flags_an_unverified_pickup(sent):
     stored, _ = sent
     fanout.fanout_delivery_handed_off(order=_order(ACCOUNT, picked_up_at="2026-11-21T20:00:00Z"))

@@ -1,4 +1,4 @@
-"""cancel_by_seller: the selling store backs out of an order that is still at the store."""
+"""cancel_by_seller: the selling store backs out of an order that is has not been delivered."""
 from datetime import datetime
 from unittest.mock import MagicMock, patch
 
@@ -87,8 +87,8 @@ def test_each_cancelable_status_cancels(env, status):
 
 
 @pytest.mark.parametrize("status,detail", [
-    ("DISPATCHED", "La pieza ya salió de la tienda."),
-    ("RECIEVED", "La pieza ya salió de la tienda."),
+    ("RECIEVED", "Esta orden ya se entregó."),
+    ("IN_PERSON_COMPLETED", "Esta orden ya se entregó."),
     ("CANCELED", "Esta orden ya fue cancelada."),
 ])
 def test_not_cancelable_status_is_409(env, status, detail):
@@ -132,7 +132,7 @@ def test_race_loser_gets_409_and_nothing_else_changes(env):
     fake.race_lost = True
     with pytest.raises(HTTPException) as exc:
         _go()
-    assert exc.value.status_code == 409 and exc.value.detail == "La pieza ya salió de la tienda."
+    assert exc.value.status_code == 409 and exc.value.detail == "La orden cambió mientras la cancelabas. Revisa su estado."
     fake.offers.edit_offer.assert_not_called()
     fake.pr.edit_part_request.assert_not_called()
     fake.rsg.insert.assert_not_called()
@@ -193,3 +193,53 @@ def test_the_order_carries_the_cancel_so_comprando_can_see_it(env):
     last = fake.doc["part_request.last_cancellation"]
     assert last["order_id"] == str(OID) and last["store_group_id"] == SELLER and last["reason"] == "sold"
     assert fake.doc["part_request.isActive"] is True
+
+
+RIDER = {"type": "group_member", "user_id": "rider-1", "assigned_at": datetime.utcnow()}
+
+
+def _rider_body(env, status, **extra):
+    """Cancel with the real rider fanout and return the body the rider would read."""
+    fake = env(status, delivery_assignment=RIDER, **extra)
+    fake.patches[9].stop()
+    try:
+        with patch.object(notification_fanout, "_send_one") as send:
+            _go()
+    finally:
+        fake.patches[9].start()
+    return send.call_args.args[0].metaData["body"]
+
+
+def test_dispatched_order_can_be_canceled(env):
+    fake = env("DISPATCHED", delivery_assignment=RIDER)
+    assert _go()["status"] == "CANCELED"
+    fake.pr.edit_part_request.assert_called_once()
+    assert fake.pr.edit_part_request.call_args.args[1]["status"] == "Created"
+    assert fake.rider_alert.call_args.kwargs["left_store"] is True
+
+
+def test_dispatched_cancel_tells_rider_to_return_without_picked_up_at(env):
+    assert not _doc("DISPATCHED").get("picked_up_at")
+    assert _rider_body(env, "DISPATCHED").endswith("Devuélvela a la tienda.")
+
+
+def test_waiting_for_collection_cancel_tells_rider_not_to_pick_up(env):
+    body = _rider_body(env, "WAITING_FOR_COLLECTION")
+    assert body.endswith("No la recojas.")
+
+
+def test_received_order_cannot_be_canceled(env):
+    env("RECIEVED")
+    with pytest.raises(HTTPException) as exc:
+        _go()
+    assert exc.value.status_code == 409 and exc.value.detail == "Esta orden ya se entregó."
+
+
+def test_cancel_loses_race_when_status_moved(env):
+    fake = env("DISPATCHED", delivery_assignment=RIDER)
+    fake.race_lost = True
+    with pytest.raises(HTTPException) as exc:
+        _go()
+    assert exc.value.status_code == 409
+    assert exc.value.detail == "La orden cambió mientras la cancelabas. Revisa su estado."
+    fake.rider_alert.assert_not_called()

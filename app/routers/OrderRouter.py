@@ -272,7 +272,7 @@ class CancelBySellerBody(BaseModel):
     note: Optional[str] = Field(None, max_length=200)
 
 
-@orderRouter.post("/{id}/cancel-by-seller", description="The selling store cancels an order that is still at the store",
+@orderRouter.post("/{id}/cancel-by-seller", description="The selling store cancels an order that has not been delivered",
                   tags=["Orders"], dependencies=[Depends(authz.require_grant(grant_keys.ORDERS_CHANGE_STATUS))])
 def cancel_by_seller(request: Request, id: str, data: CancelBySellerBody):
     try:

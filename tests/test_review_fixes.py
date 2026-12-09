@@ -84,6 +84,6 @@ def test_closing_a_request_also_closes_the_quote_reminders_and_the_orders_snapsh
 
 def test_error_message_keeps_the_409_text_for_the_client():
     from app.utils.ResponseUtils import error_json_response
-    body = error_json_response(HTTPException(status_code=409, detail="La pieza ya salió de la tienda.")).body
+    body = error_json_response(HTTPException(status_code=409, detail="Esta orden ya se entregó.")).body
     import json
-    assert "La pieza ya salió de la tienda." in json.loads(body)["error"]
+    assert "Esta orden ya se entregó." in json.loads(body)["error"]
