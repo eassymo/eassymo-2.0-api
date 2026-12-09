@@ -5,7 +5,7 @@ and only then does the buyer's request reopen and the notices go out.
 """
 import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, Optional, get_args
+from typing import Any, Dict, Optional, Tuple, get_args
 
 from bson import ObjectId
 from bson.errors import InvalidId
@@ -123,8 +123,12 @@ def _cancel_mostrador(oid: ObjectId, doc: Dict[str, Any], order: Order, status: 
     return Order(**updated).toJson()
 
 
-def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) -> Dict[str, Any]:
-    clean_note = _validate(reason, note)
+def _status_value(doc: Dict[str, Any]) -> Optional[str]:
+    status = doc.get("status")
+    return status.value if isinstance(status, OrderStatus) else status
+
+
+def _load_order(order_id: str) -> Tuple[ObjectId, Dict[str, Any]]:
     try:
         oid = ObjectId(order_id)
     except Exception:
@@ -132,15 +136,19 @@ def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) 
     docs = list(orderRepository.find_by_id(oid))
     if not docs:
         raise HTTPException(status_code=404, detail="Order not found")
-    doc = docs[0]
+    return oid, docs[0]
+
+
+def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) -> Dict[str, Any]:
+    clean_note = _validate(reason, note)
+    oid, doc = _load_order(order_id)
 
     offer = doc.get("offer") or {}
     seller_group = str(offer.get("group_id") or "")
     if not _user_in_group(uid, seller_group):
         raise HTTPException(status_code=403, detail="Solo la tienda que vende puede cancelar esta orden.")
 
-    status = doc.get("status")
-    status = status.value if isinstance(status, OrderStatus) else status
+    status = _status_value(doc)
     is_mostrador = is_mostrador_order(doc.get("origin"), doc.get("mostrador_folio_id"))
     if status == OrderStatus.IN_PERSON_CANCELED.value and is_mostrador:
         # a retry after a partial failure: make sure the folio piece says canceled and the code is gone
@@ -210,11 +218,6 @@ def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) 
     return result
 
 
-def _status_value(doc: Dict[str, Any]) -> Optional[str]:
-    status = doc.get("status")
-    return status.value if isinstance(status, OrderStatus) else status
-
-
 def _is_pickup(doc: Dict[str, Any]) -> bool:
     return (doc.get("part_request") or {}).get("fulfillment_type") == "pickup"
 
@@ -255,14 +258,7 @@ def _best_effort(what: str, oid: Any, fn, *args) -> None:
 def cancel_by_buyer(order_id: str, uid: str, group_id: str, reason: str, note: Optional[str],
                     reopen: bool = True) -> Dict[str, Any]:
     clean_note = _validate(reason, note, BuyerCancelReason)
-    try:
-        oid = ObjectId(order_id)
-    except Exception:
-        raise HTTPException(status_code=404, detail="Order not found")
-    docs = list(orderRepository.find_by_id(oid))
-    if not docs:
-        raise HTTPException(status_code=404, detail="Order not found")
-    doc = docs[0]
+    oid, doc = _load_order(order_id)
 
     buyer_group = str(doc.get("group") or "")
     if not buyer_group or group_id != buyer_group or not _user_in_group(uid, buyer_group):
@@ -306,7 +302,7 @@ def cancel_by_buyer(order_id: str, uid: str, group_id: str, reason: str, note: O
     # the store did nothing wrong: its offer goes back to being quotable, never to "no stock"
     _best_effort("offer reset", oid, offerRepository.edit_offer, str(offer.get("_id")),
                  {"status": OfferStatus.created.value})
-    _best_effort("pickup code cleanup", oid, PickupCodeService.delete_code, str(oid))
+    _delete_pickup_code(oid)
     _best_effort("resolve decisions", oid, NotificationService.resolve_decisions, f"order:{oid}:confirm")
 
     result = Order(**updated).toJson()
