@@ -1,7 +1,7 @@
 from app.repositories import OrderRepository as orderRepository
 from app.repositories import GroupRepository as groupRepository
 from fastapi import HTTPException
-from app.schemas.Order import Order, OrderStatus
+from app.schemas.Order import Order, OrderStatus, is_mostrador_order
 from app.schemas.PartRequest import FulfillmentType
 from app.schemas.Groups import GroupSchema
 from bson import ObjectId
@@ -37,8 +37,7 @@ def _send_delivery_alert(name: str, order_id: Any, **kwargs) -> None:
 
 def _is_mostrador_checkout_handoff(order: Order) -> bool:
     """Mostrador in-person handoff (tienda/pickup) doesn't need signed proof; domicilio does."""
-    is_mostrador = order.origin == "mostrador" or bool(order.mostrador_folio_id)
-    if not is_mostrador:
+    if not is_mostrador_order(order.origin, order.mostrador_folio_id):
         return False
     mode = (order.part_request.mostrador_delivery_mode if order.part_request else None) or "tienda"
     return mode != "domicilio"
@@ -192,7 +191,7 @@ def _assert_order_status_transition(
 
     if new_enum == OrderStatus.IN_PERSON_CANCELED:
         from app.services.OrderCancellationService import MOSTRADOR_CANCELABLE
-        if order.origin == "mostrador":
+        if is_mostrador_order(order.origin, order.mostrador_folio_id):
             # that path would skip the cancellation record and the folio piece
             raise HTTPException(status_code=409, detail="Cancela esta orden desde «No puedo surtir esta orden».")
         if current not in MOSTRADOR_CANCELABLE:

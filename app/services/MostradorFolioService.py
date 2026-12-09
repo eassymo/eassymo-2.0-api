@@ -3247,7 +3247,8 @@ def _sync_offers_for_piece(
     for offer in existing_offers:
         status = offer.get("status")
         status_val = status.value if hasattr(status, "value") else status
-        if status_val == OfferStatus.selected.value:
+        # a canceled piece is back at its pre-order stage: its selected offer is rebuilt as Created
+        if status_val == OfferStatus.selected.value and _has_live_order(piece):
             protected_keys.add(_offer_match_key(
                 offer.get("brand"), offer.get("code"), offer.get("group_id")))
             protected_ids.append(str(offer["_id"]))
@@ -3790,6 +3791,11 @@ def _order_doc_is_canceled(order_doc: dict) -> bool:
     return getattr(status, "value", status) in ("IN_PERSON_CANCELED", "CANCELED")
 
 
+def _order_doc_is_completed(order_doc: dict) -> bool:
+    status = order_doc.get("status")
+    return getattr(status, "value", status) == "IN_PERSON_COMPLETED"
+
+
 def _mark_piece_canceled_from_order(folio_id: str, order_doc: dict) -> None:
     """The Order was canceled: make its folio piece say so, so it is never delivered."""
     at = (order_doc.get("cancellation") or {}).get("at") or _now()
@@ -3854,11 +3860,14 @@ def complete_in_person_delivery(folio_id: str) -> dict:
                 order_data.pop("_id", None)
                 saved = orderRepository.edit_if_status(ObjectId(order_doc_id), _DELIVERABLE_ORDER_STATUSES, order_data)
                 if saved is None:
-                    # a teammate moved the order after our read: leave the piece as they left it
+                    # a teammate moved the order after our read
                     latest = orderRepository.find_one({"_id": ObjectId(order_doc_id)})
                     if latest and _order_doc_is_canceled(latest):
                         _mark_piece_canceled_from_order(folio_id, latest)
-                    continue
+                        continue
+                    if not (latest and _order_doc_is_completed(latest)):
+                        continue
+                    # completed by an attempt whose piece write failed: finish that write below
         now = _now()
         # one piece at a time: never write back the pieces array we read, a teammate may have changed others
         folioRepository.set_piece_order_fields(
@@ -3925,7 +3934,10 @@ def confirm_pickup(
             if folio:
                 _mark_piece_canceled_from_order(folio_id, latest)
             raise HTTPException(status_code=400, detail="Order already canceled")
-        raise HTTPException(status_code=409, detail="Order changed meanwhile")
+        if not (latest and _order_doc_is_completed(latest)):
+            raise HTTPException(status_code=409, detail="Order changed meanwhile")
+        # completed by an attempt whose piece write failed: finish that write and answer as a success
+        edited = latest
 
     # reflect completion on the folio piece order (best-effort)
     if folio:

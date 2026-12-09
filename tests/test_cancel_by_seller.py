@@ -180,6 +180,43 @@ def test_mostrador_retry_by_a_stranger_does_not_touch_the_folio(env):
     assert not fake.mark_piece.called
 
 
+def test_mostrador_cancel_syncs_the_assigned_folio_after_marking_the_piece(env):
+    fake = _mostrador(env)
+    sync = MagicMock()
+    order = MagicMock()
+    order.attach_mock(fake.mark_piece, "mark")
+    order.attach_mock(sync, "sync")
+    with patch.object(MostradorFolioService, "sync_assigned_folio", sync):
+        _go()
+    assert [c[0] for c in order.mock_calls] == ["mark", "sync"]
+    sync.assert_called_once_with("folio-1")
+
+
+def test_mostrador_cancel_survives_a_failing_folio_sync(env):
+    _mostrador(env)
+    with patch.object(MostradorFolioService, "sync_assigned_folio", side_effect=RuntimeError("db")):
+        assert _go()["status"] == "IN_PERSON_CANCELED"
+
+
+def test_mostrador_order_without_a_folio_id_cancels_and_skips_the_piece_mark(env):
+    fake = env("IN_PERSON_PENDING", origin="mostrador")
+    fake.mark_piece = MagicMock()
+    with patch.object(MostradorFolioService, "mark_piece_order_canceled", fake.mark_piece):
+        assert _go()["status"] == "IN_PERSON_CANCELED"
+        assert not fake.mark_piece.called
+        with pytest.raises(HTTPException) as exc:
+            _go()
+    assert exc.value.status_code == 409 and exc.value.detail == "Esta orden ya fue cancelada."
+
+
+def test_an_order_with_only_a_folio_id_is_treated_as_mostrador(env):
+    fake = env("IN_PERSON_PENDING", mostrador_folio_id="folio-1")
+    with patch.object(MostradorFolioService, "mark_piece_order_canceled") as mark:
+        assert _go()["status"] == "IN_PERSON_CANCELED"
+    mark.assert_called_once()
+    assert not fake.fanout.called
+
+
 def test_mostrador_cancel_by_non_member_is_403(env):
     fake = _mostrador(env)
     with pytest.raises(HTTPException) as exc:

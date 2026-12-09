@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, Optional, get_args
 
 from bson import ObjectId
+from bson.errors import InvalidId
 from fastapi import HTTPException
 
 from app.repositories import GroupRepository as groupRepository
@@ -16,7 +17,7 @@ from app.repositories import OrderRepository as orderRepository
 from app.repositories import PartRequestRepository as partRequestRepository
 from app.repositories import RequestStatusByGroupRepository as requestStatusByGroupRepository
 from app.schemas.Offer import OfferStatus
-from app.schemas.Order import CancelReason, Order, OrderCancellation, OrderStatus
+from app.schemas.Order import CancelReason, Order, OrderCancellation, OrderStatus, is_mostrador_order
 from app.schemas.RequestStatusByGroup import RequestStatusByGroup
 from app.services import MostradorFolioService, NotificationService, PickupCodeService, notification_fanout
 from app.utils.display_text import display_name
@@ -70,6 +71,23 @@ def _mark_group_without_stock(group_id: str, request_id: str) -> None:
             RequestStatusByGroup(group_id=group_id, request_id=request_id, status=OfferStatus.no_inventory))
 
 
+def _reflect_on_folio(doc: Dict[str, Any], oid: ObjectId, at: datetime) -> None:
+    """Mark the folio piece canceled (idempotent) and re-project the folio to its buyer when it is assigned."""
+    folio_id = doc.get("mostrador_folio_id")
+    if not folio_id:
+        logger.warning("counter order %s has no folio id; its piece was not marked", oid)
+        return
+    try:
+        MostradorFolioService.mark_piece_order_canceled(str(folio_id), str(oid), at)
+    except InvalidId:
+        logger.warning("counter order %s has a malformed folio id; its piece was not marked", oid)
+        return
+    try:
+        MostradorFolioService.sync_assigned_folio(str(folio_id))
+    except Exception as exc:
+        logger.warning("folio sync failed after canceling order %s: %s", oid, type(exc).__name__)
+
+
 def _cancel_mostrador(oid: ObjectId, doc: Dict[str, Any], order: Order, status: str,
                       cancellation: OrderCancellation) -> Dict[str, Any]:
     """A counter order is canceled in place: its folio piece is marked, and nothing reopens or notifies."""
@@ -84,7 +102,7 @@ def _cancel_mostrador(oid: ObjectId, doc: Dict[str, Any], order: Order, status: 
     if updated is None:
         raise HTTPException(status_code=409, detail=CHANGED_MEANWHILE)
     # the piece first: if anything after this fails, a retry still finds the order canceled and repairs the folio
-    MostradorFolioService.mark_piece_order_canceled(doc["mostrador_folio_id"], str(oid), cancellation.at)
+    _reflect_on_folio(doc, oid, cancellation.at)
     try:
         PickupCodeService.delete_code(str(oid))
     except Exception as exc:
@@ -110,13 +128,12 @@ def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) 
 
     status = doc.get("status")
     status = status.value if isinstance(status, OrderStatus) else status
-    if status == OrderStatus.IN_PERSON_CANCELED.value and doc.get("origin") == "mostrador":
+    is_mostrador = is_mostrador_order(doc.get("origin"), doc.get("mostrador_folio_id"))
+    if status == OrderStatus.IN_PERSON_CANCELED.value and is_mostrador:
         # a retry after a partial failure: make sure the folio piece says canceled too
-        at = (doc.get("cancellation") or {}).get("at") or datetime.now(timezone.utc)
-        MostradorFolioService.mark_piece_order_canceled(doc["mostrador_folio_id"], str(oid), at)
+        _reflect_on_folio(doc, oid, (doc.get("cancellation") or {}).get("at") or datetime.now(timezone.utc))
     if status in (OrderStatus.CANCELED.value, OrderStatus.IN_PERSON_CANCELED.value):
         raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
-    is_mostrador = doc.get("origin") == "mostrador"
     cancelable = MOSTRADOR_CANCELABLE if is_mostrador else SELLER_CANCELABLE
     if status not in {s.value for s in cancelable}:
         raise HTTPException(status_code=409, detail=ALREADY_DELIVERED)

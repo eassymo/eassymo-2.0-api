@@ -254,6 +254,7 @@ def aggregate(pipeline: list):
 
 def edit_if_status(id: ObjectId, allowed: list, set_: Dict[str, Any]):
     """Saves only while the order is still in one of the allowed statuses; None when someone got there first."""
+    set_ = {k: v for k, v in set_.items() if k != "delivery_failures"}  # append-only, see edit
     return database.db["Orders"].find_one_and_update(
         {"_id": id, "status": {"$in": allowed}}, {"$set": set_}, return_document=True)
 

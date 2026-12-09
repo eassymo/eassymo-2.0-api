@@ -208,3 +208,8 @@ class Order(BaseModel):
             self.current_deliver_promise_delayed = current_deliver_promise_delayed
         except Exception as e:
             raise ValueError(detail=f'Error while changing delivery time {e}')
+
+
+def is_mostrador_order(origin: Optional[str], mostrador_folio_id: Optional[str]) -> bool:
+    """The one rule for a counter (mostrador) order: it says so, or it hangs from a mostrador folio."""
+    return origin == "mostrador" or bool(mostrador_folio_id)

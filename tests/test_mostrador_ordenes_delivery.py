@@ -289,3 +289,19 @@ def test_pickup_that_loses_the_race_to_a_cancel_changes_nothing(order_env):
     assert e.value.status_code == 409
     assert order_env.order_saved is None
     assert order_env.repo.doc["pieces"][0]["order"]["status"] == "confirmada"
+
+
+def test_deliver_repairs_a_piece_whose_order_was_already_completed(repo, order_env):
+    repo.doc = _folio([_piece("t", "tienda", order_doc_id=OID)])
+    order_env.orders[OID]["status"] = "IN_PERSON_COMPLETED"
+    res = svc.complete_in_person_delivery("fid")
+    assert repo.doc["pieces"][0]["order"]["status"] == "entregada"
+    assert res["delivered_count"] == 1
+
+
+def test_pickup_repairs_a_piece_whose_order_was_already_completed(order_env):
+    order_env.new_folio()
+    order_env.orders[OID]["status"] = "IN_PERSON_COMPLETED"
+    result = svc.confirm_pickup(OID, "https://s/f.png", "Ana")
+    assert result["status"] == "IN_PERSON_COMPLETED"
+    assert order_env.repo.doc["pieces"][0]["order"]["status"] == "entregada"

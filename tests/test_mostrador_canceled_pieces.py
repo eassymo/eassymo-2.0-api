@@ -153,3 +153,57 @@ def test_change_status_refuses_to_cancel_a_counter_order_directly():
         OrderService._assert_order_status_transition(order, "IN_PERSON_CANCELED", "store-uid")
     assert exc.value.status_code == 409
     assert exc.value.detail == "Cancela esta orden desde «No puedo surtir esta orden»."
+
+
+def test_an_existing_selected_offer_is_demoted_when_the_piece_is_canceled(monkeypatch):
+    import app.repositories.OfferRepository as offer_repo
+    import app.repositories.PartRequestRepository as pr_repo
+    from bson import ObjectId
+    option = {"brand": "Bosch", "price": 100, "ready": True, "source_shop_id": "s1"}
+    selected = {"_id": ObjectId(), "status": "Selected", "brand": "Bosch", "code": None, "group_id": "s1"}
+    monkeypatch.setattr(offer_repo, "find", lambda *a, **k: [selected])
+    delete_many = MagicMock()
+    monkeypatch.setattr(offer_repo, "delete_many", delete_many)
+    inserted = []
+    monkeypatch.setattr(offer_repo, "insert", lambda d: inserted.append(d))
+    edit = MagicMock()
+    monkeypatch.setattr(pr_repo, "edit_part_request", edit)
+    piece = {**_piece("a", CANCELED), "options": [option]}
+    service._sync_offers_for_piece("pr1", _folio(piece), piece, "u1", "f1")
+    assert "_id" not in delete_many.call_args.args[0]  # the selected offer is not protected
+    assert [o["status"] for o in inserted] == ["Created"]
+    assert edit.call_args.args[1]["status"] == "Created"
+
+
+def test_an_existing_selected_offer_stays_protected_while_the_order_is_live(monkeypatch):
+    import app.repositories.OfferRepository as offer_repo
+    import app.repositories.PartRequestRepository as pr_repo
+    from bson import ObjectId
+    option = {"brand": "Bosch", "price": 100, "ready": True, "source_shop_id": "s1"}
+    selected = {"_id": ObjectId(), "status": "Selected", "brand": "Bosch", "code": None, "group_id": "s1"}
+    monkeypatch.setattr(offer_repo, "find", lambda *a, **k: [selected])
+    delete_many = MagicMock()
+    monkeypatch.setattr(offer_repo, "delete_many", delete_many)
+    monkeypatch.setattr(offer_repo, "insert", lambda d: None)
+    edit = MagicMock()
+    monkeypatch.setattr(pr_repo, "edit_part_request", edit)
+    piece = {**_piece("a", LIVE), "options": [option]}
+    service._sync_offers_for_piece("pr1", _folio(piece), piece, "u1", "f1")
+    assert "_id" in delete_many.call_args.args[0]
+    assert edit.call_args.args[1]["status"] == "Offer_selected"
+
+
+def test_edit_if_status_never_writes_delivery_failures(monkeypatch):
+    from app.repositories import OrderRepository as order_repo
+    from bson import ObjectId
+    db = MagicMock()
+    monkeypatch.setattr(order_repo.database, "db", db)
+    order_repo.edit_if_status(ObjectId(), ["IN_PERSON_PENDING"], {"status": "X", "delivery_failures": [1]})
+    assert db["Orders"].find_one_and_update.call_args.args[1] == {"$set": {"status": "X"}}
+
+
+def test_change_status_guard_uses_the_same_mostrador_rule_as_the_cancel():
+    order = Order(**{**_doc(status="IN_PERSON_PENDING"), "origin": None, "mostrador_folio_id": "folio-1"})
+    with pytest.raises(HTTPException) as exc:
+        OrderService._assert_order_status_transition(order, "IN_PERSON_CANCELED", "store-uid")
+    assert exc.value.status_code == 409
