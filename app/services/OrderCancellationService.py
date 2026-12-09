@@ -88,6 +88,14 @@ def _reflect_on_folio(doc: Dict[str, Any], oid: ObjectId, at: datetime) -> None:
         logger.warning("folio sync failed after canceling order %s: %s", oid, type(exc).__name__)
 
 
+def _delete_pickup_code(oid: ObjectId) -> None:
+    """A canceled counter order can no longer be picked up; a cleanup failure never fails the cancel."""
+    try:
+        PickupCodeService.delete_code(str(oid))
+    except Exception as exc:
+        logger.warning("pickup code cleanup failed for order %s: %s", oid, type(exc).__name__)
+
+
 def _cancel_mostrador(oid: ObjectId, doc: Dict[str, Any], order: Order, status: str,
                       cancellation: OrderCancellation) -> Dict[str, Any]:
     """A counter order is canceled in place: its folio piece is marked, and nothing reopens or notifies."""
@@ -101,12 +109,11 @@ def _cancel_mostrador(oid: ObjectId, doc: Dict[str, Any], order: Order, status: 
     })
     if updated is None:
         raise HTTPException(status_code=409, detail=CHANGED_MEANWHILE)
-    # the piece first: if anything after this fails, a retry still finds the order canceled and repairs the folio
-    _reflect_on_folio(doc, oid, cancellation.at)
+    # the piece first: if marking it fails, a retry still finds the order canceled and repairs the folio
     try:
-        PickupCodeService.delete_code(str(oid))
-    except Exception as exc:
-        logger.warning("pickup code cleanup failed for order %s: %s", oid, type(exc).__name__)
+        _reflect_on_folio(doc, oid, cancellation.at)
+    finally:
+        _delete_pickup_code(oid)
     return Order(**updated).toJson()
 
 
@@ -130,8 +137,11 @@ def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) 
     status = status.value if isinstance(status, OrderStatus) else status
     is_mostrador = is_mostrador_order(doc.get("origin"), doc.get("mostrador_folio_id"))
     if status == OrderStatus.IN_PERSON_CANCELED.value and is_mostrador:
-        # a retry after a partial failure: make sure the folio piece says canceled too
-        _reflect_on_folio(doc, oid, (doc.get("cancellation") or {}).get("at") or datetime.now(timezone.utc))
+        # a retry after a partial failure: make sure the folio piece says canceled and the code is gone
+        try:
+            _reflect_on_folio(doc, oid, (doc.get("cancellation") or {}).get("at") or datetime.now(timezone.utc))
+        finally:
+            _delete_pickup_code(oid)
     if status in (OrderStatus.CANCELED.value, OrderStatus.IN_PERSON_CANCELED.value):
         raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
     cancelable = MOSTRADOR_CANCELABLE if is_mostrador else SELLER_CANCELABLE

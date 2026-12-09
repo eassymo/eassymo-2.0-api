@@ -484,10 +484,11 @@ def _live_order_for_offer(offer_id: str) -> dict | None:
 
 
 def _find_existing_order_for_selection(request_id: str) -> dict | None:
-    # A canceled order (the store backed out) leaves the request free to choose another offer.
+    # A canceled order (the store backed out, online or at the counter) leaves the request free to choose another offer.
+    not_canceled = {"$nin": ["CANCELED", "IN_PERSON_CANCELED"]}
     for query in (
-        {"part_request._id": request_id, "status": {"$ne": "CANCELED"}},
-        {"part_request.id": request_id, "status": {"$ne": "CANCELED"}},
+        {"part_request._id": request_id, "status": not_canceled},
+        {"part_request.id": request_id, "status": not_canceled},
     ):
         existing = orderRepository.find_one(query)
         if existing is not None:

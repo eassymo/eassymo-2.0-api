@@ -193,6 +193,28 @@ def test_an_existing_selected_offer_stays_protected_while_the_order_is_live(monk
     assert edit.call_args.args[1]["status"] == "Offer_selected"
 
 
+def test_a_selected_offer_on_a_piece_without_an_order_embed_stays_selected(monkeypatch):
+    # the buyer can select a projected offer through the generic selection, which never writes the embed back
+    import app.repositories.OfferRepository as offer_repo
+    import app.repositories.PartRequestRepository as pr_repo
+    from bson import ObjectId
+    option = {"brand": "Bosch", "price": 100, "ready": True, "source_shop_id": "s1"}
+    selected_id = ObjectId()
+    selected = {"_id": selected_id, "status": "Selected", "brand": "Bosch", "code": None, "group_id": "s1"}
+    monkeypatch.setattr(offer_repo, "find", lambda *a, **k: [selected])
+    delete_many = MagicMock()
+    monkeypatch.setattr(offer_repo, "delete_many", delete_many)
+    inserted = []
+    monkeypatch.setattr(offer_repo, "insert", lambda d: inserted.append(d))
+    edit = MagicMock()
+    monkeypatch.setattr(pr_repo, "edit_part_request", edit)
+    piece = {**_piece("a"), "options": [option]}
+    service._sync_offers_for_piece("pr1", _folio(piece), piece, "u1", "f1")
+    assert delete_many.call_args.args[0]["_id"] == {"$nin": [selected_id]}
+    assert inserted == []
+    assert edit.call_args.args[1]["status"] == "Offer_selected"
+
+
 def test_edit_if_status_never_writes_delivery_failures(monkeypatch):
     from app.repositories import OrderRepository as order_repo
     from bson import ObjectId

@@ -3247,8 +3247,9 @@ def _sync_offers_for_piece(
     for offer in existing_offers:
         status = offer.get("status")
         status_val = status.value if hasattr(status, "value") else status
-        # a canceled piece is back at its pre-order stage: its selected offer is rebuilt as Created
-        if status_val == OfferStatus.selected.value and _has_live_order(piece):
+        # only a canceled piece is back at its pre-order stage: its selected offer is rebuilt as Created.
+        # A selected offer with no embed (picked through the generic selection) still has a live order.
+        if status_val == OfferStatus.selected.value and (piece.get("order") or {}).get("status") != "cancelada":
             protected_keys.add(_offer_match_key(
                 offer.get("brand"), offer.get("code"), offer.get("group_id")))
             protected_ids.append(str(offer["_id"]))

@@ -172,6 +172,25 @@ def test_mostrador_retry_on_a_canceled_order_repairs_the_piece_then_409(env):
     fake.mark_piece.assert_called_once_with("folio-1", str(OID), datetime(2026, 12, 8))
 
 
+def test_mostrador_pickup_code_is_deleted_even_when_the_piece_mark_fails(env):
+    fake = _mostrador(env, "IN_PERSON_READY_FOR_PICKUP")
+    fake.mark_piece.side_effect = RuntimeError("db down")
+    with pytest.raises(RuntimeError):
+        _go()
+    assert fake.doc["status"] == "IN_PERSON_CANCELED"
+    fake.delete_code.assert_called_once_with(str(OID))
+
+
+def test_mostrador_retry_deletes_the_pickup_code_then_409(env):
+    fake = _mostrador(env, "IN_PERSON_CANCELED")
+    fake.doc["cancellation"] = {"at": datetime(2026, 12, 8)}
+    fake.delete_code.side_effect = RuntimeError("redis down")
+    with pytest.raises(HTTPException) as exc:
+        _go()
+    assert exc.value.status_code == 409 and exc.value.detail == "Esta orden ya fue cancelada."
+    fake.delete_code.assert_called_once_with(str(OID))
+
+
 def test_mostrador_retry_by_a_stranger_does_not_touch_the_folio(env):
     fake = _mostrador(env, "IN_PERSON_CANCELED")
     with pytest.raises(HTTPException) as exc:
