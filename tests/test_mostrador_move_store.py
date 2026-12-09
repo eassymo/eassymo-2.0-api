@@ -200,8 +200,8 @@ def test_repository_move_origin_store_query(monkeypatch):
         "_id": ObjectId("0123456789abcdef01234567"),
         "origin_group_id": SHOP_1,
         "status": "draft",
-        # An order that lands after the service's check keeps the quote where it is.
-        "pieces": {"$not": {"$elemMatch": {"order": {"$ne": None}}}},
+        # A live order that lands after the service's check keeps the quote where it is; a canceled one does not.
+        "pieces": {"$not": {"$elemMatch": {"order": {"$ne": None}, "order.status": {"$ne": "cancelada"}}}},
         "part_request_ids.0": {"$exists": False},
     }
     assert args[1] == {

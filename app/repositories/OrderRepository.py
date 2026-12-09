@@ -252,7 +252,12 @@ def aggregate(pipeline: list):
     return list(database.db["Orders"].aggregate(pipeline))
 
 
-def cancel_if_status(id: ObjectId, allowed: list, set_: Dict[str, Any]):
-    """Cancels only while the order is still in one of the allowed statuses; None when someone got there first."""
+def edit_if_status(id: ObjectId, allowed: list, set_: Dict[str, Any]):
+    """Saves only while the order is still in one of the allowed statuses; None when someone got there first."""
     return database.db["Orders"].find_one_and_update(
         {"_id": id, "status": {"$in": allowed}}, {"$set": set_}, return_document=True)
+
+
+def cancel_if_status(id: ObjectId, allowed: list, set_: Dict[str, Any]):
+    """Cancels only while the order is still in one of the allowed statuses; None when someone got there first."""
+    return edit_if_status(id, allowed, set_)

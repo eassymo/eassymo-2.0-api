@@ -192,6 +192,9 @@ def _assert_order_status_transition(
 
     if new_enum == OrderStatus.IN_PERSON_CANCELED:
         from app.services.OrderCancellationService import MOSTRADOR_CANCELABLE
+        if order.origin == "mostrador":
+            # that path would skip the cancellation record and the folio piece
+            raise HTTPException(status_code=409, detail="Cancela esta orden desde «No puedo surtir esta orden».")
         if current not in MOSTRADOR_CANCELABLE:
             raise HTTPException(
                 status_code=400,

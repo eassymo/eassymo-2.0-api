@@ -144,6 +144,39 @@ def test_mostrador_already_canceled_is_409(env):
     with pytest.raises(HTTPException) as exc:
         _go()
     assert exc.value.status_code == 409 and exc.value.detail == "Esta orden ya fue cancelada."
+    assert fake.mark_piece.call_count == 1  # the idempotent repair, see the retry test
+
+
+def test_mostrador_piece_is_marked_before_the_pickup_code_is_deleted(env):
+    fake = _mostrador(env)
+    order = MagicMock()
+    order.attach_mock(fake.mark_piece, "mark")
+    order.attach_mock(fake.delete_code, "delete")
+    _go()
+    assert [c[0] for c in order.mock_calls] == ["mark", "delete"]
+
+
+def test_mostrador_pickup_code_failure_does_not_fail_the_cancel(env):
+    fake = _mostrador(env)
+    fake.delete_code.side_effect = RuntimeError("redis down")
+    assert _go()["status"] == "IN_PERSON_CANCELED"
+    assert fake.mark_piece.called
+
+
+def test_mostrador_retry_on_a_canceled_order_repairs_the_piece_then_409(env):
+    fake = _mostrador(env, "IN_PERSON_CANCELED")
+    fake.doc["cancellation"] = {"at": datetime(2026, 12, 8)}
+    with pytest.raises(HTTPException) as exc:
+        _go()
+    assert exc.value.status_code == 409 and exc.value.detail == "Esta orden ya fue cancelada."
+    fake.mark_piece.assert_called_once_with("folio-1", str(OID), datetime(2026, 12, 8))
+
+
+def test_mostrador_retry_by_a_stranger_does_not_touch_the_folio(env):
+    fake = _mostrador(env, "IN_PERSON_CANCELED")
+    with pytest.raises(HTTPException) as exc:
+        _go(uid=STRANGER)
+    assert exc.value.status_code == 403
     assert not fake.mark_piece.called
 
 

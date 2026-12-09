@@ -165,18 +165,25 @@ def set_piece_order(id: str, piece_id: str, order: Optional[dict], updated_at) -
     )
 
 
-def mark_piece_order_canceled(id: str, order_id: str, at, updated_at) -> Optional[dict]:
-    """Flag the piece order that points at this Order doc as canceled, keeping the rest of the embed."""
+def set_piece_order_fields(id: str, match: Dict[str, Any], fields: Dict[str, Any], updated_at) -> Optional[dict]:
+    """
+    Set fields on the order embed of the one piece that matches (e.g. {"piece_id": x} or
+    {"order.order_doc_id": y}), leaving every other piece untouched. None when no piece matches.
+    """
+    sets = {f"pieces.$[p].order.{key}": value for key, value in fields.items()}
+    sets["updated_at"] = updated_at
     return _col().find_one_and_update(
-        {"_id": ObjectId(id)},
-        {"$set": {
-            "pieces.$[p].order.status": "cancelada",
-            "pieces.$[p].order.canceled_at": at,
-            "updated_at": updated_at,
-        }},
-        array_filters=[{"p.order.order_doc_id": order_id}],
+        {"_id": ObjectId(id), "pieces": {"$elemMatch": match}},
+        {"$set": sets},
+        array_filters=[{f"p.{key}": value for key, value in match.items()}],
         return_document=ReturnDocument.AFTER,
     )
+
+
+def mark_piece_order_canceled(id: str, order_id: str, at, updated_at) -> Optional[dict]:
+    """Flag the piece order that points at this Order doc as canceled, keeping the rest of the embed."""
+    return set_piece_order_fields(
+        id, {"order.order_doc_id": order_id}, {"status": "cancelada", "canceled_at": at}, updated_at)
 
 
 def set_piece_orders(
@@ -225,8 +232,8 @@ def move_origin_store(
             "_id": ObjectId(id),
             "origin_group_id": from_group_id,
             "status": "draft",
-            # An order that lands after the service's check keeps the quote where it is.
-            "pieces": {"$not": {"$elemMatch": {"order": {"$ne": None}}}},
+            # A live order that lands after the service's check keeps the quote where it is; a canceled one does not.
+            "pieces": {"$not": {"$elemMatch": {"order": {"$ne": None}, "order.status": {"$ne": "cancelada"}}}},
             # Part requests out to the network keep the quote where it is (missing, null and empty all pass).
             "part_request_ids.0": {"$exists": False},
         },

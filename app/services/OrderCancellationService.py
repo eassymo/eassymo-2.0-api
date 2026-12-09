@@ -18,7 +18,7 @@ from app.repositories import RequestStatusByGroupRepository as requestStatusByGr
 from app.schemas.Offer import OfferStatus
 from app.schemas.Order import CancelReason, Order, OrderCancellation, OrderStatus
 from app.schemas.RequestStatusByGroup import RequestStatusByGroup
-from app.services import NotificationService, PickupCodeService, notification_fanout
+from app.services import MostradorFolioService, NotificationService, PickupCodeService, notification_fanout
 from app.utils.display_text import display_name
 
 logger = logging.getLogger(__name__)
@@ -83,9 +83,12 @@ def _cancel_mostrador(oid: ObjectId, doc: Dict[str, Any], order: Order, status: 
     })
     if updated is None:
         raise HTTPException(status_code=409, detail=CHANGED_MEANWHILE)
-    PickupCodeService.delete_code(str(oid))
-    from app.services import MostradorFolioService
+    # the piece first: if anything after this fails, a retry still finds the order canceled and repairs the folio
     MostradorFolioService.mark_piece_order_canceled(doc["mostrador_folio_id"], str(oid), cancellation.at)
+    try:
+        PickupCodeService.delete_code(str(oid))
+    except Exception as exc:
+        logger.warning("pickup code cleanup failed for order %s: %s", oid, type(exc).__name__)
     return Order(**updated).toJson()
 
 
@@ -107,6 +110,10 @@ def cancel_by_seller(order_id: str, uid: str, reason: str, note: Optional[str]) 
 
     status = doc.get("status")
     status = status.value if isinstance(status, OrderStatus) else status
+    if status == OrderStatus.IN_PERSON_CANCELED.value and doc.get("origin") == "mostrador":
+        # a retry after a partial failure: make sure the folio piece says canceled too
+        at = (doc.get("cancellation") or {}).get("at") or datetime.now(timezone.utc)
+        MostradorFolioService.mark_piece_order_canceled(doc["mostrador_folio_id"], str(oid), at)
     if status in (OrderStatus.CANCELED.value, OrderStatus.IN_PERSON_CANCELED.value):
         raise HTTPException(status_code=409, detail="Esta orden ya fue cancelada.")
     is_mostrador = doc.get("origin") == "mostrador"

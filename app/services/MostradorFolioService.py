@@ -1,4 +1,5 @@
 import copy
+import logging
 import re
 from app.repositories import MostradorFolioRepository as folioRepository
 from app.services.CatalogLabelService import record_option_labels
@@ -17,6 +18,9 @@ from app.services.mostrador_customer_ready import (
     edition_update,
     seller_offer_count,
 )
+
+
+logger = logging.getLogger(__name__)
 
 
 def _now():
@@ -1627,7 +1631,7 @@ def remove_guest_piece(folio_id: str, piece_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Piece not found")
     if not target.get("added_by_guest"):
         raise HTTPException(status_code=403, detail="Solo puedes quitar piezas que agregaste")
-    if target.get("order"):
+    if _has_live_order(target):
         raise HTTPException(status_code=403, detail="No se puede quitar una pieza ya ordenada")
 
     pieces = [p for p in (doc.get("pieces") or []) if p.get("piece_id") != piece_id]
@@ -2725,7 +2729,7 @@ def _merge_hidden_options(doc: dict, pieces: List[dict]) -> List[dict]:
             continue
         old_options = old.get("options") or []
         incoming = piece.get("options") or []
-        if old.get("order"):
+        if _has_live_order(old):
             # order.option_index points into the stored list: keep it exactly, unless the
             # seller changed what they see, which the ordered-piece check then refuses.
             if _options_unchanged(
@@ -2854,8 +2858,19 @@ def _require_seller_edit_allowed(doc: dict) -> None:
         )
 
 
+def _has_live_order(piece: dict) -> bool:
+    """The piece has an order that was not canceled; a canceled piece is back at its pre-order stage."""
+    order = piece.get("order")
+    return bool(order) and order.get("status") != "cancelada"
+
+
+def _live_order_info(piece: Optional[dict]) -> dict:
+    """The piece's order embed, or {} when it has none or it was canceled (the buyer projection ignores it)."""
+    return (piece or {}).get("order") or {} if _has_live_order(piece or {}) else {}
+
+
 def _has_ordered_pieces(doc: dict) -> bool:
-    return any(p.get("order") for p in (doc.get("pieces") or []))
+    return any(_has_live_order(p) for p in (doc.get("pieces") or []))
 
 
 def _reject_new_pieces_when_ordered(doc: dict, pieces: List[dict]) -> None:
@@ -2871,7 +2886,7 @@ def _reject_new_pieces_when_ordered(doc: dict, pieces: List[dict]) -> None:
 
 
 def _piece_has_order(piece: dict) -> bool:
-    return bool(piece.get("order"))
+    return _has_live_order(piece)
 
 
 def _options_unchanged(old: List[dict], new: List[dict]) -> bool:
@@ -3144,7 +3159,7 @@ def _ensure_part_request_for_piece(
     sibling_uid = str(folio.get("sibling_uid") or "").strip()
     vehicle_id = _ensure_folio_group_vehicle(folio, buyer_group_id, buyer_uid, folio_id)
     vehicle_information = _load_vehicle_information(folio.get("vehicle") or {})
-    order_info = piece.get("order") or {}
+    order_info = _live_order_info(piece)
     is_ordered = bool(order_info.get("order_doc_id") or order_info.get("option_index") is not None)
     pr_status = (
         PartRequestStatus.OFFER_SELECTED.value
@@ -3217,7 +3232,7 @@ def _sync_offers_for_piece(
     piece_id = piece.get("piece_id")
     seller_group_id = _seller_group_for_piece(folio, piece) or ""
     unit = piece.get("unitOfMeasure") or "Pieza"
-    order_info = piece.get("order") or {}
+    order_info = _live_order_info(piece)
     ordered_option_index = order_info.get("option_index")
     is_ordered = ordered_option_index is not None
 
@@ -3308,7 +3323,7 @@ def _deactivate_piece_projection(
         return
     pr = existing[0]
     pr_id = str(pr["_id"])
-    order_info = (piece or {}).get("order") or {}
+    order_info = _live_order_info(piece)
     if order_info.get("order_doc_id"):
         return
 
@@ -3362,7 +3377,7 @@ def sync_assigned_folio(folio_id: str) -> None:
         pr_ids.append(pr_id)
         _sync_offers_for_piece(pr_id, doc, piece, seller_uid, folio_id_str)
 
-        order_doc_id = (piece.get("order") or {}).get("order_doc_id")
+        order_doc_id = _live_order_info(piece).get("order_doc_id")
         if order_doc_id:
             _relink_order_for_piece(
                 order_doc_id, pr_id, buyer_group_id, buyer_uid, folio_id_str, piece_id)
@@ -3411,7 +3426,7 @@ def _materialize_part_requests_for_folio(
         if with_options:
             _sync_offers_for_piece(pr_id, folio, piece, seller_uid, folio_id)
 
-        order_doc_id = (piece.get("order") or {}).get("order_doc_id")
+        order_doc_id = _live_order_info(piece).get("order_doc_id")
         if order_doc_id:
             _relink_order_for_piece(
                 order_doc_id, pr_id, buyer_group_id, buyer_uid, folio_id, piece_id)
@@ -3760,15 +3775,25 @@ def confirm(folio_id: str, *, allow_when_assigned: bool = False) -> dict:
 _FINAL_PIECE_ORDER_STATUSES = frozenset({"entregada", "cancelada"})
 
 
-def _has_live_order(piece: dict) -> bool:
-    """The piece has an order that was not canceled; a canceled piece is back at its pre-order stage."""
-    order = piece.get("order")
-    return bool(order) and order.get("status") != "cancelada"
-
-
 def mark_piece_order_canceled(folio_id: str, order_id: str, at: datetime) -> None:
     """Mark the folio piece that points at this order as canceled (its embed keeps the rest of its data)."""
-    folioRepository.mark_piece_order_canceled(folio_id, order_id, at, _now())
+    if folioRepository.mark_piece_order_canceled(folio_id, order_id, at, _now()) is None:
+        logger.warning("no folio piece to mark canceled for order %s in folio %s", order_id, folio_id)
+
+
+# An in-person order can be handed over only while it is in one of these states.
+_DELIVERABLE_ORDER_STATUSES = ["IN_PERSON_PENDING", "IN_PERSON_READY_FOR_PICKUP"]
+
+
+def _order_doc_is_canceled(order_doc: dict) -> bool:
+    status = order_doc.get("status")
+    return getattr(status, "value", status) in ("IN_PERSON_CANCELED", "CANCELED")
+
+
+def _mark_piece_canceled_from_order(folio_id: str, order_doc: dict) -> None:
+    """The Order was canceled: make its folio piece say so, so it is never delivered."""
+    at = (order_doc.get("cancellation") or {}).get("at") or _now()
+    mark_piece_order_canceled(folio_id, str(order_doc["_id"]), at)
 
 
 def _is_pending_store_piece(piece: dict) -> bool:
@@ -3811,9 +3836,8 @@ def complete_in_person_delivery(folio_id: str) -> dict:
         if not doc:
             raise HTTPException(status_code=404, detail="Folio not found")
 
-    pieces = [dict(p) for p in (doc.get("pieces") or [])]
     delivered_count = 0
-    for piece in pieces:
+    for piece in doc.get("pieces") or []:
         order_embed = piece.get("order")
         if not order_embed or not _is_pending_store_piece(piece):
             continue
@@ -3821,19 +3845,30 @@ def complete_in_person_delivery(folio_id: str) -> dict:
         if order_doc_id:
             order_doc = orderRepository.find_one({"_id": ObjectId(order_doc_id)})
             if order_doc:
+                if _order_doc_is_canceled(order_doc):
+                    _mark_piece_canceled_from_order(folio_id, order_doc)
+                    continue
                 order = Order(**order_doc)
                 order.change_status(OrderStatus.IN_PERSON_COMPLETED.name)
                 order_data = order.toJson()
                 order_data.pop("_id", None)
-                orderRepository.edit(ObjectId(order_doc_id), order_data)
-        piece["order"] = {**order_embed, "status": "entregada", "delivered_at": _now()}
+                saved = orderRepository.edit_if_status(ObjectId(order_doc_id), _DELIVERABLE_ORDER_STATUSES, order_data)
+                if saved is None:
+                    # a teammate moved the order after our read: leave the piece as they left it
+                    latest = orderRepository.find_one({"_id": ObjectId(order_doc_id)})
+                    if latest and _order_doc_is_canceled(latest):
+                        _mark_piece_canceled_from_order(folio_id, latest)
+                    continue
+        now = _now()
+        # one piece at a time: never write back the pieces array we read, a teammate may have changed others
+        folioRepository.set_piece_order_fields(
+            folio_id, {"piece_id": piece.get("piece_id")}, {"status": "entregada", "delivered_at": now}, now)
         delivered_count += 1
 
     if delivered_count == 0:
         raise HTTPException(status_code=400, detail="No in-store pieces to deliver")
 
-    updated = folioRepository.edit(folio_id, {"pieces": pieces, "updated_at": _now()})
-    return {"folio": _hydrate(updated), "delivered_count": delivered_count}
+    return {"folio": _hydrate(folioRepository.find_by_id(folio_id)), "delivered_count": delivered_count}
 
 
 def confirm_pickup(
@@ -3865,6 +3900,11 @@ def confirm_pickup(
         if embed.get("status") in _FINAL_PIECE_ORDER_STATUSES:
             raise HTTPException(status_code=400, detail=f"Order already {'delivered' if embed['status'] == 'entregada' else 'canceled'}")
 
+    if _order_doc_is_canceled(order_doc):
+        if folio:
+            _mark_piece_canceled_from_order(folio_id, order_doc)
+        raise HTTPException(status_code=400, detail="Order already canceled")
+
     order_doc = {
         **order_doc,
         "delivery_customer_signature_url": signature_url,
@@ -3877,15 +3917,21 @@ def confirm_pickup(
     order.change_status(OrderStatus.IN_PERSON_COMPLETED.name)
     order_data = order.toJson()
     order_data.pop("_id", None)
-    edited = orderRepository.edit(ObjectId(order_id), order_data)
+    edited = orderRepository.edit_if_status(ObjectId(order_id), _DELIVERABLE_ORDER_STATUSES, order_data)
+    if edited is None:
+        # a teammate moved the order after our read; never complete a canceled one
+        latest = orderRepository.find_one({"_id": ObjectId(order_id)})
+        if latest and _order_doc_is_canceled(latest):
+            if folio:
+                _mark_piece_canceled_from_order(folio_id, latest)
+            raise HTTPException(status_code=400, detail="Order already canceled")
+        raise HTTPException(status_code=409, detail="Order changed meanwhile")
 
     # reflect completion on the folio piece order (best-effort)
     if folio:
-        pieces = [dict(p) for p in (folio.get("pieces") or [])]
-        for piece in pieces:
-            if (piece.get("order") or {}).get("order_doc_id") == order_id:
-                piece["order"] = {**piece["order"], "status": "entregada", "delivered_at": _now()}
-        folioRepository.edit(folio_id, {"pieces": pieces, "updated_at": _now()})
+        now = _now()
+        folioRepository.set_piece_order_fields(
+            folio_id, {"order.order_doc_id": order_id}, {"status": "entregada", "delivered_at": now}, now)
 
     return Order(**edited).toJson()
 
