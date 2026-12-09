@@ -41,7 +41,8 @@ def test_create_publishes_inbox_event_and_push():
 
 
 def test_list_for_user_scopes_owner():
-    with patch("app.services.NotificationService.notificationRepository.find_for_user", return_value=[]) as find:
+    with patch("app.services.NotificationService.notificationRepository.find_for_user", return_value=[]) as find, \
+         patch("app.services.NotificationService.decision_check.settle_stale", return_value=0):
         notification_service.list_for_user(owner="u1", owner_group="g1", callcenter_only=False)
         find.assert_called_once_with(
             owner="u1",

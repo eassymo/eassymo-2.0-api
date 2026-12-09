@@ -108,6 +108,15 @@ def resolve_by_decision_key(key: str, at_ms: int) -> int:
     return result.modified_count
 
 
+def resolve_by_decision_key_for_owner(key: str, owner: str, owner_group: str, at_ms: int) -> int:
+    """Close one inbox's open action with this key (another inbox with the same key keeps its own)."""
+    result = db[COLLECTION].update_many(
+        {"decision_key": key, "owner": owner, "ownerGroup": owner_group, "resolved_at": None},
+        {"$set": {"resolved_at": at_ms, "updatedAt": _now()}},
+    )
+    return result.modified_count
+
+
 def resolve_by_decision_prefix(prefix: str, at_ms: int) -> int:
     import re
     result = db[COLLECTION].update_many(

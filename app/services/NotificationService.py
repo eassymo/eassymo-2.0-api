@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from app.repositories import NotificationRepository as notificationRepository
 from app.schemas.Notification import Notification
-from app.services import push_service, realtime_bus
+from app.services import decision_check, push_service, realtime_bus
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +107,8 @@ def list_for_user(
     skip: int = 0,
     limit: int = 100,
 ) -> List[Dict[str, Any]]:
+    # Actions whose request, order or list moved on are closed before the inbox is read.
+    decision_check.settle_stale(owner, owner_group)
     return notificationRepository.find_for_user(
         owner=owner,
         owner_group=owner_group,
@@ -121,6 +123,13 @@ def resolve_decisions(decision_key: str) -> int:
     if not decision_key:
         return 0
     return notificationRepository.resolve_by_decision_key(decision_key, int(time.time() * 1000))
+
+
+def resolve_decisions_for_owner(decision_key: str, *, owner: str, owner_group: str) -> int:
+    if not decision_key or not owner or not owner_group:
+        return 0
+    return notificationRepository.resolve_by_decision_key_for_owner(
+        decision_key, owner, owner_group, int(time.time() * 1000))
 
 
 def resolve_decisions_prefix(prefix: str) -> int:
