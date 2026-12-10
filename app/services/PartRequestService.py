@@ -50,6 +50,7 @@ import unicodedata
 import pymongo
 
 from app.services import RouteService
+from app.services import search_terms
 from app.services import dashboard_states
 from app.services.dashboard_states import (
     count_offers_for_dashboard as __count_offers_for_grouped_dashboard,
@@ -824,7 +825,10 @@ def __mexico_day(created_at: datetime) -> str:
 
 def __dashboard_states_by_request_id(filters, group_id: str, role: int) -> Dict[str, Optional[str]]:
     """{request id: Inicio state} for every open request the filters match (bounded by the open backlog)."""
-    docs = list(partRequestRepository.find_open_for_states(filters))
+    return __states_for_docs(list(partRequestRepository.find_open_for_states(filters)), group_id, role)
+
+
+def __states_for_docs(docs, group_id: str, role: int) -> Dict[str, Optional[str]]:
     ids = [str(doc["_id"]) for doc in docs]
     offers_by_request: Dict[str, list] = {}
     for offer in offerRepository.find_state_offers(
@@ -857,6 +861,88 @@ def count_grouped_states(group_id: str, group_role: str, since: Optional[str] = 
         if value in counts:
             counts[value] += 1
     return counts
+
+
+# Inicio search shortcuts: how many of each, and which car state wins when a car's parts differ.
+SHORTCUT_CARS = 20
+SHORTCUT_PARTS = 3
+# Every buyer shop is returned (the sheet shows 8 until a search narrows them); this only bounds a huge backlog.
+SHORTCUT_SHOPS = 200
+UNKNOWN_VEHICLE = "Vehículo"
+_STATE_RANK = {"unquoted": 0, "approval": 1, "unsent": 2, "sent": 3, "offers": 0, "waiting": 1}
+
+
+def _shortcut_vehicle_label(vehicle: Optional[dict]) -> str:
+    """Same rule as the client's vehicleLabel: make, model, version (not "-"), year."""
+    if not vehicle:
+        return UNKNOWN_VEHICLE
+    sub_model = vehicle.get("subModel") if vehicle.get("subModel") not in (None, "", "-") else ""
+    parts = [vehicle.get("maker"), vehicle.get("model"), sub_model, vehicle.get("year")]
+    return " ".join(str(p) for p in parts if p) or UNKNOWN_VEHICLE
+
+
+def _utc_iso(value) -> Optional[str]:
+    """Mongo hands back naive UTC datetimes: say so, or a phone reads the time as its own."""
+    if not isinstance(value, datetime):
+        return None
+    return (value if value.tzinfo else value.replace(tzinfo=timezone.utc)).isoformat()
+
+
+def _more_urgent(current: Optional[str], candidate: Optional[str]) -> Optional[str]:
+    if candidate is None:
+        return current
+    if current is None or _STATE_RANK.get(candidate, 9) < _STATE_RANK.get(current, 9):
+        return candidate
+    return current
+
+
+def search_shortcuts(group_id: str, group_role: str) -> Dict[str, list]:
+    """What Inicio's search sheet opens with: the cars with open requests (newest first, every open request, no day
+    window) and, for a seller, the buyer shops those requests come from. Same visibility as the list and its counts."""
+    try:
+        role = int(group_role)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="group_role must be 1 or 2")
+    if not dashboard_states.states_for_role(role):
+        raise HTTPException(status_code=400, detail="group_role must be 1 or 2")
+    seller = role == GroupType.CAR_SHOP.value
+    filters = __format_grouped_filters(group_id, str(role), None, None, None, None, None)
+    filters["status"] = PartRequestStatus.CREATED.value
+    if seller:
+        filters["$and"].append({"creatorGroup": {"$ne": group_id}})
+
+    rows = partRequestRepository.open_shortcut_rows(filters)
+    states = __states_for_docs(rows, group_id, role)
+
+    cars: Dict[str, dict] = {}
+    shops: Dict[str, dict] = {}
+    for row in rows:
+        rid = str(row["_id"])
+        label = _shortcut_vehicle_label(row.get("vehicleInformation"))
+        vehicle_id = str(row["vehicleId"]) if row.get("vehicleId") else None
+        car_key = vehicle_id or (label if label != UNKNOWN_VEHICLE else f"request:{rid}")
+        buyer_id = str(row["creatorGroup"]) if row.get("creatorGroup") else None
+        buyer_name = (row.get("group_info") or {}).get("name") or None
+        key = f"{buyer_id or ''}||{car_key}" if seller else car_key
+        car = cars.get(key)
+        if car is None:
+            sort_at = row.get("_sortAt")
+            car = cars[key] = {
+                "key": key, "vehicle_id": vehicle_id, "label": label, "parts": [], "count": 0,
+                "buyer_id": buyer_id if seller else None, "buyer_name": buyer_name if seller else None,
+                "newest_at": _utc_iso(sort_at), "state": None,
+            }
+        car["count"] += 1
+        part = ((row.get("part") or {}).get("tipoParteDescripcion") or "").strip()
+        if part and part not in car["parts"] and len(car["parts"]) < SHORTCUT_PARTS:
+            car["parts"].append(part)
+        car["state"] = _more_urgent(car["state"], states.get(rid))
+        if seller and buyer_id:
+            shop = shops.setdefault(buyer_id, {"group_id": buyer_id, "name": buyer_name or "Taller", "count": 0})
+            shop["count"] += 1
+
+    shop_list = sorted(shops.values(), key=lambda s: (-s["count"], s["name"].lower()))
+    return {"cars": list(cars.values())[:SHORTCUT_CARS], "shops": shop_list[:SHORTCUT_SHOPS]}
 
 
 def find_unquoted_for_seller(group_id: str, limit: int = 200):
@@ -1023,7 +1109,7 @@ def __format_grouped_filters(
     search_argument: str | None,
 ):
 
-    current_group_role: int
+    current_group_role = None
 
     if group_role != None and len(group_role) > 0:
         current_group_role = int(group_role)
@@ -1080,33 +1166,12 @@ def __format_grouped_filters(
             }
         )
 
-    if search_argument != None:
-        filters["$or"] = [
-            {
-                "part.tipoParteDescripcion": {
-                    "$regex": search_argument,
-                    "$options": "i"
-                }
-            },
-            {
-                "vehicleInformation.maker": {
-                    "$regex": search_argument,
-                    "$options": "i"
-                }
-            },
-            {
-                "vehicleInformation.model": {
-                    "$regex": search_argument,
-                    "$options": "i"
-                }
-            },
-            {
-                "vehicleInformation.subModel": {
-                    "$regex": search_argument,
-                    "$options": "i"
-                }
-            },
-        ]
+    if search_argument:
+        # Sellers also find a request by its buyer's shop name; a buyer's requests are all their own.
+        shops = groupRepository.ids_by_name_pattern if current_group_role == GroupType.CAR_SHOP.value else None
+        clause = search_terms.match_clause(search_argument, shop_ids_for=shops)
+        if clause:
+            filters["$and"].append(clause)
 
     return filters
 

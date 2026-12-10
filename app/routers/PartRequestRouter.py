@@ -107,6 +107,18 @@ def find_grouped_counts(
         return error_json_response(e)
 
 
+@partRequestRouter.get("/grouped/shortcuts", response_description="Inicio search sheet: open cars and buyer shops", tags=["PartRequest"])
+def find_search_shortcuts(
+    group_id: str = Query(..., title="group_id"),
+    group_role: str = Query(..., title="group_role", description="1 buyer, 2 seller"),
+):
+    try:
+        shortcuts = partRequestService.search_shortcuts(group_id, group_role)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(shortcuts)))
+    except Exception as e:
+        return error_json_response(e)
+
+
 @partRequestRouter.get("/unquoted", response_description="open requests the seller hasn't answered yet", tags=["PartRequest"])
 def find_unquoted(
     group_id: str = Query(..., title="group_id", description="seller group"),

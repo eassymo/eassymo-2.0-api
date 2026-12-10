@@ -90,3 +90,9 @@ def geo_near(near: Dict[str, Any], query: Dict[str, Any], limit: int) -> List[Di
         }},
         {"$limit": limit},
     ]))
+
+
+def ids_by_name_pattern(pattern: str, limit: int = 500) -> List[str]:
+    """String ids of the groups whose name matches `pattern` (a ready regex), case-insensitive."""
+    cursor = database.db["groups"].find({"name": {"$regex": pattern, "$options": "i"}}, {"_id": 1}).limit(limit)
+    return [str(doc["_id"]) for doc in cursor]

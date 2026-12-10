@@ -157,6 +157,28 @@ def find_grouped(filters, skip: int = 0, limit: int = 10):
     ])
 
 
+def open_shortcut_rows(filters):
+    """Inicio search shortcuts: what each matching request says about its car, part and buyer, newest first."""
+    return list(database.db["PartRequests"].aggregate([
+        {"$match": filters},
+        {"$addFields": {"_sortAt": _SORT_AT}},
+        {"$sort": {"_sortAt": -1, "_id": -1}},
+        {
+            "$lookup": {
+                "from": "groups",
+                "let": {"group_id": {"$convert": {"input": "$creatorGroup", "to": "objectId", "onError": None, "onNull": None}}},
+                "pipeline": [{"$match": {"$expr": {"$eq": ["$_id", "$$group_id"]}}}, {"$project": {"name": 1}}],
+                "as": "group_info",
+            }
+        },
+        {"$unwind": {"path": "$group_info", "preserveNullAndEmptyArrays": True}},
+        {"$project": {
+            "_id": 1, "status": 1, "commissioner_group": 1, "vehicleId": 1, "vehicleInformation": 1,
+            "part.tipoParteDescripcion": 1, "creatorGroup": 1, "group_info.name": 1, "_sortAt": 1,
+        }},
+    ]))
+
+
 def count_grouped(filters):
     return database.db["PartRequests"].count_documents(filters)
 
