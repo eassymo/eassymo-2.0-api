@@ -1,7 +1,7 @@
 import copy
 import logging
-import re
 from app.repositories import MostradorFolioRepository as folioRepository
+from app.services import search_terms
 from app.services.CatalogLabelService import record_option_labels
 from app.schemas.MostradorFolio import MostradorFolio, FolioStatus, FolioSource
 from fastapi import HTTPException
@@ -81,23 +81,26 @@ _FOLIO_SEARCH_FIELDS = (
     "customer.phone",
     "vehicle.maker",
     "vehicle.model",
-    "vehicle.year",
     "pieces.name",
     "pieces.tipoParteDescripcion",
 )
+# The year can be stored as a number, which a plain $regex never matches.
+_FOLIO_YEAR_TEXT = {"$convert": {"input": "$vehicle.year", "to": "string", "onError": "", "onNull": ""}}
 
 
 def _folio_search_filter(search: Optional[str]) -> Optional[dict]:
-    """Every word must appear in one of the searchable fields (case-insensitive)."""
-    words = [word for word in (search or "").split() if word]
+    """Same rules as Inicio's search: every word must appear in some field, in any order, ignoring case and
+    accents; words are escaped, cut at 40 characters, at most 5."""
+    words = search_terms.words(search)
     if not words:
         return None
-    return {
-        "$and": [
-            {"$or": [{field: {"$regex": re.escape(word), "$options": "i"}} for field in _FOLIO_SEARCH_FIELDS]}
-            for word in words
-        ]
-    }
+    clauses = []
+    for word in words:
+        pattern = search_terms.word_pattern(word)
+        options: List[dict] = [{field: {"$regex": pattern, "$options": "i"}} for field in _FOLIO_SEARCH_FIELDS]
+        options.append({"$expr": {"$regexMatch": {"input": _FOLIO_YEAR_TEXT, "regex": pattern, "options": "i"}}})
+        clauses.append({"$or": options})
+    return {"$and": clauses}
 
 
 def list_for_group(

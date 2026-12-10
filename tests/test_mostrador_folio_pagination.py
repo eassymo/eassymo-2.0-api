@@ -1,3 +1,4 @@
+import re
 """GET /mostrador pagination: list_for_group page/limit and the repository cursor."""
 
 from unittest.mock import MagicMock, patch
@@ -69,9 +70,23 @@ def test_search_requires_every_word_in_some_field_and_escapes_regex():
     group_filter, search_filter = filters["$and"]
     assert group_filter["$or"][0] == {"origin_group_id": "group-1"}
     first, second = search_filter["$and"]
-    assert {"folio_code": {"$regex": "jetta", "$options": "i"}} in first["$or"]
-    assert {"vehicle.model": {"$regex": "jetta", "$options": "i"}} in first["$or"]
-    assert {"pieces.name": {"$regex": "76D7\\(", "$options": "i"}} in second["$or"]
+    jetta = svc.search_terms.word_pattern("jetta")
+    assert {"folio_code": {"$regex": jetta, "$options": "i"}} in first["$or"]
+    assert {"vehicle.model": {"$regex": jetta, "$options": "i"}} in first["$or"]
+    assert {"pieces.name": {"$regex": "76d7\\(", "$options": "i"}} in second["$or"]
+
+
+def test_search_ignores_accents_and_matches_a_numeric_year():
+    """Same rules as Inicio: «balancin» finds «Balancín», and a year stored as a number is searchable."""
+    (word,) = _filters_for("balancin")["$and"][1]["$and"]
+    pattern = word["$or"][0]["folio_code"]["$regex"]
+    assert re.fullmatch(pattern, "balancín") and re.fullmatch(pattern, "balancin")
+    year = _filters_for("2007")["$and"][1]["$and"][0]["$or"][-1]
+    assert year["$expr"]["$regexMatch"]["input"]["$convert"]["input"] == "$vehicle.year"
+
+
+def test_search_with_only_symbols_is_no_search():
+    assert "$and" not in _filters_for("( +")
 
 
 def test_hide_assigned_drops_the_origins_folios_that_belong_to_a_buyer():
