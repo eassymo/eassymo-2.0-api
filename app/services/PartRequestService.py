@@ -27,7 +27,7 @@ from pydantic import ValidationError
 from uuid import uuid4
 from bson import ObjectId
 from typing import List, Any, Dict, Optional
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from dateutil import parser as date_parser
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from app.services import GroupService as groupService
@@ -693,8 +693,10 @@ def find_grouped(
         page: int = 1,
         limit: int = 10,
         state: Optional[str] = None,
-        open_only: bool = False
+        open_only: bool = False,
+        since: Optional[str] = None,
 ):
+    window = since_match(since, _now())
     try:
         filters = __format_grouped_filters(
             group_id,
@@ -705,6 +707,8 @@ def find_grouped(
             created_at,
             search_argument,
         )
+        if window:
+            filters["$and"].append(window)
 
         role = int(group_role)
 
@@ -790,6 +794,26 @@ def find_grouped(
 
 _DASHBOARD_TZ = ZoneInfo("America/Mexico_City")
 
+# Inicio never reaches further back than this many Mexico days, today included.
+INICIO_MAX_DAYS = 30
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def since_match(since: Optional[str], now: datetime) -> Optional[dict]:
+    """Inicio's window: requests from the start of Mexico day `since` (YYYY-MM-DD), never more than 30 days back."""
+    if not since:
+        return None
+    try:
+        day = datetime.strptime(since, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="since must be YYYY-MM-DD")
+    floor = now.astimezone(_DASHBOARD_TZ).date() - timedelta(days=INICIO_MAX_DAYS - 1)
+    start = datetime.combine(max(day, floor), datetime.min.time(), tzinfo=_DASHBOARD_TZ)
+    return partRequestRepository.created_since(start.astimezone(timezone.utc))
+
 
 def __mexico_day(created_at: datetime) -> str:
     """Day bucket in Mexico time; values stored without a zone are UTC."""
@@ -812,8 +836,9 @@ def __dashboard_states_by_request_id(filters, group_id: str, role: int) -> Dict[
     }
 
 
-def count_grouped_states(group_id: str, group_role: str) -> Dict[str, int]:
-    """Chip counts for Inicio: same open requests as the list for that role, no search."""
+def count_grouped_states(group_id: str, group_role: str, since: Optional[str] = None) -> Dict[str, int]:
+    """Chip counts for Inicio: same open requests as the list for that role, within its day window, no search."""
+    window = since_match(since, _now())
     try:
         role = int(group_role)
     except (TypeError, ValueError):
@@ -825,6 +850,8 @@ def count_grouped_states(group_id: str, group_role: str) -> Dict[str, int]:
     filters["status"] = PartRequestStatus.CREATED.value
     if role == GroupType.CAR_SHOP.value:
         filters["$and"].append({"creatorGroup": {"$ne": group_id}})
+    if window:
+        filters["$and"].append(window)
     counts = {name: 0 for name in names}
     for value in __dashboard_states_by_request_id(filters, group_id, role).values():
         if value in counts:
