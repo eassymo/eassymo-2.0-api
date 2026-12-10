@@ -69,7 +69,9 @@ def find_grouped(
     state: Optional[str] = Query(
         None, title="state", description="Inicio filter: offers|waiting (buyer), unquoted|approval|sent|unsent (seller)"),
     open_only: Optional[bool] = Query(
-        False, title="open_only", description="Inicio: only open (Created) requests; sellers always get only those")
+        False, title="open_only", description="Inicio: only open (Created) requests; sellers always get only those"),
+    since: Optional[str] = Query(
+        None, title="since", description="Inicio window: requests from this Mexico day (YYYY-MM-DD) on, at most 30 days back")
 ):
     try:
         part_requests = partRequestService.find_grouped(
@@ -84,6 +86,7 @@ def find_grouped(
             limit,
             state=state,
             open_only=bool(open_only),
+            since=since,
         )
 
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(part_requests))
@@ -95,9 +98,10 @@ def find_grouped(
 def find_grouped_counts(
     group_id: str = Query(..., title="group_id"),
     group_role: str = Query(..., title="group_role", description="1 buyer, 2 seller"),
+    since: Optional[str] = Query(None, title="since", description="Inicio window start, Mexico day YYYY-MM-DD"),
 ):
     try:
-        counts = partRequestService.count_grouped_states(group_id, group_role)
+        counts = partRequestService.count_grouped_states(group_id, group_role, since=since)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(counts))
     except Exception as e:
         return error_json_response(e)

@@ -114,6 +114,11 @@ def find_sister_part_requests(specific_order_uid: str, status: Optional[str]):
 _SORT_AT = {"$convert": {"input": "$createdAt", "to": "date", "onError": None, "onNull": None}}
 
 
+def created_since(cutoff: datetime) -> dict:
+    """Match clause: createdAt (date or ISO text) at or after `cutoff`."""
+    return {"$expr": {"$gte": [_SORT_AT, cutoff]}}
+
+
 def find_grouped(filters, skip: int = 0, limit: int = 10):
     return database.db["PartRequests"].aggregate([
         {
