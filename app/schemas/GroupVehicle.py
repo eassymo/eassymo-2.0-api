@@ -66,6 +66,10 @@ class GroupVehicle(BaseModel):
         data["createdAt"] = str(data["createdAt"])
         if data.get("lastRequestAt") is not None:
             data["lastRequestAt"] = data["lastRequestAt"].isoformat()
+        # Edit and hide dates too: a car embedded in a part request or an order goes out in JSON as is.
+        for key in ("updatedAt", "hiddenAt"):
+            if isinstance(data.get(key), datetime):
+                data[key] = iso_utc_z(data[key])
         for photo in data.get("photos") or []:
             for key in ("takenAt", "removedAt"):
                 if photo.get(key) is not None:
