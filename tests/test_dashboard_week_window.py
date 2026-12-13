@@ -86,9 +86,11 @@ def test_counts_take_since():
 def test_routes_pass_since():
     from app.routers.PartRequestRouter import find_grouped, find_grouped_counts
 
-    with patch.object(svc, "find_grouped", return_value={"data": []}) as grouped:
+    with patch.object(svc, "find_grouped", return_value={"data": []}) as grouped, \
+            patch("app.routers.PartRequestRouter.check_group_scope"):
         find_grouped(MagicMock(), "g1", "2", None, None, None, None, None, 1, 10, None, True, "2026-12-04")
     assert grouped.call_args.kwargs.get("since") == "2026-12-04"
-    with patch.object(svc, "count_grouped_states", return_value={}) as counts:
-        find_grouped_counts(group_id="g1", group_role="1", since="2026-12-04")
+    with patch.object(svc, "count_grouped_states", return_value={}) as counts, \
+            patch("app.routers.PartRequestRouter.check_group_scope"):
+        find_grouped_counts(MagicMock(), group_id="g1", group_role="1", since="2026-12-04")
     counts.assert_called_once_with("g1", "1", since="2026-12-04")

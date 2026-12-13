@@ -10,6 +10,7 @@ from typing import Optional
 from fastapi import Request, HTTPException
 from datetime import datetime, timezone
 from app.authz import grant_keys
+from app.dependencies.group_scope import check_group_scope
 from app.services import RouteService, authz
 
 partRequestRouter = APIRouter(prefix="/partRequest")
@@ -73,6 +74,7 @@ def find_grouped(
     since: Optional[str] = Query(
         None, title="since", description="Inicio window: requests from this Mexico day (YYYY-MM-DD) on, at most 30 days back")
 ):
+    check_group_scope(request, group_id)
     try:
         part_requests = partRequestService.find_grouped(
             group_id,
@@ -96,10 +98,12 @@ def find_grouped(
 
 @partRequestRouter.get("/grouped/counts", response_description="Inicio filter chip counts for a group", tags=["PartRequest"])
 def find_grouped_counts(
+    request: Request,
     group_id: str = Query(..., title="group_id"),
     group_role: str = Query(..., title="group_role", description="1 buyer, 2 seller"),
     since: Optional[str] = Query(None, title="since", description="Inicio window start, Mexico day YYYY-MM-DD"),
 ):
+    check_group_scope(request, group_id)
     try:
         counts = partRequestService.count_grouped_states(group_id, group_role, since=since)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(counts))
@@ -109,9 +113,11 @@ def find_grouped_counts(
 
 @partRequestRouter.get("/grouped/shortcuts", response_description="Inicio search sheet: open cars and buyer shops", tags=["PartRequest"])
 def find_search_shortcuts(
+    request: Request,
     group_id: str = Query(..., title="group_id"),
     group_role: str = Query(..., title="group_role", description="1 buyer, 2 seller"),
 ):
+    check_group_scope(request, group_id)
     try:
         shortcuts = partRequestService.search_shortcuts(group_id, group_role)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(shortcuts)))

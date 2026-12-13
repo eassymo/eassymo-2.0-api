@@ -1,6 +1,7 @@
 from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Body, Depends, status, Query, Request
 from app.authz import grant_keys
+from app.dependencies.group_scope import check_request_offers_scope
 from app.services import authz
 from app.schemas.Offer import Offer
 from app.services import OfferService as offerService
@@ -64,7 +65,8 @@ def find(
 
 
 @offerRouter.get("/offers-by-groups/{request_id}", description="Get offers by groups", tags=["Offers"])
-def get_offers_by_groups(request_id: str):
+def get_offers_by_groups(request: Request, request_id: str):
+    check_request_offers_scope(request, request_id)
     try:
         response = offerService.find_request_offers_by_groups(request_id)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
