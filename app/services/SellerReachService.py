@@ -117,6 +117,7 @@ def decide(
     previous_audience: int,
     current_tier: Optional[str],
     now: datetime,
+    limits: Optional[Limits] = None,
 ) -> dict:
     """Pick the reach tier for one PartRequest at `new_audience`, reserving a wide slot when needed.
 
@@ -124,7 +125,7 @@ def decide(
     fresh reservation; `capped` when a new doc or a growth ends capped; `would_block` (shadow) or
     `refused` (enforce) when a new doc or a growth goes past `capped_max` with no slot left.
     """
-    limits = limits_for(group_id)
+    limits = limits if limits is not None else limits_for(group_id)
     day = local_day(now)
 
     def result(tier: str) -> dict:

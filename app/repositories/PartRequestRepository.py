@@ -12,6 +12,12 @@ def insert(part_request):
     return database.db["PartRequests"].insert_one(part_request)
 
 
+def insert_many(docs: List[dict]) -> None:
+    """Insert a batch in order; each doc carries its own pre-generated _id."""
+    if docs:
+        database.db["PartRequests"].insert_many(docs, ordered=True)
+
+
 def delete_by_ids(ids: List[ObjectId]) -> None:
     """Roll back docs inserted earlier in a batch that failed before anyone was notified."""
     if ids:

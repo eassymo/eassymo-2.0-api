@@ -66,7 +66,9 @@ def evaluate_group(
 
 
 def evaluate_bulk(
-    group_ids: List[str], vehicle_maker: Optional[str]
+    group_ids: List[str],
+    vehicle_maker: Optional[str],
+    configs: Optional[Dict[str, dict]] = None,
 ) -> Dict[str, Any]:
     unique_ids: List[str] = []
     seen: set[str] = set()
@@ -77,7 +79,8 @@ def evaluate_bulk(
         seen.add(normalized_id)
         unique_ids.append(normalized_id)
 
-    configs = groupConfigRepository.find_by_group_ids(unique_ids)
+    if configs is None:
+        configs = groupConfigRepository.find_by_group_ids(unique_ids)
     compatible: List[str] = []
     excluded: List[Dict[str, Any]] = []
 
