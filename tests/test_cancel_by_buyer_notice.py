@@ -27,7 +27,7 @@ def _order(reason="bought_elsewhere", assignment=None):
 def sent():
     stored = []
 
-    def insert_many(docs):
+    def insert_many(docs, state="pending"):
         out = [{**d, "_id": f"n{i}"} for i, d in enumerate(docs)]
         stored.extend(out)
         return out

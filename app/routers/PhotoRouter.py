@@ -17,18 +17,18 @@ photoRouter = APIRouter(prefix="/photo")
 
 @photoRouter.post("/", response_description="Upload photo", tags=["Photos"])
 @photoRouter.post("", include_in_schema=False)
-async def upload_photo(
+def upload_photo(
     request: Request,
     files: Annotated[List[UploadFile], Form()],
     userId: Annotated[str, Form()] = None,
 ):
     caller_uid = require_authenticated_uid(request)
-    response = await uploadPictureService.upload_user_photos(files, caller_uid)
+    response = uploadPictureService.upload_user_photos(files, caller_uid)
     return JSONResponse(status_code=status.HTTP_200_OK, content=response)
 
 
 @photoRouter.post("/guest", response_description="Upload photo for guest delivery", tags=["Photos"])
-async def upload_guest_photo(request: Request, files: Annotated[List[UploadFile], Form()]):
+def upload_guest_photo(request: Request, files: Annotated[List[UploadFile], Form()]):
     guest_token = request.headers.get("X-Guest-Token")
     if not guest_token:
         return JSONResponse(
@@ -53,5 +53,5 @@ async def upload_guest_photo(request: Request, files: Annotated[List[UploadFile]
             content=get_unsuccessful_response("No active order found for this guest token"),
         )
 
-    response = await uploadPictureService.upload_guest_photos(files, guest_token)
+    response = uploadPictureService.upload_guest_photos(files, guest_token)
     return JSONResponse(status_code=status.HTTP_200_OK, content=response)

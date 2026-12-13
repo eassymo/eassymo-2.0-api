@@ -1,4 +1,5 @@
 from app.config import database
+from app.repositories.ConversationRepository import unread_messages_expr
 from bson import ObjectId
 from typing import List, Tuple
 
@@ -105,6 +106,17 @@ def find_by_order_ids(ids: list):
         {"orderId": {"$in": ids}},
         {"orderId": 1, "messages": 1, "groupId": 1},
     )
+
+def unread_by_chat(ids: List[str], id_field: str, read_key: str, legacy_key: str) -> List[Tuple[str, int]]:
+    """(entity id, unread message count) for each chat of the given requests/orders, in natural order."""
+    if not ids:
+        return []
+    pipeline = [
+        {"$match": {id_field: {"$in": list(ids)}}},
+        {"$project": {id_field: 1, "unread": unread_messages_expr(read_key, legacy_key)}},
+    ]
+    return [(doc.get(id_field), doc["unread"]) for doc in database.db["Chats"].aggregate(pipeline)]
+
 
 def update_chat(id: ObjectId, chat_payload: dict):
     return database.db["Chats"].update_one({"_id": id}, {"$set": {**chat_payload}})

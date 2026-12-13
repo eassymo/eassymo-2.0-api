@@ -111,6 +111,7 @@ def create_part_request_batch_notification(
     vehicle: str = "",
 ) -> Notification:
     """One notice for every part of a send that reached this seller."""
+    part_names = [n for n in part_names if n]
     if len(part_names) == 1:
         return create_part_request_notification(
             store_name, part_names[0], owner, owner_group, navigate_to_url, meta_data, vehicle=vehicle)
@@ -509,6 +510,7 @@ def create_callcenter_batch_notification(
     vehicle: str = "",
 ) -> Notification:
     """One notice for every part of a send that a call-center group received."""
+    part_names = [n for n in part_names if n]
     if len(part_names) == 1:
         meta = {**meta_data}
         meta.setdefault("partRequest", {"part": {"tipoParteDescripcion": part_names[0]}})

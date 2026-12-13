@@ -95,25 +95,32 @@ def create_many(notifications: List[Notification | Dict[str, Any]]) -> List[Dict
     if not notifications:
         return []
     docs = [_to_document(item) for item in notifications]
-    saved = notificationRepository.insert_many(docs)
-    if os.getenv("NOTIFICATION_DELIVERY") == "inline":
-        deliver_batch(saved)
-        notificationRepository.mark_delivered([str(doc.get("_id")) for doc in saved])
+    if os.getenv("NOTIFICATION_DELIVERY") == "inline" or not push_service.delivery_enabled():
+        # Tests and non-delivering environments (a local API on the shared database) never leave `pending` docs,
+        # so no real dispatcher can pick them up; pushes here are dry runs.
+        saved = notificationRepository.insert_many(docs, state="delivered")
+        try:
+            deliver_batch(saved)
+        except Exception:
+            logger.exception("inline delivery of %d notices failed", len(saved))
     else:
+        saved = notificationRepository.insert_many(docs)
         notification_dispatcher.wake()
     return saved
 
 
 def deliver_batch(docs: List[Dict[str, Any]]) -> None:
-    """Realtime inbox events, then FCM pushes, for many saved notices at once. Docs without an owner are skipped.
+    """FCM pushes, then realtime inbox events, for many saved notices at once. Docs without an owner are skipped.
 
-    The push step raises when FCM itself fails, so the caller can retry the whole batch.
+    Raises when FCM fails or the inbox write does not go through, so the caller retries the whole batch (a repeated
+    push is acceptable; a lost realtime event is not).
     """
     owned = [doc for doc in docs if doc.get("owner")]
     if not owned:
         return
-    realtime_bus.publish_inbox_events([(str(doc["owner"]), _inbox_event(doc)) for doc in owned])
     push_service.send_push_batch(owned)
+    if not realtime_bus.publish_inbox_events([(str(doc["owner"]), _inbox_event(doc)) for doc in owned]):
+        raise RuntimeError("inbox events were not published")
 
 
 def list_for_user(

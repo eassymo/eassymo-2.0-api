@@ -1,6 +1,6 @@
 """Inicio search on the grouped list, and the shortcuts the search sheet opens with."""
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from bson import ObjectId
 
@@ -135,8 +135,9 @@ def test_shortcuts_bad_role_is_a_400():
 def test_shortcuts_route_wraps_body_and_precedes_id_routes():
     from app.routers.PartRequestRouter import find_search_shortcuts
 
-    with patch.object(svc, "search_shortcuts", return_value={"cars": [], "shops": []}) as call:
-        response = find_search_shortcuts(group_id="g1", group_role="2")
+    with patch.object(svc, "search_shortcuts", return_value={"cars": [], "shops": []}) as call, \
+            patch("app.routers.PartRequestRouter.check_group_scope"):
+        response = find_search_shortcuts(MagicMock(), group_id="g1", group_role="2")
     assert json.loads(response.body)["body"] == {"cars": [], "shops": []}
     call.assert_called_once_with("g1", "2")
     scope = {"type": "http", "method": "GET", "path": "/partRequest/grouped/shortcuts"}

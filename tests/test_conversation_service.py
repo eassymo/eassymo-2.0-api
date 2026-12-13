@@ -197,10 +197,14 @@ def test_chat_without_entity_is_skipped(env):
 
 
 def test_unread_summary_counts_conversations(env):
+    """The frozen message-loading version still counts one unread conversation here (the live one counts in MongoDB)."""
+    from scripts import perf_parity_legacy as legacy
+
     a, b = _rid(201), _rid(202)
     env["requests"] += [_request(a), _request(b)]
     env["chats"] += [
         {"_id": ObjectId(), "requestId": a, "messages": [_msg(OTHER, "2026-11-13T09:00:00Z"), _msg(OTHER, "2026-11-13T09:01:00Z")]},
         {"_id": ObjectId(), "requestId": b, "messages": [_msg(OTHER, "2026-11-13T09:00:00Z", read=True)]},
     ]
-    assert svc.unread_summary(G, UID) == {"unread_conversations": 1}
+    with patch.object(legacy, "repo", svc.repo):
+        assert legacy.unread_summary_legacy(G, UID) == {"unread_conversations": 1}

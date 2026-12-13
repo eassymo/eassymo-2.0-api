@@ -1,11 +1,16 @@
 from botocore.exceptions import NoCredentialsError
-from app.factories.AwsFactory import create_aws_session
-from typing import List
+from app.factories.AwsFactory import get_s3_client
+from typing import List, Optional
 from fastapi import HTTPException, UploadFile, status
 from dotenv import load_dotenv
 import os
 from uuid import uuid4
 from app.repositories import PhotoRepository as photoRepository
+from app.services.thumbnails import make_thumbnail, thumb_key
+import io
+import logging
+
+logger = logging.getLogger(__name__)
 
 load_dotenv()
 
@@ -35,54 +40,70 @@ def _validate_upload_file(file: UploadFile) -> None:
         )
 
 
-async def upload_guest_photos(files: List[UploadFile], guest_token: str) -> dict:
+def _put_thumbnail(data: bytes, bucket_name: str, object_name: str) -> None:
+    """Best-effort 480px thumbnail next to the original; a failure is logged and never fails the upload."""
+    try:
+        thumb = make_thumbnail(data)
+        if thumb is None:
+            logger.warning("No thumbnail for %s: image could not be decoded", object_name)
+            return
+        get_s3_client().upload_fileobj(
+            io.BytesIO(thumb), bucket_name, thumb_key(object_name), ExtraArgs={"ContentType": "image/jpeg"})
+    except Exception as error:
+        logger.warning("Thumbnail upload failed for %s: %s", object_name, error)
+
+
+def put_object(file: UploadFile, object_name: str, extra_args: Optional[dict]) -> str:
+    """Upload one file to S3 (blocking; call from sync code run in the thread pool)."""
+    bucket_name = os.getenv("AWS_BUCKET_NAME")
+    file.file.seek(0)
+    # Read once: upload_fileobj closes the stream it is given, so both uploads work from these bytes.
+    data = file.file.read()
+    if extra_args:
+        get_s3_client().upload_fileobj(io.BytesIO(data), bucket_name, object_name, ExtraArgs=extra_args)
+    else:
+        get_s3_client().upload_fileobj(io.BytesIO(data), bucket_name, object_name)
+    _put_thumbnail(data, bucket_name, object_name)
+    return f"https://{bucket_name}.s3.amazonaws.com/{object_name}"
+
+
+def upload_guest_photos(files: List[UploadFile], guest_token: str) -> dict:
     """
     Uploads files to S3 under the guest/<guest_token>/ prefix.
     Returns the list of uploaded URLs.
     """
-    session = create_aws_session()
     uploaded_urls: List[str] = []
 
     for file in files:
         _validate_upload_file(file)
-        url = await _upload_image_to_s3_with_prefix(session, file, prefix=f"guest/{guest_token}")
-        uploaded_urls.append(url)
+        uploaded_urls.append(_upload_image_to_s3_with_prefix(file, prefix=f"guest/{guest_token}"))
 
     return {"message": "ok", "body": uploaded_urls}
 
 
-async def upload_tube_photos(files: List[UploadFile], tube_token: str) -> dict:
+def upload_tube_photos(files: List[UploadFile], tube_token: str) -> dict:
     """Uploads files to S3 under tube/<tube_token>/ for temp-shop quoting."""
-    session = create_aws_session()
     uploaded_urls: List[str] = []
 
     for file in files:
         _validate_upload_file(file)
-        url = await _upload_image_to_s3_with_prefix(session, file, prefix=f"tube/{tube_token}")
-        uploaded_urls.append(url)
+        uploaded_urls.append(_upload_image_to_s3_with_prefix(file, prefix=f"tube/{tube_token}"))
 
     return {"message": "ok", "body": uploaded_urls}
 
 
-async def _upload_image_to_s3_with_prefix(session, file: UploadFile, prefix: str) -> str:
-    bucket_name = os.getenv("AWS_BUCKET_NAME")
-    await file.seek(0)
-    client = session.resource("s3")
-    bucket = client.Bucket(bucket_name)
+def _upload_image_to_s3_with_prefix(file: UploadFile, prefix: str) -> str:
     formatted_name = os.path.basename(file.filename)
     object_name = f"{prefix}/{str(uuid4())}-{formatted_name}"
     extra = {"ContentType": file.content_type} if file.content_type else None
-    bucket.upload_fileobj(file.file, object_name, ExtraArgs=extra)
-    return f"https://{bucket_name}.s3.amazonaws.com/{object_name}"
+    return put_object(file, object_name, extra)
 
 
-async def upload_user_photos(files: List[UploadFile], userId: str):
-    uploadedImageURL = ""
+def upload_user_photos(files: List[UploadFile], userId: str):
     uploadedImageUrls: List[str] = []
-    session = create_aws_session()
     for file in files:
         _validate_upload_file(file)
-        uploadedImageURL = await upload_image_to_S3(session, file)
+        uploadedImageURL = upload_image_to_S3(file)
         uploadedImageUrls.append(uploadedImageURL)
         uploadPhotoToDB = {
             "fileName": file.filename,
@@ -95,15 +116,7 @@ async def upload_user_photos(files: List[UploadFile], userId: str):
     return {"message:": "OK", "body": uploadedImageUrls}
 
 
-async def upload_image_to_S3(session, file: UploadFile):
-    bucket_name = os.getenv("AWS_BUCKET_NAME")
-    await file.seek(0)
-    client = session.resource("s3")
-    bucket = client.Bucket(bucket_name)
+def upload_image_to_S3(file: UploadFile):
     formatted_name = os.path.basename(file.filename)
     object_name = f'{str(uuid4())}-{formatted_name}'
-    bucket.upload_fileobj(
-        file.file,
-        object_name
-    )
-    return f"https://{bucket_name}.s3.amazonaws.com/{object_name}"
+    return put_object(file, object_name, None)
