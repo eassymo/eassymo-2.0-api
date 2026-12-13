@@ -3,6 +3,14 @@
 They are test and parity oracles (tests/ and scripts/check_perf_parity.py compare new output against them).
 Never import this module from app/. Do not edit a copy to make a difference go away.
 """
+from datetime import datetime
+from typing import Any, Dict, List, Optional
+
+from fastapi import HTTPException, status
+from pymongo.errors import PyMongoError
+
+from app.repositories import ChatRepository as chatRepository
+from app.repositories import ConversationRepository as repo
 from app.repositories import GroupRepository as groupRepository
 from app.repositories import OfferRepository as offerRepository
 from app.repositories import PartRequestRepository as partRequestRepository
@@ -96,3 +104,226 @@ def find_request_offers_by_groups_legacy(request_id: str):
         "no_stock": no_stock,
         "rejected": rejected,
     }
+
+
+
+# ---- Task 4: unread counts (frozen copies of ConversationService / ChatService before the server-side count) ----
+
+OPEN_REQUEST_STATUSES = {"Created", "Pending"}
+CLOSED_ORDER_STATUSES = {"RECIEVED", "CANCELED", "IN_PERSON_COMPLETED", "IN_PERSON_CANCELED"}
+
+
+ORDER_STATUS_LABELS = {
+    "WAITING_FOR_CONFIRMATION": "Por confirmar",
+    "CONFIRMED": "Confirmada",
+    "READY_TO_BE_DISPATCHED": "Lista para envío",
+    "WAITING_FOR_CUSTOMER_PICKUP": "Lista para recoger",
+    "WAITING_FOR_COLLECTION": "Lista para recoger",
+    "IN_PERSON_READY_FOR_PICKUP": "Lista para recoger",
+    "DISPATCHED": "En camino",
+    "RECIEVED": "Entregada",
+    "IN_PERSON_COMPLETED": "Entregada",
+    "CANCELED": "Cancelada",
+    "IN_PERSON_CANCELED": "Cancelada",
+    "IN_PERSON_PENDING": "En mostrador",
+}
+
+
+ATTACHMENT_PREVIEW = {"image": "Foto", "video": "Video", "file": "Archivo", "link": "Enlace"}
+
+
+def _iso(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.isoformat()
+    return str(value)
+
+
+def _sort_key(value: Optional[str]) -> float:
+    """Parse ISO strings (with or without Z) to a timestamp; unknown dates sort last."""
+    if not value:
+        return 0.0
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _request_context(request: dict) -> str:
+    part = (request.get("part") or {}).get("tipoParteDescripcion")
+    vehicle = request.get("vehicleInformation") or {}
+    bits = [str(b) for b in (part, vehicle.get("maker"), vehicle.get("model"), vehicle.get("year")) if b]
+    return "Solicitud · " + " ".join(bits) if bits else "Solicitud"
+
+
+def _order_context(order: dict) -> str:
+    label = ORDER_STATUS_LABELS.get(str(order.get("status") or ""), "")
+    title = f"Orden #{order.get('order_id') or ''}".rstrip()
+    return f"{title} · {label}" if label else title
+
+
+def _request_is_open(request: dict) -> bool:
+    return request.get("isActive", True) is not False and request.get("status") in OPEN_REQUEST_STATUSES
+
+
+def _last_message(messages: List[dict], group_id: str) -> Optional[Dict[str, Any]]:
+    if not messages:
+        return None
+    last = messages[-1]
+    kind = str(last.get("type") or "text")
+    text = (last.get("content") or "").strip() or ATTACHMENT_PREVIEW.get(kind, "Mensaje")
+    return {
+        "kind": kind,
+        "text": text,
+        "at": _iso(last.get("createdAt")),
+        "from_me": str(last.get("groupId") or "") == str(group_id),
+    }
+
+
+def _unread_count(messages: List[dict], uid: str, group_id: str) -> int:
+    key = _user_group_read_key(uid, group_id)
+    return sum(1 for msg in messages if _message_is_unread_for_user(msg, key, group_id))
+
+
+def _latest_other_group(messages: List[dict], group_id: str) -> Optional[Dict[str, str]]:
+    for msg in reversed(messages):
+        sender = str(msg.get("groupId") or "")
+        if sender and sender != str(group_id):
+            name = (msg.get("metaData") or {}).get("groupName") or ""
+            return {"group_id": sender, "name": name}
+    return None
+
+
+def _build_items(group_id: str, uid: str) -> List[Dict[str, Any]]:
+    gid = str(group_id)
+    requests = {str(r["_id"]): r for r in repo.request_docs_for_group(gid)}
+    orders = {str(o["_id"]): o for o in repo.order_docs_for_group(gid)}
+    chats = repo.chats_for(requests.keys(), orders.keys())
+
+    creator_ids = {str(r.get("creatorGroup")) for r in requests.values() if str(r.get("creatorGroup")) != gid}
+    names = repo.group_names(creator_ids) if creator_ids else {}
+
+    # Only chats that have messages: a request nobody has written on is not a conversation
+    items: List[Dict[str, Any]] = []
+
+    for chat in chats:
+        messages = chat.get("messages") or []
+        request_id = chat.get("requestId")
+        order_id = chat.get("orderId")
+
+        if request_id:
+            request = requests.get(str(request_id))
+            if not request or not messages:
+                continue
+            creator = str(request.get("creatorGroup") or "")
+            if creator == gid:
+                counterpart = _latest_other_group(messages, gid)
+            else:
+                counterpart = {"group_id": creator, "name": names.get(creator, "")}
+            context = _request_context(request)
+            if counterpart and not counterpart["name"]:
+                counterpart = None
+            items.append({
+                "id": str(chat.get("_id")),
+                "kind": "chat",
+                "type": "request",
+                "entity_id": str(request_id),
+                "counterpart": counterpart,
+                "context_title": context,
+                "status": request.get("status"),
+                "is_closed": not _request_is_open(request),
+                "last_message": _last_message(messages, gid),
+                "unread_count": _unread_count(messages, uid, gid),
+                "activity_at": _iso(messages[-1].get("createdAt")),
+            })
+        elif order_id:
+            order = orders.get(str(order_id))
+            if not order or not messages:
+                continue
+            seller = str((order.get("offer") or {}).get("group_id") or "")
+            other = order.get("request_group") if seller == gid else order.get("offer_group")
+            other = other or {}
+            items.append({
+                "id": str(chat.get("_id")),
+                "kind": "chat",
+                "type": "order",
+                "entity_id": str(order_id),
+                "counterpart": {"group_id": str(other.get("_id") or ""), "name": other.get("name") or ""} if other.get("name") else None,
+                "context_title": _order_context(order),
+                "status": order.get("status"),
+                "is_closed": str(order.get("status") or "") in CLOSED_ORDER_STATUSES,
+                "last_message": _last_message(messages, gid),
+                "unread_count": _unread_count(messages, uid, gid),
+                "activity_at": _iso(messages[-1].get("createdAt")),
+            })
+
+    items.sort(key=lambda i: (i["unread_count"] > 0, _sort_key(i["activity_at"]), i["id"]), reverse=True)
+    return items
+
+def unread_summary_legacy(group_id: str, uid: str) -> Dict[str, int]:
+    items = _build_items(group_id, uid)
+    return {"unread_conversations": sum(1 for i in items if i["unread_count"] > 0)}
+
+
+def _user_group_read_key(user_uid: str, group_id: Optional[str]) -> str:
+    """Stable key for usersThatRead; group_id must be present (from header or chat)."""
+    if not user_uid or not str(user_uid).strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="user_uid is required to mark or count read messages",
+        )
+    if not group_id or not str(group_id).strip() or str(group_id).strip().lower() == "none":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="groupselected header is required for chat read state",
+        )
+    return f"{str(user_uid).strip()}-{str(group_id).strip()}"
+
+
+def _legacy_none_group_read_key(group_id: str) -> str:
+    return f"None-{str(group_id).strip()}"
+
+
+def _message_is_unread_for_user(msg: Dict[str, Any], user_group_key: str, group_id: str) -> bool:
+    users_that_read = msg.get("usersThatRead") or {}
+    if users_that_read.get(user_group_key) is True:
+        return False
+    # Legacy rows written when GroupSelected header was missing on read-messages
+    if users_that_read.get(_legacy_none_group_read_key(group_id)) is True:
+        return False
+    return True
+
+
+def to_be_read_v2_legacy(ids: List[str], group_id: str, user_uid: str, type = 'request') -> dict:
+    """Unread counts per request/order id; source of truth is usersThatRead, not isRead."""
+    try:
+        result = {id: 0 for id in ids}
+
+        if type is None:
+            type = 'request'
+        
+        chats = []
+        if type == 'request':
+            chats = list(chatRepository.find_by_request_ids(ids))
+
+        if type == 'order':
+            chats = list(chatRepository.find_by_order_ids(ids))
+
+        id_field = "orderId" if type == "order" else "requestId"
+        user_group_key = _user_group_read_key(user_uid, group_id)
+
+        for chat in chats:
+            request_id = chat.get(id_field)
+            if request_id not in result:
+                continue
+            messages = chat.get("messages") or []
+
+            result[request_id] = sum(
+                1 for msg in messages
+                if _message_is_unread_for_user(msg, user_group_key, group_id)
+            )
+        return result
+    except PyMongoError as err:
+        raise HTTPException(
+            status_code=500, detail=f'Error while finding chat to be read messages {err}')

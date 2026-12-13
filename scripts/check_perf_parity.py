@@ -1,6 +1,6 @@
 """Read-only parity check: the rewritten read paths against their frozen pre-change copies on the database in .env.
 
-  .venv/bin/python -m scripts.check_perf_parity --offers
+  .venv/bin/python -m scripts.check_perf_parity --offers --unread
 
 Each flag runs one check over real data and prints every difference. Exits 1 when there is any, 0 otherwise.
 Nothing is written. Add a check by writing a `check_<name>() -> list[str]` and registering it in CHECKS.
@@ -38,8 +38,56 @@ def check_offers() -> List[str]:
     return differences
 
 
+def _group_uids(group: dict) -> List[str]:
+    """Every uid that can act as a member of the group: users, owner and active UserRoles."""
+    gid = str(group["_id"])
+    uids = dict.fromkeys(str(u) for u in (group.get("users") or []) if u)
+    if group.get("owner"):
+        uids[str(group["owner"])] = None
+    for role in database.db["UserRoles"].find({"group": gid, "active": True}, {"user_uid": 1}):
+        if role.get("user_uid"):
+            uids[str(role["user_uid"])] = None
+    return list(uids)
+
+
+def check_unread() -> List[str]:
+    """/chat/unread-summary and /chat/to-be-read: the count done in MongoDB against the one that loads every message."""
+    from app.services.ChatService import to_be_read_v2
+    from app.services.ConversationService import unread_summary
+    from scripts.perf_parity_legacy import to_be_read_v2_legacy, unread_summary_legacy
+
+    differences = []
+    summaries = 0
+    to_be_read = 0
+    for group in database.db["groups"].find({}, {"users": 1, "owner": 1}):
+        gid = str(group["_id"])
+        uids = _group_uids(group)
+        for uid in uids:
+            summaries += 1
+            new = _outcome(unread_summary, gid, uid)
+            old = _outcome(unread_summary_legacy, gid, uid)
+            if new != old:
+                differences.append(f"unread-summary: group {gid} uid {uid} differs\n  legacy: {old}\n  new:    {new}")
+        request_ids = [str(r["_id"]) for r in database.db["PartRequests"].find(
+            {"$or": [{"creatorGroup": gid}, {"subscribedSellers": gid}, {"subscribedFollowers": gid}]}, {"_id": 1})]
+        order_ids = [str(o["_id"]) for o in database.db["Orders"].find(
+            {"$or": [{"group": gid}, {"offer.group_id": gid}]}, {"_id": 1})]
+        for uid in uids:
+            for ids, kind in ((request_ids, "request"), (order_ids, "order")):
+                if not ids:
+                    continue
+                to_be_read += 1
+                new = _outcome(to_be_read_v2, ids, gid, uid, kind)
+                old = _outcome(to_be_read_v2_legacy, ids, gid, uid, kind)
+                if new != old:
+                    differences.append(f"to-be-read: group {gid} uid {uid} type {kind} differs\n  legacy: {old}\n  new:    {new}")
+    print(f"unread: checked {summaries} summaries and {to_be_read} to-be-read lists")
+    return differences
+
+
 CHECKS: Dict[str, Callable[[], List[str]]] = {
     "offers": check_offers,
+    "unread": check_unread,
 }
 
 

@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from app.repositories import ConversationRepository as repo
-from app.services.ChatService import _message_is_unread_for_user, _user_group_read_key
+from app.services.ChatService import _legacy_none_group_read_key, _message_is_unread_for_user, _user_group_read_key
 
 # "waiting" is kept so older clients that still send it get an empty list, not a 400
 FILTERS = ("all", "unread", "request", "order", "waiting")
@@ -207,5 +207,12 @@ def list_conversations(
 
 
 def unread_summary(group_id: str, uid: str) -> Dict[str, int]:
-    items = _build_items(group_id, uid)
-    return {"unread_conversations": sum(1 for i in items if i["unread_count"] > 0)}
+    gid = str(group_id)
+    key = _user_group_read_key(uid, gid)
+    count = repo.count_unread_chats(
+        repo.request_ids_for_group(gid),
+        repo.order_ids_for_group(gid),
+        key,
+        _legacy_none_group_read_key(gid),
+    )
+    return {"unread_conversations": count}
