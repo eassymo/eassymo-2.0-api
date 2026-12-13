@@ -327,3 +327,46 @@ def to_be_read_v2_legacy(ids: List[str], group_id: str, user_uid: str, type = 'r
     except PyMongoError as err:
         raise HTTPException(
             status_code=500, detail=f'Error while finding chat to be read messages {err}')
+
+
+# --- Task 5: authz._compute before the group was read once and the catalog and roles were cached ---
+def _active_catalog_keys_legacy() -> set:
+    from app.authz.grant_keys import ALL_KEYS
+    from app.repositories import GrantRepository
+
+    active = GrantRepository.active_keys()
+    if active or GrantRepository.find({}):
+        return active
+    return set(ALL_KEYS)
+
+
+def _compute_legacy(uid: str, group_id: str) -> frozenset:
+    from bson.errors import InvalidId
+
+    from app.authz.legacy_roles import legacy_grants
+    from app.dependencies import group_auth
+    from app.repositories import RolesRepository
+    from app.repositories import UserRolesRepository as userRolesRepository
+    from app.services import authz
+
+    try:
+        if not group_auth.user_belongs_to_group(uid, group_id):
+            return frozenset()
+        active = _active_catalog_keys_legacy()
+        is_owner = group_auth.is_group_owner(uid, group_id)
+        rows = userRolesRepository.find({"user_uid": uid, "group": group_id, "active": True})
+    except InvalidId:
+        return frozenset()
+    values = sorted({str(r.role) for r in rows})
+    roles = [r for r in (RolesRepository.find_by_values(values) if values else []) if authz._is_active(r)]
+    if any(r.get("all_grants") for r in roles):
+        return frozenset(active)
+    if is_owner:
+        return authz._assignable_keys(active)
+    granted = set()
+    for role in roles:
+        if "grants" in role:
+            granted.update(role.get("grants") or [])
+        else:
+            granted.update(legacy_grants(role.get("value")) or [])
+    return authz._assignable_keys(granted & active)

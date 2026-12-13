@@ -5,6 +5,7 @@ roles in that group, limited to active grants. The group owner holds every activ
 grant. `eassymo.*` grants are never given through a group role or ownership.
 """
 
+import time
 from typing import Iterable, Optional, Tuple
 
 from bson import ObjectId
@@ -28,6 +29,20 @@ from app.repositories import UserRolesRepository as userRolesRepository
 
 _CACHE_ATTR = "_grants_cache"
 
+# Only the grants catalog and Roles change rarely (super admins edit them); group documents and
+# UserRoles are never cached, so membership and role assignment take effect immediately.
+CATALOG_TTL_SECONDS = 60
+_ROLES_CACHE_MAX = 256
+_catalog_cache: Optional[Tuple[float, frozenset]] = None
+_roles_cache: dict = {}
+
+
+def invalidate_caches() -> None:
+    """Drop the cached grants catalog and roles. Call it after any write to `grants` or `Roles`."""
+    global _catalog_cache
+    _catalog_cache = None
+    _roles_cache.clear()
+
 
 def _is_active(doc: dict) -> bool:
     return doc.get("active", True) is not False
@@ -40,23 +55,44 @@ def _assignable_keys(keys: Iterable[str]) -> frozenset:
 def _active_catalog_keys() -> set:
     """Active grant keys. Before scripts/seed_grants.py has run the collection is empty:
     then every key the code knows counts as active, so deploy order cannot lock people out."""
+    global _catalog_cache
+    now = time.monotonic()
+    cached = _catalog_cache
+    if cached is not None and now < cached[0]:
+        return set(cached[1])
     active = GrantRepository.active_keys()
-    if active or GrantRepository.find({}):
-        return active
-    return set(ALL_KEYS)
+    if not (active or GrantRepository.find({})):
+        active = set(ALL_KEYS)
+    _catalog_cache = (now + CATALOG_TTL_SECONDS, frozenset(active))
+    return active
+
+
+def _roles_by_values(values: list) -> list:
+    key = tuple(sorted(values))
+    now = time.monotonic()
+    cached = _roles_cache.get(key)
+    if cached is not None and now < cached[0]:
+        return list(cached[1])
+    roles = RolesRepository.find_by_values(values)
+    if len(_roles_cache) >= _ROLES_CACHE_MAX:
+        _roles_cache.clear()
+    _roles_cache[key] = (now + CATALOG_TTL_SECONDS, tuple(roles))
+    return list(roles)
 
 
 def _compute(uid: str, group_id: str) -> frozenset:
     try:
-        if not group_auth.user_belongs_to_group(uid, group_id):
+        # One read of the group serves both the membership and the owner check.
+        group_doc = groupRepository.find_by_id(group_id.strip()) or {}
+        if not group_auth.user_belongs_to_group(uid, group_id, group_doc=group_doc):
             return frozenset()
         active = _active_catalog_keys()
-        is_owner = group_auth.is_group_owner(uid, group_id)
+        is_owner = group_auth.is_group_owner(uid, group_id, group_doc=group_doc)
         rows = userRolesRepository.find({"user_uid": uid, "group": group_id, "active": True})
     except InvalidId:
         return frozenset()
     values = sorted({str(r.role) for r in rows})
-    roles = [r for r in (RolesRepository.find_by_values(values) if values else []) if _is_active(r)]
+    roles = [r for r in (_roles_by_values(values) if values else []) if _is_active(r)]
     # The Super Admin role (all_grants) sees everything, Eassymo grants included, and keeps
     # covering grants added later.
     if any(r.get("all_grants") for r in roles):

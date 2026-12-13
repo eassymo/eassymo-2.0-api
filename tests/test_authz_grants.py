@@ -26,6 +26,13 @@ ACTIVE = {"whatsapp.create_draft", "offers.create", "team.view", "deliveries.per
           "chat.private", "reports.view", "team.assign_roles", "prices.view", "eassymo.uom"}
 
 
+@pytest.fixture(autouse=True)
+def _fresh_authz_caches():
+    authz.invalidate_caches()
+    yield
+    authz.invalidate_caches()
+
+
 @pytest.fixture
 def env():
     with patch.object(authz, "group_auth") as ga, \

@@ -8,6 +8,12 @@ from app.config import database
 COLLECTION = "grants"
 
 
+def _invalidate_authz_caches() -> None:
+    from app.services import authz  # late import: authz imports this module
+
+    authz.invalidate_caches()
+
+
 def _coll(collection=None):
     return collection if collection is not None else database.db[COLLECTION]
 
@@ -25,12 +31,14 @@ def active_keys(collection=None) -> set:
 
 
 def update(key: str, fields: Dict[str, Any], collection=None) -> Optional[Dict[str, Any]]:
-    return _coll(collection).find_one_and_update(
+    doc = _coll(collection).find_one_and_update(
         {"key": key},
         {"$set": fields},
         projection={"_id": 0},
         return_document=ReturnDocument.AFTER,
     )
+    _invalidate_authz_caches()
+    return doc
 
 
 def upsert_missing(docs: List[Dict[str, Any]], collection=None) -> int:
@@ -43,4 +51,5 @@ def upsert_missing(docs: List[Dict[str, Any]], collection=None) -> int:
     missing = [{**d, "created_at": now, "updated_at": now} for d in docs if d["key"] not in existing]
     if missing:
         coll.insert_many(missing)
+        _invalidate_authz_caches()
     return len(missing)
