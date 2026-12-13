@@ -40,11 +40,10 @@ def _validate_upload_file(file: UploadFile) -> None:
         )
 
 
-def _put_thumbnail(file: UploadFile, bucket_name: str, object_name: str) -> None:
+def _put_thumbnail(data: bytes, bucket_name: str, object_name: str) -> None:
     """Best-effort 480px thumbnail next to the original; a failure is logged and never fails the upload."""
     try:
-        file.file.seek(0)
-        thumb = make_thumbnail(file.file.read())
+        thumb = make_thumbnail(data)
         if thumb is None:
             logger.warning("No thumbnail for %s: image could not be decoded", object_name)
             return
@@ -58,11 +57,13 @@ def put_object(file: UploadFile, object_name: str, extra_args: Optional[dict]) -
     """Upload one file to S3 (blocking; call from sync code run in the thread pool)."""
     bucket_name = os.getenv("AWS_BUCKET_NAME")
     file.file.seek(0)
+    # Read once: upload_fileobj closes the stream it is given, so both uploads work from these bytes.
+    data = file.file.read()
     if extra_args:
-        get_s3_client().upload_fileobj(file.file, bucket_name, object_name, ExtraArgs=extra_args)
+        get_s3_client().upload_fileobj(io.BytesIO(data), bucket_name, object_name, ExtraArgs=extra_args)
     else:
-        get_s3_client().upload_fileobj(file.file, bucket_name, object_name)
-    _put_thumbnail(file, bucket_name, object_name)
+        get_s3_client().upload_fileobj(io.BytesIO(data), bucket_name, object_name)
+    _put_thumbnail(data, bucket_name, object_name)
     return f"https://{bucket_name}.s3.amazonaws.com/{object_name}"
 
 

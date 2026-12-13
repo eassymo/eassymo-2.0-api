@@ -1,3 +1,4 @@
+import io
 """Uploads run in the thread pool with one shared S3 client, so a slow S3 call never
 freezes the event loop, and nothing the caller sees (URLs, ExtraArgs, Photos docs) changes."""
 import asyncio
@@ -101,7 +102,7 @@ def test_health_answers_during_slow_upload(s3):
 
 
 def test_s3_client_is_reused():
-    AwsFactory.get_s3_client.cache_clear()
+    AwsFactory._build_s3_client.cache_clear()
     try:
         with patch.object(AwsFactory.boto3, "client") as client:
             AwsFactory.get_s3_client()
@@ -109,11 +110,11 @@ def test_s3_client_is_reused():
         assert client.call_count == 1
         assert client.call_args.args == ("s3",)
     finally:
-        AwsFactory.get_s3_client.cache_clear()
+        AwsFactory._build_s3_client.cache_clear()
 
 
 def _file():
-    f = MagicMock(content_type="image/png", size=len(PNG), filename="a.png")
+    f = MagicMock(content_type="image/png", size=len(PNG), filename="a.png", file=io.BytesIO(PNG))
     return f
 
 
@@ -135,3 +136,27 @@ def test_upload_urls_unchanged(s3):
     assert re.match(r"^https://bucket\.s3\.amazonaws\.com/tube/tok/[0-9a-f-]{36}-a\.png$", tube["body"][0])
     assert s3.upload_fileobj.call_args.kwargs["ExtraArgs"] == {"ContentType": "image/png"}
     assert len(s3.inserted) == 1  # only user photos hit the Photos collection
+
+
+def test_s3_client_first_creation_is_thread_safe():
+    import threading
+    import time
+
+    AwsFactory._build_s3_client.cache_clear()
+    active, overlap = [0], [False]
+
+    def slow_client(*_a, **_k):
+        active[0] += 1
+        overlap[0] = overlap[0] or active[0] > 1
+        time.sleep(0.05)
+        active[0] -= 1
+        return object()
+
+    try:
+        with patch.object(AwsFactory.boto3, "client", side_effect=slow_client) as client:
+            threads = [threading.Thread(target=AwsFactory.get_s3_client) for _ in range(8)]
+            [t.start() for t in threads]
+            [t.join() for t in threads]
+        assert client.call_count == 1 and not overlap[0]
+    finally:
+        AwsFactory._build_s3_client.cache_clear()

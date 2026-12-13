@@ -186,3 +186,26 @@ def test_group_doc_argument_skips_the_read():
         assert group_auth.is_group_owner("o", GID, group_doc=doc) is True
         assert group_auth.is_group_owner("u", GID, group_doc=doc) is False
         find.assert_not_called()
+
+
+def test_read_started_before_invalidation_is_not_cached(mongo):
+    db = mongo(group={"owner": "o", "users": ["u"]}, role_values=["adm"])
+    original = db.roles
+
+    def roles_then_admin_write(values):
+        found = original(values)
+        authz.invalidate_caches()  # an admin write lands between the read and the store
+        return found
+
+    with patch.object(authz.RolesRepository, "find_by_values", side_effect=roles_then_admin_write):
+        authz.effective_grants("u", GID)
+    assert authz._roles_cache == {}
+
+    def active_then_admin_write():
+        found = db.active_keys()
+        authz.invalidate_caches()
+        return found
+
+    with patch.object(authz.GrantRepository, "active_keys", side_effect=active_then_admin_write):
+        authz.effective_grants("u", GID)
+    assert authz._catalog_cache is None

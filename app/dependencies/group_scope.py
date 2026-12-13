@@ -18,8 +18,17 @@ logger = logging.getLogger(__name__)
 SCOPE_DENIED = "No tienes acceso a esta tienda."
 
 
+_KNOWN_MODES = ("log", "enforce")
+_warned_unknown_mode = False
+
+
 def _enforcing() -> bool:
-    return os.getenv("GROUP_SCOPE_MODE", "log").strip().lower() == "enforce"
+    global _warned_unknown_mode
+    mode = os.getenv("GROUP_SCOPE_MODE", "log").strip().lower()
+    if mode not in _KNOWN_MODES and not _warned_unknown_mode:
+        _warned_unknown_mode = True
+        logger.warning("Unknown GROUP_SCOPE_MODE %r: behaving as 'log'", mode)
+    return mode == "enforce"
 
 
 def _selected_group(request: Request) -> str:

@@ -131,3 +131,12 @@ def test_missing_request_falls_through_in_enforce(client, monkeypatch):
     monkeypatch.setenv("GROUP_SCOPE_MODE", "enforce")
     with patch.object(PartRequestRepository, "find_one_by_id", return_value=None):
         assert _get(client, f"/offer/offers-by-groups/{REQ_ID}").status_code == 200
+
+
+def test_unknown_mode_warns_once_and_behaves_as_log(monkeypatch, caplog):
+    monkeypatch.setattr(group_scope, "_warned_unknown_mode", False)
+    monkeypatch.setenv("GROUP_SCOPE_MODE", "enforced")
+    with caplog.at_level(logging.WARNING, logger=group_scope.logger.name):
+        assert group_scope._enforcing() is False
+        assert group_scope._enforcing() is False
+    assert len([r for r in caplog.records if "Unknown GROUP_SCOPE_MODE" in r.getMessage()]) == 1

@@ -491,3 +491,16 @@ def test_sister_parts_carry_only_the_sellers_own_entries():
     body, _ = _live_part_with_offers(uid="s1", group=STORE, sisters=[sister])
     assert body["partList"][0]["subscribedSellers"] == [STORE]
     assert body["partList"][0]["last_cancellation"] is None
+
+
+def test_malformed_offer_group_id_raises_invalid_id_as_before():
+    from bson.errors import InvalidId
+
+    part = _part()
+    bad = _offer(str(part["_id"]), "not-an-object-id", 100)
+    # The real batched read skips ids that are not valid ObjectIds; the service must still raise.
+    with patch.object(service.groupRepository, "find_many_by_string_ids", return_value=[]), \
+         patch.object(service.offerRepository, "find", return_value=[bad]), \
+         patch.object(service.listService, "get_followers_not_in_my_lists", return_value=[]), \
+         pytest.raises(InvalidId):
+        service.__attach_offers_to_part_requests([part], BUYER, "uid", [], None, None)

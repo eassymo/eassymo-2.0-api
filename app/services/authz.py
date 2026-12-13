@@ -35,11 +35,14 @@ CATALOG_TTL_SECONDS = 60
 _ROLES_CACHE_MAX = 256
 _catalog_cache: Optional[Tuple[float, frozenset]] = None
 _roles_cache: dict = {}
+# Bumped by every invalidation: a read that started before one must not store its result after it.
+_generation = 0
 
 
 def invalidate_caches() -> None:
     """Drop the cached grants catalog and roles. Call it after any write to `grants` or `Roles`."""
-    global _catalog_cache
+    global _catalog_cache, _generation
+    _generation += 1
     _catalog_cache = None
     _roles_cache.clear()
 
@@ -60,10 +63,12 @@ def _active_catalog_keys() -> set:
     cached = _catalog_cache
     if cached is not None and now < cached[0]:
         return set(cached[1])
+    generation = _generation
     active = GrantRepository.active_keys()
     if not (active or GrantRepository.find({})):
         active = set(ALL_KEYS)
-    _catalog_cache = (now + CATALOG_TTL_SECONDS, frozenset(active))
+    if generation == _generation:
+        _catalog_cache = (now + CATALOG_TTL_SECONDS, frozenset(active))
     return active
 
 
@@ -73,10 +78,12 @@ def _roles_by_values(values: list) -> list:
     cached = _roles_cache.get(key)
     if cached is not None and now < cached[0]:
         return list(cached[1])
+    generation = _generation
     roles = RolesRepository.find_by_values(values)
-    if len(_roles_cache) >= _ROLES_CACHE_MAX:
-        _roles_cache.clear()
-    _roles_cache[key] = (now + CATALOG_TTL_SECONDS, tuple(roles))
+    if generation == _generation:
+        if len(_roles_cache) >= _ROLES_CACHE_MAX:
+            _roles_cache.clear()
+        _roles_cache[key] = (now + CATALOG_TTL_SECONDS, tuple(roles))
     return list(roles)
 
 
