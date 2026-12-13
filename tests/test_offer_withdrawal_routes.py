@@ -81,7 +81,7 @@ def archive_repo():
 
 
 def test_withdrawn_list_returns_own_offers_newest_first(archive_repo):
-    old = _archived("OLD", datetime(2026, 1, 1, tzinfo=timezone.utc), "Pending_Changes")
+    old = _archived("OLD", datetime(2026, 1, 1, tzinfo=timezone.utc), "Selected")
     new = _archived("NEW", datetime(2026, 2, 1, tzinfo=timezone.utc))
     archive_repo.find_by_part_request_and_group.return_value = [old, new]
     app = FastAPI()
@@ -94,7 +94,7 @@ def test_withdrawn_list_returns_own_offers_newest_first(archive_repo):
     data = r.json()["body"]
     assert [d["brand"] for d in data] == ["NEW", "OLD"]
     assert data[0]["withdrawn_at"].startswith("2026-02-01") and data[0]["previous_status"] == "Created"
-    assert data[1]["previous_status"] == "Pending_Changes"
+    assert data[1]["previous_status"] == "Selected"
     assert set(data[0]) == {"_id", "brand", "price", "code", "guarantee", "to_be_delivered_time", "withdrawn_at",
                             "previous_status"}
     archive_repo.find_by_part_request_and_group.assert_called_once_with(PART, "seller-group")
@@ -113,3 +113,21 @@ def test_withdrawn_list_invalid_id_is_empty(env, archive_repo):
     r = client.get("/offer/withdrawn?part_request_id=not-an-id")
     assert r.status_code == 200 and r.json()["body"] == []
     archive_repo.find_by_part_request_and_group.assert_not_called()
+
+
+def test_withdrawn_list_leaves_out_drafts_the_buyer_never_saw(archive_repo):
+    draft = _archived("DRAFT", datetime(2026, 2, 1, tzinfo=timezone.utc), "Pending_Changes")
+    sent = _archived("SENT", datetime(2026, 1, 1, tzinfo=timezone.utc))
+    archive_repo.find_by_part_request_and_group.return_value = [draft, sent]
+    result = OfferWithdrawalService.list_withdrawn(PART, "seller-group")
+    assert [d["brand"] for d in result] == ["SENT"]
+
+
+def test_withdrawn_list_times_are_utc_with_z(archive_repo):
+    # pymongo hands back naive UTC datetimes; the client must not read them as local time.
+    naive = _archived("NAIVE", datetime(2026, 2, 1, 18, 30))
+    naive["to_be_delivered_time"] = datetime(2026, 2, 2, 18, 30)
+    archive_repo.find_by_part_request_and_group.return_value = [naive]
+    result = OfferWithdrawalService.list_withdrawn(PART, "seller-group")
+    assert result[0]["withdrawn_at"] == "2026-02-01T18:30:00.000Z"
+    assert result[0]["to_be_delivered_time"] == "2026-02-02T18:30:00.000Z"
