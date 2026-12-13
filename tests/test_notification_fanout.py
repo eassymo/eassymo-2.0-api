@@ -17,7 +17,7 @@ def test_fanout_part_request_created_batches_notifications():
 
     with patch("app.services.notification_fanout._users_by_group_ids", return_value=[{"_id": "seller-g1", "users": ["u1"]}]), \
          patch("app.services.notification_fanout.callCenterService.get_users_of_callcenters_from_group_ids", return_value=[]), \
-         patch("app.services.notification_fanout._group_name", return_value=""), \
+         patch("app.services.notification_fanout.groupRepository.find_names_by_ids", return_value={}), \
          patch("app.services.notification_fanout.send_notifications_batch") as batch:
         notification_fanout.fanout_part_request_created(
             part_requests=part_requests,
@@ -164,7 +164,7 @@ def test_fanout_part_request_created_notifies_each_part_only_to_its_own_sellers(
 
     with patch("app.services.notification_fanout._users_by_group_ids", return_value=users) as lookup, \
          patch("app.services.notification_fanout.callCenterService.get_users_of_callcenters_from_group_ids", return_value=[]), \
-         patch("app.services.notification_fanout._group_name", return_value=""), \
+         patch("app.services.notification_fanout.groupRepository.find_names_by_ids", return_value={}), \
          patch("app.services.notification_fanout.send_notifications_batch") as batch:
         notification_fanout.fanout_part_request_created(
             part_requests=part_requests,
@@ -172,8 +172,12 @@ def test_fanout_part_request_created_notifies_each_part_only_to_its_own_sellers(
             subscribed_sellers=["g-a", "g-b"],
         )
     lookup.assert_called_once_with(["g-a", "g-b"])
-    sent = {(n.owner, n.metaData["requestId"]) for n in batch.call_args.args[0]}
-    assert sent == {("ua", "pr-wide"), ("ub", "pr-capped")}
+    sent = {(n.owner, n.title, n.body, n.metaData["requestId"]) for n in batch.call_args.args[0]}
+    # One notice per (user, group); each seller only sees the part that reached them.
+    assert sent == {
+        ("ua", "Taller Demo busca una pieza", "Filtro", "pr-wide"),
+        ("ub", "Taller Demo busca una pieza", "Balata", "pr-capped"),
+    }
 
 
 def test_fanout_part_request_created_scopes_callcenter_notices_per_part():
@@ -190,7 +194,8 @@ def test_fanout_part_request_created_scopes_callcenter_notices_per_part():
 
     with patch("app.services.notification_fanout._users_by_group_ids", return_value=[]), \
          patch("app.services.notification_fanout.callCenterService.get_users_of_callcenters_from_group_ids", return_value=cc_users) as cc, \
-         patch("app.services.notification_fanout._group_name", side_effect=lambda gid: f"name-{gid}"), \
+         patch("app.services.notification_fanout.groupRepository.find_names_by_ids",
+               side_effect=lambda ids: {gid: f"name-{gid}" for gid in ids}), \
          patch("app.services.notification_fanout.send_notifications_batch") as batch:
         notification_fanout.fanout_part_request_created(
             part_requests=part_requests,
@@ -199,9 +204,9 @@ def test_fanout_part_request_created_scopes_callcenter_notices_per_part():
             subscribed_followers=["g-f"],
         )
     cc.assert_called_once_with(["g-a", "g-b", "g-c", "g-f"])
-    sent = {(n.owner, n.metaData["partRequest"]["_id"]) for n in batch.call_args.args[0]}
-    # g-c was selected but reaches no part (capped out); followers reach every part.
-    assert sent == {("cc-a", "pr-wide"), ("cc-f", "pr-wide"), ("cc-b", "pr-capped"), ("cc-f", "pr-capped")}
+    sent = {(n.owner, tuple(n.metaData["requestIds"])) for n in batch.call_args.args[0]}
+    # g-c was selected but reaches no part (capped out); followers reach every part, in one notice.
+    assert sent == {("cc-a", ("pr-wide",)), ("cc-b", ("pr-capped",)), ("cc-f", ("pr-wide", "pr-capped"))}
 
 
 @pytest.mark.parametrize("sellers", [["seller-g1"], []])
@@ -218,7 +223,7 @@ def test_fanout_part_request_created_notifies_followers_once(sellers):
     with patch("app.services.notification_fanout._users_by_group_ids",
                side_effect=lambda ids: [g for g in users if g["_id"] in ids]), \
          patch("app.services.notification_fanout.callCenterService.get_users_of_callcenters_from_group_ids", return_value=[]), \
-         patch("app.services.notification_fanout._group_name", return_value=""), \
+         patch("app.services.notification_fanout.groupRepository.find_names_by_ids", return_value={}), \
          patch("app.services.notification_fanout.send_notifications_batch") as batch:
         notification_fanout.fanout_part_request_created(
             part_requests=part_requests,
@@ -228,3 +233,87 @@ def test_fanout_part_request_created_notifies_followers_once(sellers):
         )
 
     assert sorted(n.ownerGroup for n in batch.call_args.args[0]) == sorted(["follower-g1", *sellers])
+
+
+def _part(pr_id, name, sellers, **extra):
+    return {"_id": pr_id, "part": {"tipoParteDescripcion": name}, "subscribedSellers": sellers, **extra}
+
+
+def _run_fanout(part_requests, users, sellers, *, followers=None, cc_users=(), names=None):
+    with patch("app.services.notification_fanout._users_by_group_ids",
+               side_effect=lambda ids: [g for g in users if g["_id"] in ids]), \
+         patch("app.services.notification_fanout.callCenterService.get_users_of_callcenters_from_group_ids",
+               return_value=list(cc_users)), \
+         patch("app.services.notification_fanout.groupRepository.find_names_by_ids",
+               side_effect=lambda ids: {g: (names or {}).get(g, f"name-{g}") for g in ids}) as lookup, \
+         patch("app.services.notification_fanout.groupRepository.find_by_id") as find_by_id, \
+         patch("app.services.notification_fanout.send_notifications_batch") as batch:
+        notification_fanout.fanout_part_request_created(
+            part_requests=part_requests,
+            creator_group_name="Taller Demo",
+            subscribed_sellers=sellers,
+            subscribed_followers=followers,
+        )
+    return (batch.call_args.args[0] if batch.called else []), lookup, find_by_id
+
+
+def test_compound_one_notice_per_user_for_three_parts():
+    parts = [_part("r1", "Filtro", ["s1"]), _part("r2", "Balata", ["s1"]), _part("r3", "Bujia", ["s1"])]
+    sent, _, _ = _run_fanout(parts, [{"_id": "s1", "users": ["u1", "u2"]}], ["s1"])
+    assert len(sent) == 2
+    for n in sent:
+        assert "busca 3 piezas" in n.title
+        assert n.metaData == {"requestId": "r1", "requestIds": ["r1", "r2", "r3"]}
+        assert n.navigateToUrl.endswith("/r1")
+
+
+def test_compound_lists_only_the_parts_the_seller_got():
+    parts = [_part("r1", "Filtro", ["s1", "s2"]), _part("r2", "Balata", ["s1"])]
+    users = [{"_id": "s1", "users": ["u1"]}, {"_id": "s2", "users": ["u2"]}]
+    sent, _, _ = _run_fanout(parts, users, ["s1", "s2"])
+    by_owner = {n.owner: n for n in sent}
+    assert by_owner["u2"].title == "Taller Demo busca una pieza" and by_owner["u2"].body == "Filtro"
+    assert by_owner["u2"].metaData == {"requestId": "r1", "requestIds": ["r1"]}
+    assert "busca 2 piezas" in by_owner["u1"].title
+    assert by_owner["u1"].metaData["requestIds"] == ["r1", "r2"]
+
+
+def test_compound_one_per_user_and_group():
+    parts = [_part("r1", "Filtro", ["s1", "s2"], subscribedFollowers=["s2"]), _part("r2", "Balata", ["s1"])]
+    users = [{"_id": "s1", "users": ["u1"]}, {"_id": "s2", "users": ["u1"]}]
+    sent, _, _ = _run_fanout(parts, users, ["s1", "s2"], followers=["s2"])
+    assert len(sent) == 2
+    assert {n.ownerGroup for n in sent if n.owner == "u1"} == {"s1", "s2"}
+
+
+def test_callcenter_one_notice_per_user_per_group():
+    parts = [_part("r1", "Filtro", ["s1"]), _part("r2", "Balata", ["s1"])]
+    cc = [{"group_id": "s1", "user_id": "cc-u", "callcenter_id": "cc1"}]
+    sent, _, _ = _run_fanout(parts, [], ["s1"], cc_users=cc)
+    assert len(sent) == 1
+    assert "recibió 2 piezas" in sent[0].title
+    assert sent[0].metaData["requestIds"] == ["r1", "r2"]
+
+
+def test_callcenter_names_one_query_only_for_groups_with_users():
+    sellers = [f"s{i}" for i in range(40)]
+    parts = [_part("r1", "Filtro", sellers)]
+    cc = [{"group_id": "s7", "user_id": "cc-u", "callcenter_id": "cc1"}]
+    sent, lookup, find_by_id = _run_fanout(parts, [], sellers, cc_users=cc)
+    lookup.assert_called_once_with(["s7"])
+    find_by_id.assert_not_called()
+    assert len(sent) == 1
+
+
+def test_callcenter_users_one_query_no_limit():
+    from app.services import CallCenterService
+    conns = [MagicMock(callcenter_id="cc1", group_id="g1"), MagicMock(callcenter_id="cc2", group_id="g2")]
+    users = [{"uid": f"u{i}", "name": f"n{i}", "groups": ["cc1"] if i < 30 else ["cc2"]} for i in range(35)]
+    with patch.object(CallCenterService.CallCenterConnectionRepository, "find", return_value=conns), \
+         patch.object(CallCenterService.UserRepository, "find_all", return_value=users) as find_all:
+        out = CallCenterService.get_users_of_callcenters_from_group_ids(["g1", "g2"])
+    find_all.assert_called_once()
+    assert find_all.call_args.args[0] == {"groups": {"$in": ["cc1", "cc2"]}}
+    assert len(out) == 35
+    assert {(o["user_id"], o["group_id"]) for o in out if o["user_id"] == "u34"} == {("u34", "g2")}
+    assert {o["callcenter_id"] for o in out if o["group_id"] == "g1"} == {"cc1"}

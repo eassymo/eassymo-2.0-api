@@ -1,5 +1,5 @@
 from app.config import database
-from typing import Dict, Any, Optional
+from typing import Dict, Any, List, Optional
 from pymongo import ReturnDocument
 
 def find_one(filters: Dict[str, Any]):
@@ -8,6 +8,11 @@ def find_one(filters: Dict[str, Any]):
 
 def find(filters: Dict[str, Any], limit: Optional[int] = 30):
     return database.db["Users"].find(filters).limit(limit)
+
+def find_all(filters: Dict[str, Any], projection: Optional[Dict[str, int]] = None) -> List[dict]:
+    """Every match, unlike `find` (which caps at 30 by default)."""
+    return list(database.db["Users"].find(filters, projection))
+
 
 def find_by_phone(phone: str):
     return database.db["Users"].find_one({"phone": phone})

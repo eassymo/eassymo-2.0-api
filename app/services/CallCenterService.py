@@ -267,12 +267,16 @@ def get_users_of_callcenters_from_group_ids(group_ids: List[str]) -> List[Dict[s
             {"group_id": {"$in": group_ids}})
 
         if len(callcenters_for_group) > 0:
+            callcenter_ids = sorted({c.callcenter_id for c in callcenters_for_group})
+            users_by_callcenter: Dict[str, List[Dict[str, Any]]] = {}
+            for user in UserRepository.find_all(
+                    {"groups": {"$in": callcenter_ids}}, {"uid": 1, "name": 1, "groups": 1}):
+                for callcenter_id in user.get("groups") or []:
+                    users_by_callcenter.setdefault(callcenter_id, []).append(user)
+
             users_formatted = []
             for callcenter_connection in callcenters_for_group:
-                users_from_callcenter = UserRepository.find(
-                    {"groups": callcenter_connection.callcenter_id})
-
-                for user in users_from_callcenter:
+                for user in users_by_callcenter.get(callcenter_connection.callcenter_id, []):
                     users_formatted.append({
                         "user_id": user.get("uid"),
                         "name": user.get("name"),
