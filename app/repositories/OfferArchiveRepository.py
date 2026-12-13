@@ -27,5 +27,9 @@ def find_by_id(offer_id: str) -> Optional[dict]:
     return _collection().find_one({"_id": ObjectId(offer_id)})
 
 
+def find_by_part_request_and_group(part_request_id: str, group_id: str) -> List[dict]:
+    return list(_collection().find({"request_id": part_request_id, "group_id": group_id}))
+
+
 def delete(offer_id: str) -> None:
     _collection().delete_one({"_id": ObjectId(offer_id)})
