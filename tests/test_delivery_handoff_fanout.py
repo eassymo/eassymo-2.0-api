@@ -15,7 +15,7 @@ CODE = "4827"
 def sent():
     stored, pushes = [], []
 
-    def insert_many(docs):
+    def insert_many(docs, state="pending"):
         out = [{**d, "_id": f"n{i}"} for i, d in enumerate(docs)]
         stored.extend(out)
         return out

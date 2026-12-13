@@ -90,7 +90,7 @@ def _init_notification_outbox():
     try:
         from app.repositories import NotificationRepository as notifications_repo
 
-        notifications_repo.ensure_indexes()
+        notifications_repo.ensure_outbox_index()
     except Exception as exc:  # never block startup on this index
         print(f"WARNING: could not init notification outbox index: {exc}")
 

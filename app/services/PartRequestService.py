@@ -36,10 +36,9 @@ from app.services import GroupService as groupService
 from app.utils.notification_routes import seller_offer_creator_path
 from app.factories.NotificationsCreator import (
     create_part_changed_notification,
-    create_part_request_notification,
 )
 from app.utils.display_text import vehicle_label
-from app.utils.notifications import send_notification, send_notifications_batch
+from app.utils.notifications import send_notifications_batch
 from app.services import ListsService as listService
 from app.services import ArmadoraCompatibilityService
 from app.services import SistemasCompatibilityService

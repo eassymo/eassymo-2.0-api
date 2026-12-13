@@ -148,3 +148,20 @@ def test_callcenter_batch_notification_three_parts():
         "REFACCIONES LUPITA", ["A", "B", "C"], "cc-u", "cc-g", "/callcenter-selection", {}, vehicle="Nissan Versa 2018")
     assert n.title == "Refacciones Lupita recibió 3 piezas"
     assert n.body == "A, B y C · Nissan Versa 2018. Cotiza por ellos."
+
+
+def test_batch_notification_counts_only_named_parts():
+    n = nc.create_part_request_batch_notification(
+        "TALLER PEPE", ["Balata", "", "Filtro"], "u1", "g1", "/x", {})
+    assert n.title == "Taller Pepe busca 2 piezas" and n.body == "Balata y Filtro"
+
+
+def test_batch_notification_one_named_part_uses_the_one_part_copy():
+    n = nc.create_part_request_batch_notification("TALLER PEPE", ["", "Balata"], "u1", "g1", "/x", {})
+    assert n.title == "Taller Pepe busca una pieza" and n.body == "Balata"
+
+
+def test_callcenter_batch_notification_counts_only_named_parts():
+    n = nc.create_callcenter_batch_notification(
+        "REFACCIONES LUPITA", ["A", "", "B"], "cc-u", "cc-g", "/callcenter-selection", {})
+    assert n.title == "Refacciones Lupita recibió 2 piezas"

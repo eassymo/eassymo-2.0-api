@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 from typing import Any, Dict, List, Optional
@@ -10,6 +11,11 @@ from app.utils.datetime_utils import serialize_datetime, utc_timestamp_ms
 
 COLLECTION = "notifications"
 db = database.db
+logger = logging.getLogger(__name__)
+
+# Wait before the next delivery attempt, by how many attempts have failed so far (the last delay repeats).
+RETRY_DELAY_SECONDS = [5, 30, 120, 600, 1800]
+MAX_DELIVERY_ATTEMPTS = 8
 
 
 def _now() -> datetime:
@@ -24,11 +30,19 @@ def ensure_indexes() -> None:
     db[COLLECTION].create_index([("uid", ASCENDING)], unique=True, sparse=True)
     db[COLLECTION].create_index([("decision_key", ASCENDING), ("resolved_at", ASCENDING)], sparse=True)
     db[COLLECTION].create_index([("guest_token", ASCENDING), ("createdAt", DESCENDING)], sparse=True)
-    # The delivery outbox: only notices still waiting for (or in the middle of) delivery are indexed.
-    db[COLLECTION].create_index(
-        [("delivery.state", ASCENDING), ("delivery.lease_until", ASCENDING)],
-        partialFilterExpression={"delivery.state": {"$in": ["pending", "sending"]}},
-    )
+
+
+def ensure_outbox_index() -> None:
+    """The delivery outbox index: only notices still waiting for (or in the middle of) delivery are indexed."""
+    if db is None:
+        return
+    try:
+        db[COLLECTION].create_index(
+            [("delivery.state", ASCENDING), ("delivery.lease_until", ASCENDING)],
+            partialFilterExpression={"delivery.state": {"$in": ["pending", "sending"]}},
+        )
+    except Exception:
+        logger.warning("could not create the notification outbox index; claim queries will not be indexed", exc_info=True)
 
 
 def insert(doc: Dict[str, Any]) -> Dict[str, Any]:
@@ -39,12 +53,16 @@ def insert(doc: Dict[str, Any]) -> Dict[str, Any]:
     return payload
 
 
-def insert_many(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+def insert_many(docs: List[Dict[str, Any]], state: str = "pending") -> List[Dict[str, Any]]:
+    """Saves many notices with their delivery bookkeeping: "pending" for the outbox, "delivered" when sent inline."""
     if not docs:
         return []
     now = _now()
+    delivery: Dict[str, Any] = {"state": state, "attempts": 0}
+    if state == "delivered":
+        delivery["delivered_at"] = now
     payloads = [
-        {**doc, "createdAt": doc.get("createdAt") or now, "delivery": {"state": "pending", "attempts": 0}}
+        {**doc, "createdAt": doc.get("createdAt") or now, "delivery": dict(delivery)}
         for doc in docs
     ]
     result = db[COLLECTION].insert_many(payloads)
@@ -71,7 +89,10 @@ def claim_pending(limit: int, lease_seconds: int, now: datetime) -> List[Dict[st
     """
     waiting = {
         "$or": [
-            {"delivery.state": "pending"},
+            {
+                "delivery.state": "pending",
+                "$or": [{"delivery.next_attempt_at": None}, {"delivery.next_attempt_at": {"$lte": now}}],
+            },
             {"delivery.state": "sending", "delivery.lease_until": {"$lt": now}},
         ]
     }
@@ -89,17 +110,18 @@ def claim_pending(limit: int, lease_seconds: int, now: datetime) -> List[Dict[st
         }},
     )
     claimed = []
-    for doc in db[COLLECTION].find({"delivery.claim": token}):
+    for doc in db[COLLECTION].find({"_id": {"$in": ids}, "delivery.claim": token}):
         doc["_id"] = str(doc["_id"])
         claimed.append(doc)
     return claimed
 
 
-def mark_delivered(ids: List[str]) -> None:
+def mark_delivered(ids: List[str], claim: str) -> None:
+    """Marks delivered only the notices still held by this claim (a worker whose lease expired changes nothing)."""
     if not ids:
         return
     db[COLLECTION].update_many(
-        {"_id": {"$in": _object_ids(ids)}},
+        {"_id": {"$in": _object_ids(ids)}, "delivery.claim": claim},
         {
             "$set": {"delivery.state": "delivered", "delivery.delivered_at": _now()},
             "$unset": {"delivery.lease_until": "", "delivery.claim": ""},
@@ -107,23 +129,45 @@ def mark_delivered(ids: List[str]) -> None:
     )
 
 
-def release_failed(ids: List[str], error: str, max_attempts: int = 5) -> None:
-    """Counts a failed attempt and puts the notices back in line, or gives up once they reach `max_attempts`."""
+def release_failed(
+    ids: List[str],
+    error: str,
+    claim: str,
+    max_attempts: int = MAX_DELIVERY_ATTEMPTS,
+    now: Optional[datetime] = None,
+) -> None:
+    """Counts a failed attempt and puts the notices back in line after a growing delay, or gives up at `max_attempts`.
+
+    Only notices still held by `claim` are touched.
+    """
     if not ids:
         return
-    oids = _object_ids(ids)
-    db[COLLECTION].update_many(
-        {"_id": {"$in": oids}},
-        {
-            "$inc": {"delivery.attempts": 1},
-            "$set": {"delivery.state": "pending", "delivery.last_error": error[:500]},
-            "$unset": {"delivery.lease_until": "", "delivery.claim": ""},
-        },
-    )
-    db[COLLECTION].update_many(
-        {"_id": {"$in": oids}, "delivery.attempts": {"$gte": max_attempts}},
-        {"$set": {"delivery.state": "failed"}},
-    )
+    now = now or _now()
+    held = list(db[COLLECTION].find({"_id": {"$in": _object_ids(ids)}, "delivery.claim": claim}))
+    by_attempts: Dict[int, List[Any]] = {}
+    for doc in held:
+        attempts = ((doc.get("delivery") or {}).get("attempts") or 0) + 1
+        by_attempts.setdefault(attempts, []).append(doc["_id"])
+    gave_up = 0
+    for attempts, doc_ids in by_attempts.items():
+        flt = {"_id": {"$in": doc_ids}, "delivery.claim": claim}
+        if attempts >= max_attempts:
+            gave_up += len(doc_ids)
+            update_set = {"delivery.state": "failed"}
+        else:
+            delay = RETRY_DELAY_SECONDS[min(attempts, len(RETRY_DELAY_SECONDS)) - 1]
+            update_set = {"delivery.state": "pending", "delivery.next_attempt_at": now + timedelta(seconds=delay)}
+        update_set["delivery.last_error"] = error[:500]
+        db[COLLECTION].update_many(
+            flt,
+            {
+                "$inc": {"delivery.attempts": 1},
+                "$set": update_set,
+                "$unset": {"delivery.lease_until": "", "delivery.claim": ""},
+            },
+        )
+    if gave_up:
+        logger.warning("notification delivery gave up on %d notices after %d attempts: %s", gave_up, max_attempts, error[:200])
 
 
 def find_for_user(
@@ -283,6 +327,7 @@ def _serialize(doc: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     if not doc:
         return None
     out = dict(doc)
+    out.pop("delivery", None)  # outbox bookkeeping (claim token, lease) is not for clients
     if "_id" in out:
         out["id"] = str(out.pop("_id"))
     if isinstance(out.get("createdAt"), datetime):
