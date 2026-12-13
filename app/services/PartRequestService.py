@@ -1465,9 +1465,13 @@ def __attach_offers_to_part_requests(
         part_request_offers = list[Any](offerRepository.find(offer_filters))
 
         offers = []
+        # One read for every store that quoted this part.
+        offer_group_ids = list(dict.fromkeys(str(o.get("group_id")) for o in part_request_offers))
+        group_docs = {str(doc["_id"]): doc for doc in groupRepository.find_many_by_string_ids(offer_group_ids)} \
+            if offer_group_ids else {}
         for offer_data in part_request_offers:
             offer_json = Offer(**offer_data).toJson()
-            group_info = groupRepository.find_by_id(offer_json["group_id"])
+            group_info = group_docs.get(str(offer_json["group_id"]))
             group = GroupSchema(**group_info)
             offer_json["group_info"] = group.toJson()
 

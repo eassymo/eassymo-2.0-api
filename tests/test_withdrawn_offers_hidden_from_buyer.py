@@ -46,7 +46,7 @@ def _attach(owner, status=None):
             "part": {"tipoParteDescripcion": "Aceite"}, "createdAt": "2026-11-24T10:00:00Z"}
     with patch.object(service.offerRepository, "find", side_effect=fake_find), \
          patch.object(service.listService, "get_followers_not_in_my_lists", return_value=[]), \
-         patch.object(service.groupRepository, "find_by_id", return_value={"_id": ObjectId(SELLER), "name": "g"}), \
+         patch.object(service.groupRepository, "find_many_by_string_ids", side_effect=lambda ids, projection=None: [{**{"_id": ObjectId(SELLER), "name": "g"}, "_id": ObjectId(i)} for i in ids]), \
          patch.object(service, "GroupSchema", side_effect=lambda **kw: MagicMock(toJson=lambda: {"name": "g"})), \
          patch.object(service, "__check_if_group_is_favorite", return_value=False), \
          patch.object(service, "__check_if_group_is_in_non_favorite_list", return_value=False), \

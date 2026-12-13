@@ -144,7 +144,7 @@ def _attach(parts, live, archived, owner=STORE, skip_removed=True):
          patch.object(service.offerArchiveRepository, "find",
                       side_effect=lambda f: [o for o in archived if _matches(o, f)]), \
          patch.object(service.listService, "get_followers_not_in_my_lists", return_value=[]), \
-         patch.object(service.groupRepository, "find_by_id", return_value=group), \
+         patch.object(service.groupRepository, "find_many_by_string_ids", side_effect=lambda ids, projection=None: [{**group, "_id": ObjectId(i)} for i in ids]), \
          patch.object(service, "GroupSchema", side_effect=lambda **kw: MagicMock(toJson=lambda: {"name": "g"})), \
          patch.object(service, "__check_if_group_is_favorite", return_value=False), \
          patch.object(service, "__check_if_group_is_in_non_favorite_list", return_value=False):
@@ -296,7 +296,7 @@ def _get_by_id(uid="u1", group=BUYER, offers=(), archived=(), sisters=(), rid=No
          patch.object(service.offerArchiveRepository, "find",
                       side_effect=lambda f: [o for o in archived if _matches(o, f)]), \
          patch.object(service.listService, "get_followers_not_in_my_lists", return_value=[]), \
-         patch.object(service.groupRepository, "find_by_id", return_value=group_doc), \
+         patch.object(service.groupRepository, "find_many_by_string_ids", side_effect=lambda ids, projection=None: [{**group_doc, "_id": ObjectId(i)} for i in ids]), \
          patch.object(service, "GroupSchema", side_effect=lambda **kw: MagicMock(toJson=lambda: {"name": "g"})), \
          patch.object(service, "__check_if_group_is_favorite", return_value=False), \
          patch.object(service, "__check_if_group_is_in_non_favorite_list", return_value=False), \
