@@ -36,10 +36,9 @@ from app.services import GroupService as groupService
 from app.utils.notification_routes import seller_offer_creator_path
 from app.factories.NotificationsCreator import (
     create_part_changed_notification,
-    create_part_request_notification,
 )
 from app.utils.display_text import vehicle_label
-from app.utils.notifications import send_notification, send_notifications_batch
+from app.utils.notifications import send_notifications_batch
 from app.services import ListsService as listService
 from app.services import ArmadoraCompatibilityService
 from app.services import SistemasCompatibilityService
@@ -1466,9 +1465,15 @@ def __attach_offers_to_part_requests(
         part_request_offers = list[Any](offerRepository.find(offer_filters))
 
         offers = []
+        # One read for every store that quoted this part.
+        offer_group_ids = list(dict.fromkeys(str(o.get("group_id")) for o in part_request_offers))
+        for offer_group_id in offer_group_ids:
+            ObjectId(offer_group_id)  # a malformed id raises InvalidId, as the per-offer find_by_id did
+        group_docs = {str(doc["_id"]): doc for doc in groupRepository.find_many_by_string_ids(offer_group_ids)} \
+            if offer_group_ids else {}
         for offer_data in part_request_offers:
             offer_json = Offer(**offer_data).toJson()
-            group_info = groupRepository.find_by_id(offer_json["group_id"])
+            group_info = group_docs.get(str(offer_json["group_id"]))
             group = GroupSchema(**group_info)
             offer_json["group_info"] = group.toJson()
 

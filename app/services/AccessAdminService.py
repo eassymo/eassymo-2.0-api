@@ -120,6 +120,7 @@ def update_grant(admin_uid: str, key: str, data: Dict[str, Any]) -> dict:
         data = {**data, "frame_refs": list(dict.fromkeys(refs))}
     fields = {**data, "updated_at": _now(), "updated_by": admin_uid}
     _db()["grants"].update_one({"key": key}, {"$set": fields})
+    authz.invalidate_caches()
     _log(admin_uid, "update_grant", "grant", key,
          {"before": {k: before.get(k) for k in data}, "after": data})
     return _clean(_db()["grants"].find_one({"key": key}))
@@ -234,6 +235,7 @@ def create_role(admin_uid: str, data: Dict[str, Any]) -> dict:
         "updated_by": admin_uid,
     }
     _db()["Roles"].insert_one(doc)
+    authz.invalidate_caches()
     _log(admin_uid, "create_access_role", "role", value, {"after": doc["grants"]})
     return _with_counts(_db()["Roles"].find_one({"value": value}), {})
 
@@ -244,6 +246,7 @@ def update_role(admin_uid: str, value: str, data: Dict[str, Any]) -> dict:
         raise HTTPException(status_code=400, detail="El rol Super Admin siempre tiene todos los permisos")
     fields = _validate_role(data, current)
     _db()["Roles"].update_one({"_id": current["_id"]}, {"$set": {**fields, "updated_at": _now(), "updated_by": admin_uid}})
+    authz.invalidate_caches()
     _log(admin_uid, "update_access_role", "role", value, {
         "before": sorted(current.get("grants") or []),
         "after": sorted(fields.get("grants", current.get("grants") or [])),
@@ -260,6 +263,7 @@ def delete_role(admin_uid: str, value: str) -> dict:
     if _active_holders([value]):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="El rol tiene usuarios asignados")
     _db()["Roles"].delete_one({"_id": role["_id"]})
+    authz.invalidate_caches()
     _log(admin_uid, "delete_access_role", "role", value, {"before": sorted(role.get("grants") or [])})
     return {"deleted": value}
 

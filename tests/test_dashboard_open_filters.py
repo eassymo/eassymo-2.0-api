@@ -206,8 +206,9 @@ def test_seller_counts_and_no_inventory_is_in_no_chip():
 def test_counts_route_returns_wrapped_body_and_precedes_id_routes():
     from app.routers.PartRequestRouter import find_grouped_counts
 
-    with patch.object(svc, "count_grouped_states", return_value={"offers": 1, "waiting": 2}) as counts:
-        response = find_grouped_counts(group_id="g1", group_role="1", since=None)
+    with patch.object(svc, "count_grouped_states", return_value={"offers": 1, "waiting": 2}) as counts, \
+            patch("app.routers.PartRequestRouter.check_group_scope"):
+        response = find_grouped_counts(MagicMock(), group_id="g1", group_role="1", since=None)
     assert json.loads(response.body)["body"] == {"offers": 1, "waiting": 2}
     counts.assert_called_once_with("g1", "1", since=None)
     scope = {"type": "http", "method": "GET", "path": "/partRequest/grouped/counts"}

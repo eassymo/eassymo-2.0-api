@@ -3,6 +3,7 @@ from app.schemas.RequestStatusByGroup import RequestStatusByGroup
 from pymongo.errors import PyMongoError
 from pymongo import ReturnDocument
 from bson import ObjectId
+from typing import List
 
 db = database.db["RequestStatusByGroup"]
 
@@ -30,6 +31,17 @@ def find_by_group_and_request_id(group_id: str, request_id: str) -> RequestStatu
         return None
     except PyMongoError as e:
         raise PyMongoError(f"Error while finding request status by group_id={group_id} and request_id={request_id}: {str(e)}")
+
+
+def find_by_request_id_and_groups(request_id: str, group_ids: List[str]) -> List[RequestStatusByGroup]:
+    """The status docs of `group_ids` for one request, in one query. [] without querying when `group_ids` is empty."""
+    if not group_ids:
+        return []
+    try:
+        return [RequestStatusByGroup(**doc)
+                for doc in db.find({"request_id": request_id, "group_id": {"$in": list(group_ids)}})]
+    except PyMongoError as e:
+        raise PyMongoError(f"Error while finding request statuses for request_id={request_id}: {str(e)}")
 
 
 def update(id: str, payload: RequestStatusByGroup) -> RequestStatusByGroup | None:

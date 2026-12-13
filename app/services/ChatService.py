@@ -293,27 +293,16 @@ def to_be_read_v2(ids: List[str], group_id: str, user_uid: str, type = 'request'
 
         if type is None:
             type = 'request'
-        
-        chats = []
-        if type == 'request':
-            chats = list(chatRepository.find_by_request_ids(ids))
-
-        if type == 'order':
-            chats = list(chatRepository.find_by_order_ids(ids))
 
         id_field = "orderId" if type == "order" else "requestId"
         user_group_key = _user_group_read_key(user_uid, group_id)
 
-        for chat in chats:
-            request_id = chat.get(id_field)
-            if request_id not in result:
-                continue
-            messages = chat.get("messages") or []
-
-            result[request_id] = sum(
-                1 for msg in messages
-                if _message_is_unread_for_user(msg, user_group_key, group_id)
-            )
+        if type in ('request', 'order'):
+            counts = chatRepository.unread_by_chat(
+                ids, id_field, user_group_key, _legacy_none_group_read_key(group_id))
+            for entity_id, unread in counts:
+                if entity_id in result:
+                    result[entity_id] = unread
         return result
     except PyMongoError as err:
         raise HTTPException(

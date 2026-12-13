@@ -407,9 +407,22 @@ def find_request_offers_by_groups(request_id: str):
     active_order = _find_existing_order_for_selection(request_id)
     ordered_group = str((active_order or {}).get("offer", {}).get("group_id") or "")
 
+    # A malformed store id fails here as it always did (groupRepository.find_by_id raised bson InvalidId).
     for seller in seller_dict:
-        offers = list(offerRepository.find_by_request_id_and_group(
-            request_id, [seller["seller_id"]]))
+        ObjectId(seller["seller_id"])
+
+    # Three batched reads for all the stores (never an empty group list: the offers query would then not filter).
+    offers_by_group: Dict[str, list] = {}
+    status_by_group: Dict[str, object] = {}
+    if seller_dict:
+        group_ids = [seller["seller_id"] for seller in seller_dict]
+        for offer in offerRepository.find_by_request_id_and_group(request_id, group_ids):
+            offers_by_group.setdefault(str(offer.get("group_id")), []).append(offer)
+        for request_status in requestStatusByGroupRepository.find_by_request_id_and_groups(request_id, group_ids):
+            status_by_group.setdefault(str(request_status.group_id), request_status)
+
+    for seller in seller_dict:
+        offers = offers_by_group.get(str(seller["seller_id"]), [])
 
         # Offers the store withdrew (No_Inventory, e.g. it canceled the order) or that were rejected don't count.
         live = [o for o in offers if _status_value(o.get("status")) != "No_Inventory"]
@@ -427,8 +440,7 @@ def find_request_offers_by_groups(request_id: str):
         elif offers:
             seller["no_stock"] = True  # every offer this store made was withdrawn (it canceled)
 
-        request_status = requestStatusByGroupRepository.find_by_group_and_request_id(
-            seller["seller_id"], request_id)
+        request_status = status_by_group.get(str(seller["seller_id"]))
 
         if request_status is not None:
             if request_status.status == OfferStatus.no_inventory:
@@ -436,13 +448,18 @@ def find_request_offers_by_groups(request_id: str):
             elif request_status.status == OfferStatus.rejected:
                 seller["rejected"] = True
 
+    group_docs = {}
+    if seller_dict:
+        group_docs = {str(doc["_id"]): doc for doc in groupRepository.find_many_by_string_ids(
+            [seller["seller_id"] for seller in seller_dict])}
+
     have_offered = []
     have_not_offered = []
     no_stock = []
     rejected = []
 
     for seller in seller_dict:
-        group_data = groupRepository.find_by_id(seller["seller_id"])
+        group_data = group_docs.get(str(seller["seller_id"]))
         if group_data is None:
             continue
 

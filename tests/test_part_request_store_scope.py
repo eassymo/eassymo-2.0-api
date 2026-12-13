@@ -55,7 +55,7 @@ def _read(endpoint, uid="u1", group=BUYER, query="", **live_extra):
                       side_effect=lambda f: [o for o in archived if _matches(o, f)]), \
          patch.object(service.listService, "get_followers_not_in_my_lists", return_value=[]), \
          patch.object(service.listService, "get_groups_in_user_lists", return_value=[STORE, OTHER_STORE]), \
-         patch.object(service.groupRepository, "find_by_id", return_value={"_id": ObjectId(STORE), "name": "g"}), \
+         patch.object(service.groupRepository, "find_many_by_string_ids", side_effect=lambda ids, projection=None: [{**{"_id": ObjectId(STORE), "name": "g"}, "_id": ObjectId(i)} for i in ids]), \
          patch.object(service, "GroupSchema", side_effect=lambda **kw: MagicMock(toJson=lambda: {"name": "g"})), \
          patch.object(service, "__check_if_group_is_favorite", return_value=False), \
          patch.object(service, "__check_if_group_is_in_non_favorite_list", return_value=False), \

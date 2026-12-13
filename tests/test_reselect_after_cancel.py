@@ -84,39 +84,41 @@ def test_generic_change_status_to_canceled_is_400():
 
 def test_monitor_groups_ignore_canceled_offers_and_expose_summary():
     pr = _part_request_doc()
-    pr["subscribedSellers"] = ["gA", "gB", "gC"]
+    pr["subscribedSellers"] = ["aaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb", "cccccccccccccccccccccccc"]
     offers = {
-        "gA": [{"status": "Created", "price": 140.0, "createdAt": datetime(2026, 11, 23, 10)},
+        "aaaaaaaaaaaaaaaaaaaaaaaa": [{"status": "Created", "price": 140.0, "createdAt": datetime(2026, 11, 23, 10)},
                {"status": "Created", "price": 105.0, "createdAt": datetime(2026, 11, 23, 11)}],
-        "gB": [{"status": "No_Inventory", "price": 90.0, "createdAt": datetime(2026, 11, 23, 9)}],
-        "gC": [{"status": "Rejected", "price": 80.0, "createdAt": datetime(2026, 11, 23, 8)}],
+        "bbbbbbbbbbbbbbbbbbbbbbbb": [{"status": "No_Inventory", "price": 90.0, "createdAt": datetime(2026, 11, 23, 9)}],
+        "cccccccccccccccccccccccc": [{"status": "Rejected", "price": 80.0, "createdAt": datetime(2026, 11, 23, 8)}],
     }
     with patch.object(svc.partRequestRepository, "find_one_by_id", return_value=pr), \
-         patch.object(svc.offerRepository, "find_by_request_id_and_group", side_effect=lambda rid, gids: offers[gids[0]]), \
-         patch.object(svc.requestStatusByGroupRepository, "find_by_group_and_request_id", return_value=None), \
-         patch.object(svc.groupRepository, "find_by_id", side_effect=lambda gid: {"_id": gid, "name": f"Tienda {gid}"}):
+         patch.object(svc.offerRepository, "find_by_request_id_and_group", side_effect=lambda rid, gids: [{**o, "group_id": g} for g in gids for o in offers.get(g, [])]), \
+         patch.object(svc.requestStatusByGroupRepository, "find_by_request_id_and_groups", return_value=[]), \
+         patch.object(svc.groupRepository, "find_many_by_string_ids",
+                      side_effect=lambda ids, projection=None: [{"_id": g, "name": f"Tienda {g}"} for g in ids]):
         result = svc.find_request_offers_by_groups("req-1")
     # a Rejected offer still counts as offered (buyer-side rejection, e.g. commissioner flow); only No_Inventory leaves
-    assert [g["_id"] for g in result["have_offered"]] == ["gA", "gC"]
+    assert [g["_id"] for g in result["have_offered"]] == ["aaaaaaaaaaaaaaaaaaaaaaaa", "cccccccccccccccccccccccc"]
     summary = result["have_offered"][0]["offer_summary"]
 
     assert summary["price"] == 105.0 and summary["created_at"].startswith("2026-11-23")
-    assert [g["_id"] for g in result["no_stock"]] == ["gB"]
+    assert [g["_id"] for g in result["no_stock"]] == ["bbbbbbbbbbbbbbbbbbbbbbbb"]
     assert result["rejected"] == []
     assert result["have_not_offered"] == []
 
 
 def test_offer_summary_carries_the_best_offer_id():
     pr = _part_request_doc()
-    pr["subscribedSellers"] = ["gA"]
+    pr["subscribedSellers"] = ["aaaaaaaaaaaaaaaaaaaaaaaa"]
     offers = {
-        "gA": [{"_id": "o-120", "status": "Created", "price": 120.0, "createdAt": datetime(2026, 11, 23, 10)},
+        "aaaaaaaaaaaaaaaaaaaaaaaa": [{"_id": "o-120", "status": "Created", "price": 120.0, "createdAt": datetime(2026, 11, 23, 10)},
                {"_id": "o-105", "status": "Created", "price": 105.0, "createdAt": datetime(2026, 11, 23, 11)}],
     }
     with patch.object(svc.partRequestRepository, "find_one_by_id", return_value=pr), \
-         patch.object(svc.offerRepository, "find_by_request_id_and_group", side_effect=lambda rid, gids: offers[gids[0]]), \
-         patch.object(svc.requestStatusByGroupRepository, "find_by_group_and_request_id", return_value=None), \
-         patch.object(svc.groupRepository, "find_by_id", side_effect=lambda gid: {"_id": gid, "name": f"Tienda {gid}"}):
+         patch.object(svc.offerRepository, "find_by_request_id_and_group", side_effect=lambda rid, gids: [{**o, "group_id": g} for g in gids for o in offers.get(g, [])]), \
+         patch.object(svc.requestStatusByGroupRepository, "find_by_request_id_and_groups", return_value=[]), \
+         patch.object(svc.groupRepository, "find_many_by_string_ids",
+                      side_effect=lambda ids, projection=None: [{"_id": g, "name": f"Tienda {g}"} for g in ids]):
         result = svc.find_request_offers_by_groups("req-1")
     assert result["have_offered"][0]["offer_summary"]["offer_id"] == "o-105"
 
@@ -129,36 +131,38 @@ def test_selecting_clears_the_cancel_snapshot_on_every_order_of_the_request(sel)
 
 def test_monitor_group_that_got_the_order_says_so():
     pr = _part_request_doc()
-    pr["subscribedSellers"] = ["gA", "gB"]
+    pr["subscribedSellers"] = ["aaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb"]
     offers = {
-        "gA": [{"status": "Selected", "price": 105.0, "createdAt": datetime(2026, 11, 23, 11)}],
-        "gB": [{"status": "Created", "price": 140.0, "createdAt": datetime(2026, 11, 23, 10)}],
+        "aaaaaaaaaaaaaaaaaaaaaaaa": [{"status": "Selected", "price": 105.0, "createdAt": datetime(2026, 11, 23, 11)}],
+        "bbbbbbbbbbbbbbbbbbbbbbbb": [{"status": "Created", "price": 140.0, "createdAt": datetime(2026, 11, 23, 10)}],
     }
-    order = {"_id": "ord-1", "status": "CONFIRMED", "offer": {"group_id": "gA"}}
+    order = {"_id": "ord-1", "status": "CONFIRMED", "offer": {"group_id": "aaaaaaaaaaaaaaaaaaaaaaaa"}}
     with patch.object(svc.partRequestRepository, "find_one_by_id", return_value=pr), \
-         patch.object(svc.offerRepository, "find_by_request_id_and_group", side_effect=lambda rid, gids: offers[gids[0]]), \
-         patch.object(svc.requestStatusByGroupRepository, "find_by_group_and_request_id", return_value=None), \
+         patch.object(svc.offerRepository, "find_by_request_id_and_group", side_effect=lambda rid, gids: [{**o, "group_id": g} for g in gids for o in offers.get(g, [])]), \
+         patch.object(svc.requestStatusByGroupRepository, "find_by_request_id_and_groups", return_value=[]), \
          patch.object(svc, "_find_existing_order_for_selection", return_value=order), \
-         patch.object(svc.groupRepository, "find_by_id", side_effect=lambda gid: {"_id": gid, "name": f"Tienda {gid}"}):
+         patch.object(svc.groupRepository, "find_many_by_string_ids",
+                      side_effect=lambda ids, projection=None: [{"_id": g, "name": f"Tienda {g}"} for g in ids]):
         result = svc.find_request_offers_by_groups("req-1")
     by_id = {g["_id"]: g["offer_summary"] for g in result["have_offered"]}
-    assert by_id["gA"]["ordered"] is True and by_id["gA"]["order_id"] == "ord-1"
-    assert by_id["gB"]["ordered"] is False and by_id["gB"]["order_id"] is None
+    assert by_id["aaaaaaaaaaaaaaaaaaaaaaaa"]["ordered"] is True and by_id["aaaaaaaaaaaaaaaaaaaaaaaa"]["order_id"] == "ord-1"
+    assert by_id["bbbbbbbbbbbbbbbbbbbbbbbb"]["ordered"] is False and by_id["bbbbbbbbbbbbbbbbbbbbbbbb"]["order_id"] is None
 
 
 def test_monitor_groups_include_followers_once():
     pr = _part_request_doc()
-    pr["subscribedSellers"] = ["gA", "gB"]
-    pr["subscribedFollowers"] = ["gB", "gF", "gQ"]  # gB is both a selected seller and a follower
-    offers = {"gQ": [{"status": "Created", "price": 90.0, "createdAt": datetime(2026, 11, 23, 9)}]}
+    pr["subscribedSellers"] = ["aaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb"]
+    pr["subscribedFollowers"] = ["bbbbbbbbbbbbbbbbbbbbbbbb", "ffffffffffffffffffffffff", "dddddddddddddddddddddddd"]  # gB is both a selected seller and a follower
+    offers = {"dddddddddddddddddddddddd": [{"status": "Created", "price": 90.0, "createdAt": datetime(2026, 11, 23, 9)}]}
     with patch.object(svc.partRequestRepository, "find_one_by_id", return_value=pr), \
-         patch.object(svc.offerRepository, "find_by_request_id_and_group", side_effect=lambda rid, gids: offers.get(gids[0], [])), \
-         patch.object(svc.requestStatusByGroupRepository, "find_by_group_and_request_id", return_value=None), \
+         patch.object(svc.offerRepository, "find_by_request_id_and_group", side_effect=lambda rid, gids: [{**o, "group_id": g} for g in gids for o in offers.get(g, [])]), \
+         patch.object(svc.requestStatusByGroupRepository, "find_by_request_id_and_groups", return_value=[]), \
          patch.object(svc, "_find_existing_order_for_selection", return_value=None), \
-         patch.object(svc.groupRepository, "find_by_id", side_effect=lambda gid: {"_id": gid, "name": f"Tienda {gid}"}):
+         patch.object(svc.groupRepository, "find_many_by_string_ids",
+                      side_effect=lambda ids, projection=None: [{"_id": g, "name": f"Tienda {g}"} for g in ids]):
         result = svc.find_request_offers_by_groups("req-1")
-    assert [g["_id"] for g in result["have_not_offered"]] == ["gA", "gB", "gF"]
-    assert [g["_id"] for g in result["have_offered"]] == ["gQ"]
+    assert [g["_id"] for g in result["have_not_offered"]] == ["aaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbb", "ffffffffffffffffffffffff"]
+    assert [g["_id"] for g in result["have_offered"]] == ["dddddddddddddddddddddddd"]
 
 
 def test_a_canceled_counter_order_does_not_block_reselecting():

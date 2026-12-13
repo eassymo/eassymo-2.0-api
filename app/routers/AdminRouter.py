@@ -988,8 +988,8 @@ def access_update_frame(request: Request, code: str, data: dict = Body(...)):
 
 
 @adminRouter.post("/frames/{code}/screenshot")
-async def access_upload_frame_screenshot(request: Request, code: str, file: UploadFile = File(...)):
+def access_upload_frame_screenshot(request: Request, code: str, file: UploadFile = File(...)):
     try:
-        return _ok(await FrameAdminService.upload_screenshot(_admin_uid(request), code, file))
+        return _ok(FrameAdminService.upload_screenshot(_admin_uid(request), code, file))
     except Exception as e:
         return _err(e)

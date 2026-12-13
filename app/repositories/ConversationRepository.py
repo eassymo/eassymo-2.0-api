@@ -1,5 +1,5 @@
 """Read-only queries behind the messages inbox."""
-from typing import Dict, Iterable, List
+from typing import Any, Dict, Iterable, List
 
 from bson import ObjectId
 
@@ -52,6 +52,66 @@ def order_docs_for_group(group_id: str) -> List[dict]:
             _ORDER_PROJECTION,
         )
     )
+
+
+def request_ids_for_group(group_id: str) -> List[str]:
+    gid = str(group_id)
+    return [
+        str(doc["_id"])
+        for doc in database.db["PartRequests"].find(
+            {"$or": [
+                {"creatorGroup": gid},
+                {"subscribedSellers": gid},
+                {"subscribedFollowers": gid},
+            ]},
+            {"_id": 1},
+        )
+    ]
+
+
+def order_ids_for_group(group_id: str) -> List[str]:
+    gid = str(group_id)
+    return [
+        str(doc["_id"])
+        for doc in database.db["Orders"].find(
+            {"$or": [{"group": gid}, {"offer.group_id": gid}]},
+            {"_id": 1},
+        )
+    ]
+
+
+def unread_messages_expr(read_key: str, legacy_key: str) -> Dict[str, Any]:
+    """Number of messages in `$messages` the user has not read: neither `read_key` nor the legacy key is true."""
+    def not_true(key: str) -> Dict[str, Any]:
+        return {"$ne": [
+            {"$getField": {"field": {"$literal": key}, "input": {"$ifNull": ["$$m.usersThatRead", {}]}}},
+            True,
+        ]}
+
+    return {"$size": {"$filter": {
+        "input": {"$ifNull": ["$messages", []]},
+        "as": "m",
+        "cond": {"$and": [not_true(read_key), not_true(legacy_key)]},
+    }}}
+
+
+def count_unread_chats(request_ids: List[str], order_ids: List[str], read_key: str, legacy_key: str) -> int:
+    """Chats with at least one unread message. A chat with a requestId is judged by its request only."""
+    rids = [str(r) for r in request_ids]
+    oids = [str(o) for o in order_ids]
+    if not rids and not oids:
+        return 0
+    pipeline = [
+        {"$match": {"$or": [
+            {"requestId": {"$in": rids}},
+            {"requestId": {"$in": [None, ""]}, "orderId": {"$in": oids}},
+        ]}},
+        {"$project": {"unread": unread_messages_expr(read_key, legacy_key)}},
+        {"$match": {"unread": {"$gt": 0}}},
+        {"$count": "n"},
+    ]
+    rows = list(database.db["Chats"].aggregate(pipeline))
+    return rows[0]["n"] if rows else 0
 
 
 def chats_for(request_ids: Iterable[str], order_ids: Iterable[str]) -> List[dict]:

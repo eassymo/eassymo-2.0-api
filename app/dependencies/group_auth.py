@@ -30,18 +30,25 @@ def get_group_owner_uid(group_id: str) -> Optional[str]:
     return str(owner) if owner else None
 
 
-def is_group_owner(caller_uid: str, group_id: str) -> bool:
-    owner_uid = get_group_owner_uid(group_id)
+def is_group_owner(caller_uid: str, group_id: str, group_doc: Optional[dict] = None) -> bool:
+    """`group_doc`, when given, is used instead of reading the group again."""
+    if group_doc is None:
+        owner_uid = get_group_owner_uid(group_id)
+    else:
+        owner = group_doc.get("owner") if group_id and str(group_id).strip() else None
+        owner_uid = str(owner) if owner else None
     if not owner_uid:
         return False
     return str(caller_uid) == owner_uid
 
 
-def user_belongs_to_group(user_uid: str, group_id: str) -> bool:
+def user_belongs_to_group(user_uid: str, group_id: str, group_doc: Optional[dict] = None) -> bool:
+    """`group_doc`, when given, is used instead of reading the group again (pass {} for a missing group)."""
     if not user_uid or not group_id:
         return False
 
-    group_doc = groupRepository.find_by_id(str(group_id).strip())
+    if group_doc is None:
+        group_doc = groupRepository.find_by_id(str(group_id).strip())
     if group_doc:
         users = group_doc.get("users") or []
         if str(user_uid) in [str(u) for u in users]:
