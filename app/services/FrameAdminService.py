@@ -5,7 +5,6 @@ from typing import Any, Dict, List
 
 from fastapi import HTTPException, UploadFile
 
-from app.factories.AwsFactory import create_aws_session
 from app.schemas.Frame import EDITABLE_FRAME_FIELDS
 from app.services import AccessAdminService as access
 from app.services.UploadPictureService import _upload_image_to_s3_with_prefix, _validate_upload_file
@@ -47,10 +46,10 @@ def update_frame(admin_uid: str, code: str, data: Dict[str, Any]) -> dict:
     return access._clean(access._db()["frames"].find_one({"code": code}))
 
 
-async def upload_screenshot(admin_uid: str, code: str, file: UploadFile) -> dict:
+def upload_screenshot(admin_uid: str, code: str, file: UploadFile) -> dict:
     _validate_upload_file(file)
     before = _frame_or_404(code)
-    url = await _upload_image_to_s3_with_prefix(create_aws_session(), file, prefix=f"frames/{code}")
+    url = _upload_image_to_s3_with_prefix(file, prefix=f"frames/{code}")
     access._db()["frames"].update_one({"code": code}, {"$set": {
         "screenshot_url": url,
         "screenshot_source": "manual",

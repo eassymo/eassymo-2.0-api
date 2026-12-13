@@ -480,13 +480,13 @@ def tube_search_guarantees(tube_token: str, search_param: Optional[str] = None):
     "/tube/{tube_token}/photos",
     description="Temp shop: upload option photos (gated by valid tube token)",
 )
-async def tube_upload_photos(
+def tube_upload_photos(
     tube_token: str,
     files: Annotated[List[UploadFile], Form()],
 ):
     try:
         folioService.require_tube_token(tube_token)
-        response = await uploadPictureService.upload_tube_photos(files, tube_token)
+        response = uploadPictureService.upload_tube_photos(files, tube_token)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))

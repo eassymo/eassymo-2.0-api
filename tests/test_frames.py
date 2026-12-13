@@ -113,14 +113,13 @@ def test_update_unknown_frame_is_404(db):
 
 
 def test_upload_screenshot_stores_url_and_source(db):
-    async def fake_upload(session, file, prefix):
+    def fake_upload(file, prefix):
         assert prefix == "frames/C.WG.1"
         return "https://b.s3.amazonaws.com/frames/C.WG.1/new.png"
 
     file = MagicMock(content_type="image/png", size=1000, filename="shot.png")
-    with patch.object(frames_svc, "create_aws_session"), \
-         patch.object(frames_svc, "_upload_image_to_s3_with_prefix", side_effect=fake_upload):
-        result = asyncio.run(frames_svc.upload_screenshot("admin", "C.WG.1", file))
+    with patch.object(frames_svc, "_upload_image_to_s3_with_prefix", side_effect=fake_upload):
+        result = frames_svc.upload_screenshot("admin", "C.WG.1", file)
     assert result["screenshot_url"].endswith("/new.png")
     assert result["screenshot_source"] == "manual"
     assert db["frames"].find_one({"code": "C.WG.1"})["captured_by"] == "admin"
@@ -129,7 +128,7 @@ def test_upload_screenshot_stores_url_and_source(db):
 def test_upload_rejects_non_image(db):
     file = MagicMock(content_type="application/pdf", size=10, filename="x.pdf")
     with pytest.raises(HTTPException) as exc:
-        asyncio.run(frames_svc.upload_screenshot("admin", "C.WG.1", file))
+        frames_svc.upload_screenshot("admin", "C.WG.1", file)
     assert exc.value.status_code == 400
 
 
@@ -268,13 +267,12 @@ def test_flag_frames_marks_them_with_reason_and_skips_unknown(db):
 def test_upload_clears_the_flag(db):
     frames_svc.flag_frames(["C.WG.1"], "cambio", "agent")
 
-    async def fake_upload(session, file, prefix):
+    def fake_upload(file, prefix):
         return "https://b.s3.amazonaws.com/frames/C.WG.1/new.png"
 
     file = MagicMock(content_type="image/png", size=10, filename="x.png")
-    with patch.object(frames_svc, "create_aws_session"), \
-         patch.object(frames_svc, "_upload_image_to_s3_with_prefix", side_effect=fake_upload):
-        result = asyncio.run(frames_svc.upload_screenshot("admin", "C.WG.1", file))
+    with patch.object(frames_svc, "_upload_image_to_s3_with_prefix", side_effect=fake_upload):
+        result = frames_svc.upload_screenshot("admin", "C.WG.1", file)
     assert result["needs_update"] is False
 
 
