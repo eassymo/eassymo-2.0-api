@@ -6,6 +6,11 @@ from dotenv import load_dotenv
 import os
 from uuid import uuid4
 from app.repositories import PhotoRepository as photoRepository
+from app.services.thumbnails import make_thumbnail, thumb_key
+import io
+import logging
+
+logger = logging.getLogger(__name__)
 
 load_dotenv()
 
@@ -35,6 +40,20 @@ def _validate_upload_file(file: UploadFile) -> None:
         )
 
 
+def _put_thumbnail(file: UploadFile, bucket_name: str, object_name: str) -> None:
+    """Best-effort 480px thumbnail next to the original; a failure is logged and never fails the upload."""
+    try:
+        file.file.seek(0)
+        thumb = make_thumbnail(file.file.read())
+        if thumb is None:
+            logger.warning("No thumbnail for %s: image could not be decoded", object_name)
+            return
+        get_s3_client().upload_fileobj(
+            io.BytesIO(thumb), bucket_name, thumb_key(object_name), ExtraArgs={"ContentType": "image/jpeg"})
+    except Exception as error:
+        logger.warning("Thumbnail upload failed for %s: %s", object_name, error)
+
+
 def put_object(file: UploadFile, object_name: str, extra_args: Optional[dict]) -> str:
     """Upload one file to S3 (blocking; call from sync code run in the thread pool)."""
     bucket_name = os.getenv("AWS_BUCKET_NAME")
@@ -43,6 +62,7 @@ def put_object(file: UploadFile, object_name: str, extra_args: Optional[dict]) -
         get_s3_client().upload_fileobj(file.file, bucket_name, object_name, ExtraArgs=extra_args)
     else:
         get_s3_client().upload_fileobj(file.file, bucket_name, object_name)
+    _put_thumbnail(file, bucket_name, object_name)
     return f"https://{bucket_name}.s3.amazonaws.com/{object_name}"
 
 
