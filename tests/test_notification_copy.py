@@ -121,6 +121,7 @@ def test_single_request_invite_settles_when_the_store_quotes():
     (["Balata Delantera"], "Balata delantera"),
     (["Balata", "Filtro De Aceite"], "Balata y Filtro de aceite"),
     (["A", "B", "C"], "A, B y C"),
+    (["A", "B", "C", "D"], "A, B, C y 1 más"),
     (["A", "B", "C", "D", "E"], "A, B, C y 2 más"),
 ])
 def test_part_list_text(names, expected):

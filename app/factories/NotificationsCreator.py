@@ -65,9 +65,9 @@ def _pieces(count: Optional[int]) -> str:
 
 
 def part_list_text(part_names: List[str]) -> str:
-    """'A', 'A y B', 'A, B y C'; past four parts it keeps three and counts the rest ('A, B, C y 2 más')."""
+    """'A', 'A y B', 'A, B y C'; past three parts it keeps three and counts the rest ('A, B, C y 2 más')."""
     names = [sentence_case(n) for n in part_names if n]
-    if len(names) > 4:
+    if len(names) > 3:
         return f"{', '.join(names[:3])} y {len(names) - 3} más"
     if len(names) <= 1:
         return "".join(names)
