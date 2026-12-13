@@ -86,6 +86,15 @@ def _init_whatsapp_usage():
         print(f"WARNING: could not init whatsapp usage limits: {exc}")
 
 
+def _init_notification_outbox():
+    try:
+        from app.repositories import NotificationRepository as notifications_repo
+
+        notifications_repo.ensure_indexes()
+    except Exception as exc:  # never block startup on this index
+        print(f"WARNING: could not init notification outbox index: {exc}")
+
+
 def _init_pickup_codes():
     try:
         from app.repositories import PickupCodeRepository as pickup_codes_repo
@@ -99,7 +108,11 @@ def _init_pickup_codes():
 async def app_lifespan(_app: FastAPI):
     from app.routers.WhatsappRouter import inbound_service
 
+    from app.services import notification_dispatcher
+
     inbound_service.start_intake_recovery()
+    _init_notification_outbox()
+    notification_dispatcher.start()
     _log_missing_grant_keys()
     _init_whatsapp_usage()
     _init_pickup_codes()
@@ -107,6 +120,7 @@ async def app_lifespan(_app: FastAPI):
         yield
     finally:
         inbound_service.stop_intake_recovery()
+        notification_dispatcher.stop()
 
 
 app = FastAPI(

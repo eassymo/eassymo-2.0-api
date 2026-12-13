@@ -24,9 +24,10 @@ def sent():
         return [g for g in SELLER_USERS + BUYER_USERS if g["_id"] in ids]
 
     with patch.object(NotificationService.notificationRepository, "insert_many", side_effect=insert_many), \
-         patch.object(NotificationService.realtime_bus, "publish_inbox_event"), \
-         patch.object(NotificationService.push_service, "send_push_from_notification",
-                      side_effect=lambda doc: pushes.append(doc)), \
+         patch.object(NotificationService.realtime_bus, "publish_inbox_events"), \
+         patch.object(NotificationService.notificationRepository, "mark_delivered"), \
+         patch.object(NotificationService.push_service, "send_push_batch",
+                      side_effect=lambda docs: pushes.extend(docs)), \
          patch.object(fanout, "_user_name", return_value="Carla"), \
          patch.object(fanout, "_users_by_group_ids", side_effect=groups):
         yield stored, pushes

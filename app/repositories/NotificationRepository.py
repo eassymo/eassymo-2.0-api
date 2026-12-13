@@ -1,4 +1,5 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 from typing import Any, Dict, List, Optional
 
 from bson import ObjectId
@@ -23,6 +24,11 @@ def ensure_indexes() -> None:
     db[COLLECTION].create_index([("uid", ASCENDING)], unique=True, sparse=True)
     db[COLLECTION].create_index([("decision_key", ASCENDING), ("resolved_at", ASCENDING)], sparse=True)
     db[COLLECTION].create_index([("guest_token", ASCENDING), ("createdAt", DESCENDING)], sparse=True)
+    # The delivery outbox: only notices still waiting for (or in the middle of) delivery are indexed.
+    db[COLLECTION].create_index(
+        [("delivery.state", ASCENDING), ("delivery.lease_until", ASCENDING)],
+        partialFilterExpression={"delivery.state": {"$in": ["pending", "sending"]}},
+    )
 
 
 def insert(doc: Dict[str, Any]) -> Dict[str, Any]:
@@ -37,11 +43,87 @@ def insert_many(docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     if not docs:
         return []
     now = _now()
-    payloads = [{**doc, "createdAt": doc.get("createdAt") or now} for doc in docs]
+    payloads = [
+        {**doc, "createdAt": doc.get("createdAt") or now, "delivery": {"state": "pending", "attempts": 0}}
+        for doc in docs
+    ]
     result = db[COLLECTION].insert_many(payloads)
     for idx, inserted_id in enumerate(result.inserted_ids):
         payloads[idx]["_id"] = str(inserted_id)
     return payloads
+
+
+def _object_ids(ids: List[str]) -> List[Any]:
+    out: List[Any] = []
+    for raw in ids:
+        try:
+            out.append(ObjectId(raw))
+        except Exception:
+            out.append(raw)
+    return out
+
+
+def claim_pending(limit: int, lease_seconds: int, now: datetime) -> List[Dict[str, Any]]:
+    """Takes up to `limit` notices to deliver: pending ones, plus ones whose delivery lease expired (a dead worker).
+
+    The claim is the update, not the read: it only touches the ids found here that still match the filter, and stamps
+    a fresh token, so a second dispatcher racing us gets the notices we did not win.
+    """
+    waiting = {
+        "$or": [
+            {"delivery.state": "pending"},
+            {"delivery.state": "sending", "delivery.lease_until": {"$lt": now}},
+        ]
+    }
+    candidates = db[COLLECTION].find(waiting, {"_id": 1}).sort("createdAt", ASCENDING).limit(max(limit, 1))
+    ids = [doc["_id"] for doc in candidates]
+    if not ids:
+        return []
+    token = uuid4().hex
+    db[COLLECTION].update_many(
+        {"_id": {"$in": ids}, **waiting},
+        {"$set": {
+            "delivery.state": "sending",
+            "delivery.lease_until": now + timedelta(seconds=lease_seconds),
+            "delivery.claim": token,
+        }},
+    )
+    claimed = []
+    for doc in db[COLLECTION].find({"delivery.claim": token}):
+        doc["_id"] = str(doc["_id"])
+        claimed.append(doc)
+    return claimed
+
+
+def mark_delivered(ids: List[str]) -> None:
+    if not ids:
+        return
+    db[COLLECTION].update_many(
+        {"_id": {"$in": _object_ids(ids)}},
+        {
+            "$set": {"delivery.state": "delivered", "delivery.delivered_at": _now()},
+            "$unset": {"delivery.lease_until": "", "delivery.claim": ""},
+        },
+    )
+
+
+def release_failed(ids: List[str], error: str, max_attempts: int = 5) -> None:
+    """Counts a failed attempt and puts the notices back in line, or gives up once they reach `max_attempts`."""
+    if not ids:
+        return
+    oids = _object_ids(ids)
+    db[COLLECTION].update_many(
+        {"_id": {"$in": oids}},
+        {
+            "$inc": {"delivery.attempts": 1},
+            "$set": {"delivery.state": "pending", "delivery.last_error": error[:500]},
+            "$unset": {"delivery.lease_until": "", "delivery.claim": ""},
+        },
+    )
+    db[COLLECTION].update_many(
+        {"_id": {"$in": oids}, "delivery.attempts": {"$gte": max_attempts}},
+        {"$set": {"delivery.state": "failed"}},
+    )
 
 
 def find_for_user(

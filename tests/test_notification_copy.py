@@ -115,3 +115,36 @@ def test_single_request_invite_settles_when_the_store_quotes():
         inviter_group_name="TALLER HERNANDEZ", inviter_user="u9", owner="u1", owner_group="g1", navigate_to_url="/x",
         meta_data={"partRequests": [{"_id": "r9", "vehicleInformation": {}}]})
     assert n.decision_key == "request:r9:quote:g1"
+
+
+@pytest.mark.parametrize("names, expected", [
+    (["Balata Delantera"], "Balata delantera"),
+    (["Balata", "Filtro De Aceite"], "Balata y Filtro de aceite"),
+    (["A", "B", "C"], "A, B y C"),
+    (["A", "B", "C", "D"], "A, B, C y 1 más"),
+    (["A", "B", "C", "D", "E"], "A, B, C y 2 más"),
+])
+def test_part_list_text(names, expected):
+    assert nc.part_list_text(names) == expected
+
+
+def test_batch_notification_one_part_reads_as_before():
+    n = nc.create_part_request_batch_notification(
+        "TALLER PEPE", ["Balata"], "u1", "g1", "/offer-creator-v4/r1", {"requestId": "r1"}, vehicle="Nissan Versa 2018")
+    assert n.title == "Taller Pepe busca una pieza" and n.body == "Balata"
+
+
+def test_batch_notification_five_parts():
+    n = nc.create_part_request_batch_notification(
+        "TALLER PEPE", ["Balata Delantera", "Filtro De Aceite", "Amortiguador Trasero", "X", "Y"],
+        "u1", "g1", "/offer-creator-v4/r1", {"requestId": "r1"}, vehicle="Nissan Versa 2018")
+    assert n.title == "Taller Pepe busca 5 piezas"
+    assert n.body == "Balata delantera, Filtro de aceite, Amortiguador trasero y 2 más"
+    assert n.vehicle == "Nissan Versa 2018" and n.side == "sell"
+
+
+def test_callcenter_batch_notification_three_parts():
+    n = nc.create_callcenter_batch_notification(
+        "REFACCIONES LUPITA", ["A", "B", "C"], "cc-u", "cc-g", "/callcenter-selection", {}, vehicle="Nissan Versa 2018")
+    assert n.title == "Refacciones Lupita recibió 3 piezas"
+    assert n.body == "A, B y C · Nissan Versa 2018. Cotiza por ellos."

@@ -151,3 +151,82 @@ def test_an_explicit_choice_beats_the_environment(repo, monkeypatch):
     with patch.object(push_service.messaging, "send", return_value="id") as send:
         push_service.send_push_report("user-1", title="t", body="b", dry_run=False)
     assert send.call_args.kwargs == {}
+
+
+def _batch_response(*exceptions_or_none):
+    responses = []
+    for exc in exceptions_or_none:
+        response = MagicMock()
+        response.success = exc is None
+        response.exception = exc
+        responses.append(response)
+    batch = MagicMock()
+    batch.responses = responses
+    return batch
+
+
+def _notif(owner="u1", **extra):
+    return {"owner": owner, "type": "OFFER_CREATED", "message": "m", "uid": "n-" + owner, **extra}
+
+
+def test_find_subscriptions_by_uids_groups_by_uid():
+    from app.repositories import PushSubscriptionRepository as repo_module
+
+    docs = [{"uid": "a", "token": "t1"}, {"uid": "b", "token": "t2"}, {"uid": "a", "token": "t3"}, {"uid": "a"}]
+    with patch.object(repo_module, "db") as db:
+        db.__getitem__.return_value.find.return_value = docs
+        grouped = repo_module.find_subscriptions_by_uids(["a", "b"])
+
+    assert {uid: [d["token"] for d in items] for uid, items in grouped.items()} == {"a": ["t1", "t3"], "b": ["t2"]}
+    db.__getitem__.return_value.find.assert_called_once()
+    assert db.__getitem__.return_value.find.call_args.args[0] == {"uid": {"$in": ["a", "b"]}}
+
+
+def test_send_push_batch_chunks_of_500(repo):
+    repo.find_subscriptions_by_uids.return_value = {"u1": [{"token": f"t{i}"} for i in range(600)]}
+    with patch.object(push_service.messaging, "send_each") as send_each:
+        send_each.side_effect = lambda msgs, dry_run: _batch_response(*[None] * len(msgs))
+        result = push_service.send_push_batch([_notif()])
+
+    assert [len(c.args[0]) for c in send_each.call_args_list] == [500, 100]
+    assert result == {"sent": 600, "removed": 0, "failed": 0}
+    repo.find_subscriptions_by_uids.assert_called_once_with(["u1"])
+
+
+def test_send_push_batch_removes_dead_tokens_once(repo):
+    repo.find_subscriptions_by_uids.return_value = {"u1": [{"token": "a"}, {"token": "b"}, {"token": "c"}]}
+    dead = messaging.UnregisteredError("gone", None, None)
+    with patch.object(push_service.messaging, "send_each", return_value=_batch_response(dead, dead, RuntimeError("x"))):
+        result = push_service.send_push_batch([_notif()])
+
+    assert result == {"sent": 0, "removed": 2, "failed": 1}
+    repo.delete_tokens.assert_called_once_with(["a", "b"])
+
+
+def test_send_push_batch_dry_run_keeps_tokens(repo, monkeypatch):
+    monkeypatch.setenv("PUSH_DELIVERY", "off")
+    repo.find_subscriptions_by_uids.return_value = {"u1": [{"token": "a"}]}
+    dead = messaging.UnregisteredError("gone", None, None)
+    with patch.object(push_service.messaging, "send_each", return_value=_batch_response(dead)) as send_each:
+        push_service.send_push_batch([_notif()])
+
+    assert send_each.call_args.kwargs["dry_run"] is True
+    repo.delete_tokens.assert_not_called()
+
+
+def test_send_push_batch_uses_notification_title(repo):
+    repo.find_subscriptions_by_uids.return_value = {"u1": [{"token": "a"}], "u2": [{"token": "b"}]}
+    with patch.object(push_service.messaging, "send_each", return_value=_batch_response(None, None)) as send_each:
+        push_service.send_push_batch([
+            _notif("u1", title="Franco 3 busca una pieza", body="Balatas", navigateToUrl="/x"),
+            _notif("u2"),
+            {"message": "no owner"},
+        ])
+
+    first, second = send_each.call_args.args[0]
+    assert first.notification.title == "Franco 3 busca una pieza"
+    assert first.notification.body == "Balatas"
+    assert first.data["navigateToUrl"] == "/x"
+    assert first.data["type"] == "OFFER_CREATED"
+    assert second.notification.title == "Eassymo"
+    assert second.notification.body == "m"

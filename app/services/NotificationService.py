@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from app.repositories import NotificationRepository as notificationRepository
 from app.schemas.Notification import Notification
-from app.services import decision_check, push_service, realtime_bus
+from app.services import decision_check, notification_dispatcher, push_service, realtime_bus
 
 logger = logging.getLogger(__name__)
 
@@ -54,21 +55,22 @@ def _to_document(notification: Notification | Dict[str, Any]) -> Dict[str, Any]:
     return doc
 
 
+def _inbox_event(doc: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "notificationId": doc.get("id") or doc.get("_id"),
+        "uid": doc.get("uid"),
+        "type": doc.get("type"),
+        "ownerGroup": doc.get("ownerGroup"),
+        "callcenterId": doc.get("callcenterId"),
+    }
+
+
 def _publish_saved(doc: Dict[str, Any]) -> None:
     owner = doc.get("owner")
     if not owner:
         return
 
-    realtime_bus.publish_inbox_event(
-        str(owner),
-        {
-            "notificationId": doc.get("id") or doc.get("_id"),
-            "uid": doc.get("uid"),
-            "type": doc.get("type"),
-            "ownerGroup": doc.get("ownerGroup"),
-            "callcenterId": doc.get("callcenterId"),
-        },
-    )
+    realtime_bus.publish_inbox_event(str(owner), _inbox_event(doc))
 
     try:
         push_service.send_push_from_notification(doc)
@@ -94,9 +96,24 @@ def create_many(notifications: List[Notification | Dict[str, Any]]) -> List[Dict
         return []
     docs = [_to_document(item) for item in notifications]
     saved = notificationRepository.insert_many(docs)
-    for doc in saved:
-        _publish_saved(doc)
+    if os.getenv("NOTIFICATION_DELIVERY") == "inline":
+        deliver_batch(saved)
+        notificationRepository.mark_delivered([str(doc.get("_id")) for doc in saved])
+    else:
+        notification_dispatcher.wake()
     return saved
+
+
+def deliver_batch(docs: List[Dict[str, Any]]) -> None:
+    """Realtime inbox events, then FCM pushes, for many saved notices at once. Docs without an owner are skipped.
+
+    The push step raises when FCM itself fails, so the caller can retry the whole batch.
+    """
+    owned = [doc for doc in docs if doc.get("owner")]
+    if not owned:
+        return
+    realtime_bus.publish_inbox_events([(str(doc["owner"]), _inbox_event(doc)) for doc in owned])
+    push_service.send_push_batch(owned)
 
 
 def list_for_user(

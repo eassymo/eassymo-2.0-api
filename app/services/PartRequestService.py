@@ -17,6 +17,8 @@ from app.services import authz
 from app.services.PartRemovalService import REASON as PART_REMOVED_REASON
 from app.utils.datetime_utils import serialize_datetime
 from app.repositories import RequestStatusByGroupRepository as requestStatusByGroupRepository
+from app.repositories import ChatRepository as chatRepository
+from app.repositories import GroupConfigRepository as groupConfigRepository
 from app.repositories import ListsRepository as listRepository
 from app.repositories import CommissionerInviteRepository as commissionerInviteRepository
 from app.schemas.Groups import GroupType, GroupSchema
@@ -63,10 +65,9 @@ logger = logging.getLogger(__name__)
 
 
 def _empty_commissioner_connections() -> Dict[str, Any]:
-    """Shape expected by insert() after __find_commissioner_group_connections; never return a bare []."""
+    """Shape expected by _commissioner_reach after __find_commissioner_group_connections; never return a bare []."""
     return {
         "commissioner_groups_from_lists": [],
-        "users_from_groups": [],
     }
 
 
@@ -166,16 +167,15 @@ def _now() -> datetime:
     return datetime.now(ZoneInfo('UTC'))
 
 
-def _commissioner_reach(creator_group: str, commissioner_group: Optional[str]) -> tuple[List[str], List[Any]]:
-    """Stores near the buyer from the commissioner's lists (added to every part) and their users (for notifications)."""
+def _commissioner_reach(creator_group: str, commissioner_group: Optional[str]) -> List[str]:
+    """Stores near the buyer from the commissioner's lists, added to every part's sellers."""
     if commissioner_group is None:
-        return [], []
+        return []
     connections = __find_commissioner_group_connections(
         creator_group_id=creator_group,
         commissioner_group_id=commissioner_group
     )
-    store_ids = [group.id for group in connections["commissioner_groups_from_lists"]]
-    return store_ids, connections["users_from_groups"]
+    return [group.id for group in connections["commissioner_groups_from_lists"]]
 
 
 def _part_audiences(
@@ -186,10 +186,13 @@ def _part_audiences(
     subscribed_followers: Optional[List[str]],
     commissioner_store_ids: List[str],
 ) -> List[dict]:
-    """Per part: base sellers + commissioner stores, accepted-comisionado expansion, then compatibility."""
+    """Per part: base sellers + commissioner stores, accepted-comisionado expansion, then compatibility.
+
+    Store configs are read once over the union of every part's sellers, not once per part.
+    """
     expanded_by_base: Dict[tuple, List[str]] = {}
-    parts: List[dict] = []
-    for index, car_part in enumerate(part_list):
+    expanded_per_part: List[List[str]] = []
+    for index in range(len(part_list)):
         base = list(base_sellers_for(index) or [])
         key = tuple(base)
         if key not in expanded_by_base:
@@ -198,10 +201,18 @@ def _part_audiences(
                 if store_id not in sellers:
                     sellers.append(store_id)
             expanded_by_base[key] = expand_subscribed_sellers_with_accepted_comisionados(sellers, creator_group)
+        expanded_per_part.append(expanded_by_base[key])
+
+    union = __dedupe_group_ids([gid for sellers in expanded_per_part for gid in sellers])
+    configs = groupConfigRepository.find_by_group_ids(union)
+
+    parts: List[dict] = []
+    for index, car_part in enumerate(part_list):
         subscribed, non_compatible = __resolve_subscribed_and_non_compatible(
-            expanded_by_base[key],
+            expanded_per_part[index],
             vehicle_maker,
             car_part,
+            configs,
         )
         parts.append({
             "index": index,
@@ -222,7 +233,7 @@ def compute_part_audiences(
 ) -> List[dict]:
     """The sellers each part would reach, exactly as insert() resolves them. Reads only."""
     vehicle_maker = _vehicle_maker_from_information(groupCarRepository.find_by_id(vehicle_id))
-    commissioner_store_ids, _ = _commissioner_reach(creator_group, commissioner_group)
+    commissioner_store_ids = _commissioner_reach(creator_group, commissioner_group)
     return _part_audiences(
         creator_group, vehicle_maker, part_list or [], lambda _index: subscribed_sellers,
         subscribed_followers, commissioner_store_ids,
@@ -254,6 +265,10 @@ def _roll_back_insert(creator_group: str, reserved: List[tuple], inserted_ids: L
         partRequestRepository.delete_by_ids(inserted_ids)
     except Exception as error:
         print(f"Seller reach: failed to roll back part requests {inserted_ids}: {error}")
+    try:
+        chatRepository.delete_by_request_ids([str(request_id) for request_id in inserted_ids])
+    except Exception as error:
+        print(f"Seller reach: failed to roll back chats {inserted_ids}: {error}")
     for day, request_id in reserved:
         try:
             sellerReachService.release(creator_group, day, request_id)
@@ -300,7 +315,7 @@ def insert(part_request: PartRequest, user_token: str = None):
         if creator_group_data != None:
             part_request.group_info = GroupSchema(**creator_group_data)
 
-        commissioner_store_ids, users_from_groups = _commissioner_reach(
+        commissioner_store_ids = _commissioner_reach(
             part_request.creatorGroup, part_request.commissioner_group)
 
         plan = part_request.reach_plan
@@ -326,13 +341,16 @@ def insert(part_request: PartRequest, user_token: str = None):
         request_ids = [ObjectId() for _ in parts]
         decisions: List[Optional[dict]] = [None] * len(parts)
         now = _now()
+        limits = sellerReachService.limits_for(part_request.creatorGroup)
         for index in sorted(range(len(parts)), key=lambda i: i not in wide_indexes):
             decision = sellerReachService.decide(
-                part_request.creatorGroup, str(request_ids[index]), parts[index]["audience"], 0, None, now)
+                part_request.creatorGroup, str(request_ids[index]), parts[index]["audience"], 0, None, now,
+                limits=limits)
             decisions[index] = decision
             if decision["tier"] == "wide":
                 reserved.append((decision["day"], str(request_ids[index])))
 
+        docs: List[dict] = []
         for index, car_part in enumerate(part_list):
             part_request_payload = {
                 **part_req,
@@ -348,9 +366,12 @@ def insert(part_request: PartRequest, user_token: str = None):
                 "createdAt": _now()
             }
             del part_request_payload["partList"]
-            part_request_id = partRequestRepository.insert(
-                part_request_payload).inserted_id
-            inserted_ids.append(part_request_id)
+            docs.append(part_request_payload)
+        # Ordered batch: the pre-generated ids are the inserted ids, so rollback deletes them all.
+        inserted_ids.extend(request_ids)
+        partRequestRepository.insert_many(docs)
+        chatRepository.insert_missing_for_requests(
+            [(str(request_id), part_request.creatorGroup) for request_id in request_ids])
         committed = True
 
         found_part_requests = list(partRequestRepository.find(
@@ -358,16 +379,6 @@ def insert(part_request: PartRequest, user_token: str = None):
 
         found_part_requests = [__format_part_request(
             part_request) for part_request in found_part_requests]
-
-        if part_request.commissioner_group != None and user_token:
-            for part_part_request in found_part_requests:
-                __build_and_send_commissioner_notifications(
-                    users_from_groups=users_from_groups,
-                    part_request_data=part_part_request,
-                    creator_group_id=part_request.creatorGroup,
-                    creator_name=part_request.group_info.name,
-                    user_token=user_token
-                )
 
         from app.services import notification_fanout
 
@@ -413,9 +424,6 @@ def __find_commissioner_group_connections(creator_group_id: str, commissioner_gr
             if not unique_group_ids:
                 return _empty_commissioner_connections()
 
-            users_from_groups = groupService.find_users_by_groups_ids_v2(
-                unique_group_ids)
-
             nearby_groups = list(groupRepository.find_within_radius(
                 group_ids=unique_group_ids,
                 center_location=creator_group.location.dict(),
@@ -429,51 +437,12 @@ def __find_commissioner_group_connections(creator_group_id: str, commissioner_gr
 
             return {
                 "commissioner_groups_from_lists": commissioner_groups_from_lists,
-                "users_from_groups": users_from_groups
             }
         else:
             return _empty_commissioner_connections()
 
     except HTTPException as e:
         raise e
-
-
-def build_and_send_notification(
-    user_id: str,
-    group_id: str,
-    created_part_request_id: str,
-    part_name: str,
-    store_name: str,
-    user_token: str
-) -> None:
-    try:
-        # Handle different user_id formats
-        if isinstance(user_id, dict):
-            owner_id = user_id.get("_id") or user_id.get(
-                "uid") or user_id.get("id")
-        else:
-            owner_id = user_id
-
-        if not owner_id:
-            print(f"⚠️ Warning: Invalid user_id format: {user_id}")
-            return
-
-        notification = create_part_request_notification(
-            store_name=store_name,
-            part_name=part_name,
-            owner=owner_id,
-            owner_group=group_id,
-            navigate_to_url=seller_offer_creator_path(created_part_request_id),
-            meta_data={"requestId": created_part_request_id}
-        )
-
-        send_notification(notification, user_token)
-
-    except Exception as error:
-        print(f"❌ Critical error in notification system: {error}")
-        print(
-            f"📧 Failed notification - User: {user_id}, Part: {part_name}, Store: {store_name}")
-        # Log the error but don't re-raise to avoid breaking part request creation
 
 
 def __dedupe_group_ids(group_ids: List[str]) -> List[str]:
@@ -492,11 +461,12 @@ def __resolve_subscribed_and_non_compatible(
     candidate_seller_ids: List[str],
     vehicle_maker: Optional[str],
     car_part: Any,
+    configs: Optional[Dict[str, dict]] = None,
 ) -> tuple[List[str], List[Dict[str, str]]]:
     candidates = __dedupe_group_ids(candidate_seller_ids)
 
     armadora_eval = ArmadoraCompatibilityService.evaluate_bulk(
-        candidates, vehicle_maker
+        candidates, vehicle_maker, configs=configs
     )
     armadora_excluded = {
         item["group_id"]: item["reason"]
@@ -505,7 +475,7 @@ def __resolve_subscribed_and_non_compatible(
     }
 
     sistemas_eval = SistemasCompatibilityService.evaluate_bulk_for_car_part(
-        armadora_eval.get("compatible", []), car_part
+        armadora_eval.get("compatible", []), car_part, configs=configs
     )
     sistemas_excluded = {
         item["group_id"]: item["reason"]
@@ -2098,52 +2068,6 @@ def join_seller_to_part_request(parent_request_id: str | None, new_seller_group_
             except Exception as release_error:
                 print(f"Seller reach: failed to release slot {request_id} ({day}): {release_error}")
         raise
-
-
-def __build_and_send_commissioner_notifications(
-    users_from_groups: List[str],
-    part_request_data: Dict[str, Any],
-    creator_group_id: str,
-    creator_name: str,
-    user_token: str
-):
-    """
-    Build and send notifications to commissioner group users
-
-    Args:
-        users_from_groups: List of user IDs from nearby commissioner groups
-        part_request_data: The part request data
-        creator_group_id: The ID of the group that created the request
-        creator_name: The name of the creator group
-        user_token: Firebase user ID token for authentication
-    """
-    if not users_from_groups:
-        print("ℹ️ No commissioner users found for notifications")
-        return
-
-    notification_errors = []
-
-    for user in users_from_groups:
-        try:
-            for user_uid in user["users"]:
-                build_and_send_notification(
-                    user_id=user_uid,
-                    group_id=user.get("_id"),
-                    created_part_request_id=part_request_data["_id"],
-                    part_name=part_request_data["part"]["tipoParteDescripcion"],
-                    store_name=creator_name,
-                    user_token=user_token
-                )
-        except Exception as error:
-            notification_errors.append(f"group {user}: {error}")
-
-    if notification_errors:
-        print(f"⚠️ Some commissioner notifications failed:")
-        for error in notification_errors:
-            print(f"   - {error}")
-    else:
-        print(
-            f"✅ All commissioner notifications sent successfully ({len(users_from_groups)} users)")
 
 
 TURN_DAYS_WINDOW = 60

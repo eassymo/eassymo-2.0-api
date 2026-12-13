@@ -71,7 +71,7 @@ def _request(n_parts=1, sellers=None, followers=None, plan=None, commissioner_gr
     )
 
 
-def _all_compatible(candidates, *_):
+def _all_compatible(candidates, *_, **__):
     return {"compatible": list(candidates), "excluded": []}
 
 
@@ -85,13 +85,12 @@ class World:
         self.insert_fails_at = insert_fails_at
         self.inserted = []
         self.deleted = []
-        self.insert_mock = MagicMock(side_effect=self._insert)
+        self.insert_mock = MagicMock(side_effect=self._insert_many)
 
-    def _insert(self, doc):
-        if self.insert_fails_at is not None and len(self.inserted) == self.insert_fails_at:
+    def _insert_many(self, docs):
+        if self.insert_fails_at is not None:
             raise RuntimeError("mongo down")
-        self.inserted.append(doc)
-        return SimpleNamespace(inserted_id=doc["_id"])
+        self.inserted.extend(docs)
 
     def _find(self, flt, projection):
         ids = flt["_id"]["$in"]
@@ -113,10 +112,12 @@ class World:
         p(patch.object(prs, "expand_subscribed_sellers_with_accepted_comisionados", side_effect=lambda s, c=None: list(s)))
         p(patch.object(prs.ArmadoraCompatibilityService, "evaluate_bulk", side_effect=_all_compatible))
         p(patch.object(prs.SistemasCompatibilityService, "evaluate_bulk_for_car_part", side_effect=_all_compatible))
-        p(patch.object(prs.partRequestRepository, "insert", self.insert_mock))
+        p(patch.object(prs.partRequestRepository, "insert_many", self.insert_mock))
         p(patch.object(prs.partRequestRepository, "find", side_effect=self._find))
         p(patch.object(prs.partRequestRepository, "delete_by_ids", side_effect=lambda ids: self.deleted.extend(ids)))
         p(patch("app.services.notification_fanout.fanout_part_request_created"))
+        p(patch.object(prs.chatRepository, "insert_missing_for_requests", return_value=0))
+        p(patch.object(prs.chatRepository, "delete_by_request_ids"))
         p(patch.object(prs, "_now", return_value=NOW))
         if self.include_followers is not None:
             p(patch.object(prs.GroupConfigService, "include_followers", return_value=self.include_followers))
@@ -171,15 +172,13 @@ def test_insert_refusal_on_later_part_releases_earlier_slot():
 
 def test_insert_releases_slot_when_insert_fails():
     repo = FakeReachRepo(wide_used=0)
-    with World(repo, insert_fails_at=1) as w, pytest.raises(HTTPException) as exc:
+    with World(repo, insert_fails_at=0) as w, pytest.raises(HTTPException) as exc:
         prs.insert(_request(n_parts=2))
     assert exc.value.status_code == 500
-    part0_id = str(w.inserted[0]["_id"])
-    assert part0_id in repo.released
-    assert len(repo.released) == 2  # part 1 reserved before any insert, too
+    assert len(repo.released) == 2  # both parts reserved before the insert
     assert repo.ids == []
-    assert w.deleted == [w.inserted[0]["_id"]]  # no part left stamped without its slot
-    assert ("wide_released", part0_id) in repo.events
+    assert len(w.deleted) == 2  # every pre-generated id is deleted; ids never inserted are harmless
+    assert all(("wide_released", str(i)) in repo.events for i in w.deleted)
 
 
 def test_preview_counts_commissioner_expansion():
@@ -244,6 +243,9 @@ def test_insert_ignores_a_malformed_unrelated_config_section():
     class Collection:
         def find_one(self, flt, projection=None):
             return {"_id": "x", "group_id": "buyer-g", "armadoras": "garbage", "sistemas": [1, 2]}
+
+        def find(self, flt, projection=None):
+            return iter([{"_id": "y", "group_id": "s0", "armadoras": "garbage", "sistemas": [1, 2]}])
 
     with World(FakeReachRepo(), include_followers=None) as w, patch.object(config_repo, "db", Collection()):
         prs.insert(_request(sellers=_sellers(45), followers=["gF"]))

@@ -169,6 +169,7 @@ def evaluate_group(
 def evaluate_bulk(
     group_ids: List[str],
     part_categories: List[Dict[str, Any]],
+    configs: Optional[Dict[str, dict]] = None,
 ) -> Dict[str, Any]:
     requirements = _normalize_requirements(part_categories)
 
@@ -184,7 +185,8 @@ def evaluate_bulk(
     if not requirements:
         return {"compatible": unique_ids, "excluded": []}
 
-    configs = groupConfigRepository.find_by_group_ids(unique_ids)
+    if configs is None:
+        configs = groupConfigRepository.find_by_group_ids(unique_ids)
     compatible: List[str] = []
     excluded: List[Dict[str, Any]] = []
 
@@ -221,6 +223,7 @@ def filter_compatible_group_ids_for_part(
 def evaluate_bulk_for_car_part(
     group_ids: List[str],
     car_part: Any,
+    configs: Optional[Dict[str, dict]] = None,
 ) -> Dict[str, Any]:
     category_payload = _part_to_category_payload(car_part)
     if category_payload is None:
@@ -233,4 +236,4 @@ def evaluate_bulk_for_car_part(
             seen.add(normalized_id)
             unique_ids.append(normalized_id)
         return {"compatible": unique_ids, "excluded": []}
-    return evaluate_bulk(group_ids, [category_payload])
+    return evaluate_bulk(group_ids, [category_payload], configs)

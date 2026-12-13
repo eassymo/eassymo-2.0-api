@@ -58,6 +58,20 @@ def find_subscriptions_by_uid(uid: str) -> List[Dict[str, Any]]:
     return [doc for doc in cursor if doc.get("token")]
 
 
+def find_subscriptions_by_uids(uids: List[str]) -> Dict[str, List[Dict[str, Any]]]:
+    """Devices of many users in one query, grouped by uid."""
+    if not uids:
+        return {}
+    cursor = db[COLLECTION].find(
+        {"uid": {"$in": list(uids)}}, {"_id": 0, "uid": 1, "token": 1, "userAgent": 1, "lastSeenAt": 1}
+    )
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for doc in cursor:
+        if doc.get("token"):
+            grouped.setdefault(doc["uid"], []).append(doc)
+    return grouped
+
+
 def delete_tokens(tokens: List[str]) -> int:
     if not tokens:
         return 0

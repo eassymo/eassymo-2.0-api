@@ -7,7 +7,7 @@ caller's Mongo transaction — see ADR-001.
 from __future__ import annotations
 
 import logging
-from typing import Any, Dict, Iterable, Literal
+from typing import Any, Dict, Iterable, List, Literal, Tuple
 from uuid import uuid4
 
 from app.utils.firebase_admin import get_database_reference
@@ -65,6 +65,29 @@ def publish_inbox_event(uid: str, payload: Dict[str, Any]) -> str | None:
     if not _safe_publish(f"publish_inbox_event uid={safe_uid}", _write):
         return None
     return event_id
+
+
+def publish_inbox_events(events: List[Tuple[str, Dict[str, Any]]]) -> bool:
+    """Signal many inbox items in one RTDB multi-path update. Unsafe uids are skipped; False on failure."""
+    updates: Dict[str, Dict[str, Any]] = {}
+    for uid, payload in events:
+        safe_uid = _safe_segment("publish_inbox_events uid", uid or "")
+        if not safe_uid:
+            continue
+        event_id = _new_event_id()
+        updates[f"events/inbox/{safe_uid}/{event_id}"] = {
+            **payload,
+            "eventId": event_id,
+            "eventType": payload.get("eventType", "notification.created"),
+            "at": _server_timestamp(),
+        }
+    if not updates:
+        return True
+
+    def _write():
+        get_database_reference("/").update(updates)
+
+    return _safe_publish(f"publish_inbox_events n={len(updates)}", _write)
 
 
 CHAT_UNREAD_SIGNAL_KEY = "chat-unread"

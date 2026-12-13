@@ -33,8 +33,9 @@ def sent():
         return out
 
     with patch.object(NotificationService.notificationRepository, "insert_many", side_effect=insert_many), \
-         patch.object(NotificationService.realtime_bus, "publish_inbox_event"), \
-         patch.object(NotificationService.push_service, "send_push_from_notification"), \
+         patch.object(NotificationService.realtime_bus, "publish_inbox_events"), \
+         patch.object(NotificationService.notificationRepository, "mark_delivered"), \
+         patch.object(NotificationService.push_service, "send_push_batch"), \
          patch.object(fanout, "_users_by_group_ids", side_effect=lambda ids: [g for g in SELLER_USERS if g["_id"] in ids]):
         yield stored
 

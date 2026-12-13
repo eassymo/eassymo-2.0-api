@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from app.factories.NotificationsCreator import (
     BUYER_CANCEL_REASON_STORE_TEXT,
+    create_callcenter_batch_notification,
     create_callcenter_connected_group_selected_notification,
     create_callcenter_offer_approval_approved_notification,
     create_delivery_notification,
@@ -22,6 +23,7 @@ from app.factories.NotificationsCreator import (
     create_order_received_notification,
     create_order_ready_to_be_sent_notification,
     create_order_sent_notification,
+    create_part_request_batch_notification,
     create_part_request_invite_notification,
     create_part_request_notification,
     create_part_request_reminder_notification,
@@ -57,6 +59,14 @@ def persist_notification_dict(notification: Optional[Dict[str, Any]]) -> None:
 def _group_name(group_id: str) -> str:
     doc = groupRepository.find_by_id(group_id)
     return (doc or {}).get("name") or ""
+
+
+def _request_id(part_request: Dict[str, Any]) -> str:
+    return str(part_request.get("_id") or part_request.get("id") or "")
+
+
+def _requested_part_name(part_request: Dict[str, Any]) -> str:
+    return (part_request.get("part") or {}).get("tipoParteDescripcion") or ""
 
 
 def _vehicle(part_request: Dict[str, Any]) -> str:
@@ -118,30 +128,32 @@ def fanout_part_request_created(
     users_from_groups = _users_by_group_ids(recipient_group_ids)
     notifications: List[Notification] = []
 
+    # Each part reaches only its own recipients (a capped part has fewer sellers than its siblings), and
+    # each seller user gets one notice per group listing the parts that reached it, in part order.
+    parts_by_group: Dict[str, List[Dict[str, Any]]] = {}
     for part_request in part_requests:
-        part_request_id = str(part_request.get("_id") or part_request.get("id") or "")
-        part_name = (part_request.get("part") or {}).get("tipoParteDescripcion") or ""
-        navigate_to_url = seller_offer_creator_path(part_request_id)
-        meta_data = {"requestId": part_request_id}
-        # Each part reaches only its own recipients (a capped part has fewer sellers than its siblings).
-        part_recipients = _part_recipients(part_request)
+        for group_id in sorted(_part_recipients(part_request)):
+            parts_by_group.setdefault(group_id, []).append(part_request)
 
-        for group_found in users_from_groups:
-            group_id = str(group_found.get("_id") or "")
-            if group_id not in part_recipients:
-                continue
-            for user_id in group_found.get("users") or []:
-                notifications.append(
-                    create_part_request_notification(
-                        store_name=creator_group_name,
-                        part_name=part_name,
-                        vehicle=_vehicle(part_request),
-                        owner=str(user_id),
-                        owner_group=group_id,
-                        navigate_to_url=navigate_to_url,
-                        meta_data=meta_data,
-                    )
+    for group_found in users_from_groups:
+        group_id = str(group_found.get("_id") or "")
+        group_parts = parts_by_group.get(group_id)
+        if not group_parts:
+            continue
+        request_ids = [_request_id(pr) for pr in group_parts]
+        meta_data = {"requestId": request_ids[0], "requestIds": request_ids}
+        for user_id in group_found.get("users") or []:
+            notifications.append(
+                create_part_request_batch_notification(
+                    store_name=creator_group_name,
+                    part_names=[_requested_part_name(pr) for pr in group_parts],
+                    vehicle=_vehicle(group_parts[0]),
+                    owner=str(user_id),
+                    owner_group=group_id,
+                    navigate_to_url=seller_offer_creator_path(request_ids[0]),
+                    meta_data=dict(meta_data),
                 )
+            )
 
     follower_ids = list(subscribed_followers or [])
     seller_ids = list(subscribed_sellers or [])
@@ -152,27 +164,38 @@ def fanout_part_request_created(
     )
 
     callcenter_users = callCenterService.get_users_of_callcenters_from_group_ids(callcenter_group_ids)
-    group_names = {str(gid): _group_name(str(gid)) for gid in callcenter_group_ids}
 
+    # One notice per (call-center user, call-center group) listing the parts that group received.
+    cc_parts: Dict[tuple, List[Dict[str, Any]]] = {}
     for part_request in part_requests:
         part_groups = _callcenter_groups_for_part(part_request, seller_ids, follower_ids, commissioner_group)
         for cc_user in callcenter_users:
             cc_group_id = str(cc_user.get("group_id") or "")
             if cc_group_id not in part_groups:
                 continue
-            invited_group_name = group_names.get(cc_group_id, "")
-            if not invited_group_name:
-                continue
-            notifications.append(
-                create_callcenter_connected_group_selected_notification(
-                    invited_group_name=invited_group_name,
-                    vehicle=_vehicle(part_request),
-                    owner=str(cc_user.get("user_id") or ""),
-                    owner_group=str(cc_user.get("callcenter_id") or ""),
-                    navigate_to_url="/callcenter-selection",
-                    meta_data={"partRequest": part_request},
-                )
+            key = (str(cc_user.get("user_id") or ""), str(cc_user.get("callcenter_id") or ""), cc_group_id)
+            bucket = cc_parts.setdefault(key, [])
+            if part_request not in bucket:
+                bucket.append(part_request)
+
+    needed_group_ids = sorted({key[2] for key in cc_parts})
+    group_names = groupRepository.find_names_by_ids(needed_group_ids) if needed_group_ids else {}
+
+    for (cc_user_id, cc_id, cc_group_id), group_parts in cc_parts.items():
+        invited_group_name = group_names.get(cc_group_id, "")
+        if not invited_group_name:
+            continue
+        notifications.append(
+            create_callcenter_batch_notification(
+                invited_group_name=invited_group_name,
+                part_names=[_requested_part_name(pr) for pr in group_parts],
+                vehicle=_vehicle(group_parts[0]),
+                owner=cc_user_id,
+                owner_group=cc_id,
+                navigate_to_url="/callcenter-selection",
+                meta_data={"partRequest": group_parts[0], "requestIds": [_request_id(pr) for pr in group_parts]},
             )
+        )
 
     if notifications:
         send_notifications_batch(notifications)

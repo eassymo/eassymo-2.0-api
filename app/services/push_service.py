@@ -161,11 +161,12 @@ def send_push_to_uid(
     return sum(1 for entry in report if entry["status"] == "sent")
 
 
-def send_push_from_notification(notification: Dict[str, Any]) -> int:
+def _notification_push_content(notification: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """What a notification pushes: owner, title, body and data. None when it has no owner."""
     owner = notification.get("owner")
     message = notification.get("message") or "Tienes una nueva notificación"
     if not owner:
-        return 0
+        return None
 
     notification_type = notification.get("type")
     if hasattr(notification_type, "value"):
@@ -178,10 +179,62 @@ def send_push_from_notification(notification: Dict[str, Any]) -> int:
         "ownerGroup": notification.get("ownerGroup") or "",
         "owner": str(owner),
     }
+    return {
+        "owner": str(owner),
+        "title": str(notification.get("title") or "Eassymo"),
+        "body": str(notification.get("body") or message),
+        "data": data,
+    }
 
-    return send_push_to_uid(
-        str(owner),
-        title=str(notification.get("title") or "Eassymo"),
-        body=str(notification.get("body") or message),
-        data=data,
-    )
+
+def send_push_from_notification(notification: Dict[str, Any]) -> int:
+    content = _notification_push_content(notification)
+    if not content:
+        return 0
+    return send_push_to_uid(content["owner"], title=content["title"], body=content["body"], data=content["data"])
+
+
+_FCM_BATCH_SIZE = 500
+
+
+def send_push_batch(notifications: List[Dict[str, Any]]) -> Dict[str, int]:
+    """Pushes many notifications with one subscription lookup and FCM `send_each` calls of up to 500 messages.
+
+    Returns {"sent", "removed", "failed"}. A `send_each` error propagates so the caller can retry the batch.
+    """
+    contents = [c for c in (_notification_push_content(n) for n in notifications) if c]
+    result = {"sent": 0, "removed": 0, "failed": 0}
+    if not contents:
+        return result
+
+    owners = list({c["owner"] for c in contents})
+    subscriptions = pushSubscriptionRepository.find_subscriptions_by_uids(owners)
+
+    messages: List[messaging.Message] = []
+    for content in contents:
+        payload_data = _stringify_data(content["data"])
+        for subscription in subscriptions.get(content["owner"], []):
+            messages.append(_build_message(subscription["token"], content["title"], content["body"], payload_data))
+    if not messages:
+        return result
+
+    dry_run = not delivery_enabled()
+    dead_tokens: List[str] = []
+    for start in range(0, len(messages), _FCM_BATCH_SIZE):
+        chunk = messages[start:start + _FCM_BATCH_SIZE]
+        batch = messaging.send_each(chunk, dry_run=dry_run)
+        for message, response in zip(chunk, batch.responses):
+            if response.success:
+                result["sent"] += 1
+            elif response.exception is not None and _is_dead_token(response.exception):
+                result["removed"] += 1
+                dead_tokens.append(message.token)
+            else:
+                result["failed"] += 1
+                logger.warning("push batch device failed: %s", response.exception)
+
+    if dead_tokens and not dry_run:
+        pushSubscriptionRepository.delete_tokens(dead_tokens)
+
+    logger.info("push batch%s: %s", " (dry run)" if dry_run else "", result)
+    return result

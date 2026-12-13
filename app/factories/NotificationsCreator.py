@@ -64,6 +64,16 @@ def _pieces(count: Optional[int]) -> str:
     return f"{count} pieza" if count == 1 else f"{count} piezas"
 
 
+def part_list_text(part_names: List[str]) -> str:
+    """'A', 'A y B', 'A, B y C'; past three parts it keeps three and counts the rest ('A, B, C y 2 más')."""
+    names = [sentence_case(n) for n in part_names if n]
+    if len(names) > 3:
+        return f"{', '.join(names[:3])} y {len(names) - 3} más"
+    if len(names) <= 1:
+        return "".join(names)
+    return f"{', '.join(names[:-1])} y {names[-1]}"
+
+
 # ── Builders ─────────────────────────────────────────────────────────────────
 # Title = who did what in the reader's words (also the push title); body = the part and the datum
 # that changed. Builders that need data the old call sites did not pass take it as keyword arguments
@@ -86,6 +96,30 @@ def create_part_request_notification(
         body=sentence_case(part_name),
         side="sell", vehicle=vehicle,
         owner=owner, owner_group=owner_group, visible_roles=visible_roles,
+        navigate_to_url=navigate_to_url, meta_data=meta_data,
+    )
+
+
+def create_part_request_batch_notification(
+    store_name: str,
+    part_names: List[str],
+    owner: str,
+    owner_group: str,
+    navigate_to_url: str,
+    meta_data: Dict[str, Any],
+    *,
+    vehicle: str = "",
+) -> Notification:
+    """One notice for every part of a send that reached this seller."""
+    if len(part_names) == 1:
+        return create_part_request_notification(
+            store_name, part_names[0], owner, owner_group, navigate_to_url, meta_data, vehicle=vehicle)
+    return structured_notification(
+        type=NotificationType.PART_REQUEST_CREATED,
+        title=f"{display_name(store_name)} busca {len(part_names)} piezas",
+        body=part_list_text(part_names),
+        side="sell", vehicle=vehicle,
+        owner=owner, owner_group=owner_group, visible_roles=None,
         navigate_to_url=navigate_to_url, meta_data=meta_data,
     )
 
@@ -460,6 +494,32 @@ def create_callcenter_connected_group_selected_notification(
         body=f"{_join(sentence_case(part_description), vehicle)}. Cotiza por ellos.",
         side="sell", vehicle=vehicle,
         owner=owner, owner_group=owner_group, visible_roles=visible_roles,
+        navigate_to_url=navigate_to_url, meta_data=meta_data,
+    )
+
+
+def create_callcenter_batch_notification(
+    invited_group_name: str,
+    part_names: List[str],
+    owner: str,
+    owner_group: str,
+    navigate_to_url: str,
+    meta_data: Dict[str, Any],
+    *,
+    vehicle: str = "",
+) -> Notification:
+    """One notice for every part of a send that a call-center group received."""
+    if len(part_names) == 1:
+        meta = {**meta_data}
+        meta.setdefault("partRequest", {"part": {"tipoParteDescripcion": part_names[0]}})
+        return create_callcenter_connected_group_selected_notification(
+            invited_group_name, owner, owner_group, navigate_to_url, meta, vehicle=vehicle)
+    return structured_notification(
+        type=NotificationType.CALLCENTER_CONNECTED_GROUP_SELECTED_FOR_REQUEST,
+        title=f"{display_name(invited_group_name)} recibió {len(part_names)} piezas",
+        body=f"{_join(part_list_text(part_names), vehicle)}. Cotiza por ellos.",
+        side="sell", vehicle=vehicle,
+        owner=owner, owner_group=owner_group, visible_roles=None,
         navigate_to_url=navigate_to_url, meta_data=meta_data,
     )
 

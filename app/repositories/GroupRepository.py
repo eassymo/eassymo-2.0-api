@@ -41,6 +41,14 @@ def find_many_by_string_ids(
     return database.db["groups"].find({"_id": {"$in": oids}}, projection or {})
 
 
+def find_names_by_ids(group_ids: List[str]) -> Dict[str, str]:
+    """{group id: name} for the given ids in one query."""
+    return {
+        str(doc["_id"]): doc.get("name") or ""
+        for doc in find_many_by_string_ids(group_ids, {"name": 1})
+    }
+
+
 def find_within_radius(group_ids: List[str], center_location: Dict[str, Any], radius_meters: int = 500):
     """Find groups within a specific radius of a center location"""
     object_ids = [ObjectId(group_id) for group_id in group_ids]
