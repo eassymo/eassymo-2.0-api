@@ -218,6 +218,11 @@ def _publish_message_event(chat: Chat, chat_id: ObjectId, message: Message) -> N
 
 def insert(chat: Chat):
     try:
+        if chat.requestId:
+            # The server creates the chat with the request; an old client posting again gets that chat.
+            existing = list(chatRepository.find({"requestId": chat.requestId}))
+            if existing:
+                return Chat(**existing[0]).toJson()
         chat_json = chat.toJson()
         chat_json.pop("_id")
         inserted_chat = chatRepository.insert(chat_json)

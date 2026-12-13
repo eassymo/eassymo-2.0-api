@@ -116,6 +116,8 @@ class World:
         p(patch.object(prs.partRequestRepository, "find", side_effect=self._find))
         p(patch.object(prs.partRequestRepository, "delete_by_ids", side_effect=lambda ids: self.deleted.extend(ids)))
         p(patch("app.services.notification_fanout.fanout_part_request_created"))
+        p(patch.object(prs.chatRepository, "insert_missing_for_requests", return_value=0))
+        p(patch.object(prs.chatRepository, "delete_by_request_ids"))
         p(patch.object(prs, "_now", return_value=NOW))
         if self.include_followers is not None:
             p(patch.object(prs.GroupConfigService, "include_followers", return_value=self.include_followers))

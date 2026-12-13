@@ -54,6 +54,8 @@ class Budget:
                        side_effect=lambda flt, proj: [d for d in self.inserted if d["_id"] in flt["_id"]["$in"]]))
         p(patch.object(prs.partRequestRepository, "delete_by_ids"))
         p(patch("app.services.notification_fanout.fanout_part_request_created", self.fanout))
+        p(patch.object(prs.chatRepository, "insert_missing_for_requests", return_value=0))
+        p(patch.object(prs.chatRepository, "delete_by_request_ids"))
         p(patch("app.utils.notifications.send_notification", self.send_notification))
         p(patch("app.services.NotificationService.create", self.notification_create))
         p(patch.object(prs, "_now", return_value=NOW))

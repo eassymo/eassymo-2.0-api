@@ -17,6 +17,7 @@ from app.services import authz
 from app.services.PartRemovalService import REASON as PART_REMOVED_REASON
 from app.utils.datetime_utils import serialize_datetime
 from app.repositories import RequestStatusByGroupRepository as requestStatusByGroupRepository
+from app.repositories import ChatRepository as chatRepository
 from app.repositories import GroupConfigRepository as groupConfigRepository
 from app.repositories import ListsRepository as listRepository
 from app.repositories import CommissionerInviteRepository as commissionerInviteRepository
@@ -264,6 +265,10 @@ def _roll_back_insert(creator_group: str, reserved: List[tuple], inserted_ids: L
         partRequestRepository.delete_by_ids(inserted_ids)
     except Exception as error:
         print(f"Seller reach: failed to roll back part requests {inserted_ids}: {error}")
+    try:
+        chatRepository.delete_by_request_ids([str(request_id) for request_id in inserted_ids])
+    except Exception as error:
+        print(f"Seller reach: failed to roll back chats {inserted_ids}: {error}")
     for day, request_id in reserved:
         try:
             sellerReachService.release(creator_group, day, request_id)
@@ -365,6 +370,8 @@ def insert(part_request: PartRequest, user_token: str = None):
         # Ordered batch: the pre-generated ids are the inserted ids, so rollback deletes them all.
         inserted_ids.extend(request_ids)
         partRequestRepository.insert_many(docs)
+        chatRepository.insert_missing_for_requests(
+            [(str(request_id), part_request.creatorGroup) for request_id in request_ids])
         committed = True
 
         found_part_requests = list(partRequestRepository.find(

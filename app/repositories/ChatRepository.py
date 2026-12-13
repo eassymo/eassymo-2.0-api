@@ -1,9 +1,33 @@
 from app.config import database
 from bson import ObjectId
+from typing import List, Tuple
 
 
 def insert(chat_payload):
     return database.db["Chats"].insert_one(chat_payload)
+
+def insert_missing_for_requests(requests: List[Tuple[str, str]]) -> int:
+    """Create an empty chat for each (request_id, group_id) that has none: one read, one insert_many."""
+    if not requests:
+        return 0
+    ids = [request_id for request_id, _ in requests]
+    existing = {doc["requestId"] for doc in database.db["Chats"].find(
+        {"requestId": {"$in": ids}}, {"requestId": 1})}
+    docs = [
+        {"requestId": request_id, "messages": [], "groupId": group_id}
+        for request_id, group_id in requests
+        if request_id not in existing
+    ]
+    if docs:
+        database.db["Chats"].insert_many(docs, ordered=True)
+    return len(docs)
+
+
+def delete_by_request_ids(ids: List[str]) -> None:
+    """Roll back chats made for a batch that failed before anyone was notified."""
+    if ids:
+        database.db["Chats"].delete_many({"requestId": {"$in": list(ids)}})
+
 
 def find(filters):
     return database.db["Chats"].find(filters)
