@@ -141,3 +141,29 @@ def test_signal_chat_unread_skips_without_valid_uids():
     with patch("app.services.realtime_bus.get_database_reference") as get_ref:
         assert realtime_bus.signal_chat_unread(["", "a.b"]) is False
         get_ref.assert_not_called()
+
+
+def test_publish_inbox_events_one_update():
+    with patch("app.services.realtime_bus.get_database_reference") as get_ref:
+        root = MagicMock()
+        get_ref.return_value = root
+
+        ok = realtime_bus.publish_inbox_events([
+            ("u1", {"notificationId": "n1"}),
+            ("bad/uid", {"notificationId": "n2"}),
+            ("u2", {"notificationId": "n3", "eventType": "x"}),
+        ])
+
+        assert ok is True
+        get_ref.assert_called_once_with("/")
+        root.update.assert_called_once()
+        updates = root.update.call_args[0][0]
+        assert len(updates) == 2
+        assert all(key.startswith("events/inbox/") for key in updates)
+        assert {v["notificationId"] for v in updates.values()} == {"n1", "n3"}
+
+
+def test_publish_inbox_events_returns_false_on_failure():
+    with patch("app.services.realtime_bus.get_database_reference") as get_ref:
+        get_ref.return_value.update.side_effect = RuntimeError("down")
+        assert realtime_bus.publish_inbox_events([("u1", {})]) is False
