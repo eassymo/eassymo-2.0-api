@@ -105,6 +105,18 @@ def find_by_group(
         return error_json_response(e)
 
 
+@offerRouter.get("/withdrawn", description="The store's withdrawn offers on one part, newest first", tags=["Offers"])
+def list_withdrawn_offers(part_request_id: str = Query(..., title="part_request_id"),
+                          group_id: str = Depends(authz.require_grant(grant_keys.OFFERS_EDIT))):
+    try:
+        from app.services import OfferWithdrawalService
+
+        response = OfferWithdrawalService.list_withdrawn(part_request_id, group_id)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
+    except Exception as e:
+        return error_json_response(e)
+
+
 @offerRouter.post("/{offer_id}/withdraw", description="The store takes back one of its offers (archived, never deleted)",
                   tags=["Offers"])
 def withdraw_offer(request: Request, offer_id: str, group_id: str = Depends(authz.require_grant(grant_keys.OFFERS_EDIT))):

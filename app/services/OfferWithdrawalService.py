@@ -4,9 +4,10 @@ The offer moves whole from Offers to OffersArchive with who, when and its previo
 stops seeing it and nothing is lost. Only a draft (never sent) can come back, which is what Deshacer does.
 """
 from datetime import datetime, timezone
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 from bson import ObjectId
+from app.utils.datetime_utils import serialize_datetime
 from fastapi import HTTPException
 
 from app.repositories import OfferArchiveRepository as offerArchiveRepository
@@ -97,3 +98,37 @@ def restore(offer_id: str, uid: str, group_id: str) -> Dict[str, Any]:
     offerRepository.insert_with_id(doc)
     offerArchiveRepository.delete(offer_id)
     return Offer(**doc).toJson()
+
+
+def _utc_text(value: Any) -> Any:
+    """Mongo returns naive UTC datetimes; send them with «Z» so the client never reads them as local time."""
+    return serialize_datetime(value) if isinstance(value, datetime) else value
+
+
+def list_withdrawn(part_request_id: str, group_id: str) -> List[Dict[str, Any]]:
+    """The store's own withdrawn offers on one part, newest withdrawal first."""
+    if not ObjectId.is_valid(part_request_id) or not group_id:
+        return []
+    # Only offers the buyer received: a deleted draft was never seen, so it is not «Retirada».
+    docs = [d for d in offerArchiveRepository.find_by_part_request_and_group(part_request_id, group_id)
+            if str(d.get("group_id") or "") == group_id
+            and (d.get("withdrawal") or {}).get("previous_status") != OfferStatus.pending_changes.value]
+    epoch = datetime.min.replace(tzinfo=timezone.utc)
+
+    def withdrawn_at(doc: Dict[str, Any]) -> datetime:
+        at = (doc.get("withdrawal") or {}).get("at")
+        if not isinstance(at, datetime):
+            return epoch
+        return at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+
+    docs.sort(key=withdrawn_at, reverse=True)
+    return [{
+        "_id": str(d["_id"]),
+        "brand": d.get("brand"),
+        "price": d.get("price"),
+        "code": d.get("code"),
+        "guarantee": d.get("guarantee"),
+        "to_be_delivered_time": _utc_text(d.get("to_be_delivered_time")),
+        "withdrawn_at": _utc_text((d.get("withdrawal") or {}).get("at")),
+        "previous_status": (d.get("withdrawal") or {}).get("previous_status"),
+    } for d in docs]
