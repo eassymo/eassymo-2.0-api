@@ -1,13 +1,13 @@
 """Read-only parity check: the rewritten read paths against their frozen pre-change copies on the database in .env.
 
-  .venv/bin/python -m scripts.check_perf_parity --offers --unread
+  .venv/bin/python -m scripts.check_perf_parity --offers --unread --dashboard
 
 Each flag runs one check over real data and prints every difference. Exits 1 when there is any, 0 otherwise.
 Nothing is written. Add a check by writing a `check_<name>() -> list[str]` and registering it in CHECKS.
 """
 import argparse
 import sys
-from typing import Callable, Dict, List
+from typing import Callable, Dict, List, Optional
 
 from app.config import database
 
@@ -85,9 +85,57 @@ def check_unread() -> List[str]:
     return differences
 
 
+def _dashboard_runs(group_id: str, role: str, since_days: List[Optional[str]]):
+    """Every service call the Inicio dashboard makes for one store and role, as (label, callable) pairs."""
+    from app.services import PartRequestService as svc
+    from app.services import dashboard_states
+
+    states = [None, *dashboard_states.states_for_role(int(role))]
+    for since in since_days:
+        for state in states:
+            for open_only in (False, True):
+                for page in (1, 2):
+                    label = f"group {group_id} role {role} state {state} open_only {open_only} page {page} since {since}"
+                    yield label, lambda s=state, o=open_only, p=page, w=since: svc.find_grouped(
+                        group_id, role, None, None, None, None, None, p, 10, s, o, w)
+        yield f"counts group {group_id} role {role} since {since}", lambda w=since: svc.count_grouped_states(group_id, role, w)
+
+
+def check_dashboard() -> List[str]:
+    """Inicio list, chip counts and the seller's unquoted list: new pipelines against the frozen ones, per store and role."""
+    from datetime import datetime, timedelta
+    from unittest.mock import patch
+
+    from app.services import PartRequestService as svc
+    from scripts.perf_parity_legacy import created_since_legacy, find_grouped_legacy, find_unquoted_legacy
+
+    now = datetime.now(svc._DASHBOARD_TZ).date()
+    # No window, the 30-day cap, and a week: the first two reach the requests whose createdAt is still text.
+    windows: List[Optional[str]] = [None, (now - timedelta(days=60)).isoformat(), (now - timedelta(days=7)).isoformat()]
+    repo = svc.partRequestRepository
+    differences = []
+    checked = 0
+    for group in database.db["groups"].find({}, {"_id": 1}):
+        gid = str(group["_id"])
+        runs = [(label, run) for role in ("1", "2") for label, run in _dashboard_runs(gid, role, windows)]
+        runs.append((f"unquoted group {gid}", lambda: svc.find_unquoted_for_seller(gid)))
+        for label, run in runs:
+            checked += 1
+            new = _outcome(run)
+            with patch.object(repo, "find_grouped", find_grouped_legacy), \
+                    patch.object(repo, "created_since", created_since_legacy), \
+                    patch.object(repo, "find_unquoted", find_unquoted_legacy):
+                old = _outcome(run)
+            if new != old:
+                differences.append(f"dashboard: {label} differs\n  legacy: {old}\n  new:    {new}")
+    print(f"dashboard: compared {checked} calls")
+    return differences
+
+
 CHECKS: Dict[str, Callable[[], List[str]]] = {
     "offers": check_offers,
     "unread": check_unread,
+    "dashboard": check_dashboard,
 }
 
 

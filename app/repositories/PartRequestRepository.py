@@ -121,8 +121,14 @@ _SORT_AT = {"$convert": {"input": "$createdAt", "to": "date", "onError": None, "
 
 
 def created_since(cutoff: datetime) -> dict:
-    """Match clause: createdAt (date or ISO text) at or after `cutoff`."""
-    return {"$expr": {"$gte": [_SORT_AT, cutoff]}}
+    """Match clause: createdAt (date or ISO text) at or after `cutoff`.
+
+    The first clause can use a createdAt index and lets every text date through; the `$expr` then decides exactly,
+    so the same documents match as with the `$expr` alone."""
+    return {"$and": [
+        {"$or": [{"createdAt": {"$gte": cutoff}}, {"createdAt": {"$type": "string"}}]},
+        {"$expr": {"$gte": [_SORT_AT, cutoff]}},
+    ]}
 
 
 def find_grouped(filters, skip: int = 0, limit: int = 10):
@@ -130,6 +136,16 @@ def find_grouped(filters, skip: int = 0, limit: int = 10):
         {
             "$match": filters
         },
+        # Some requests stored createdAt as ISO text: read both forms as a date so the order is true.
+        {"$addFields": {"_sortAt": _SORT_AT}},
+        {"$sort": {"_sortAt": -1, "_id": -1}},
+        {
+            "$skip": skip
+        },
+        {
+            "$limit": limit
+        },
+        # Joined after the page is cut: one lookup per returned row, not per matching request.
         {
             "$lookup": {
                 "from": "groups",
@@ -149,15 +165,6 @@ def find_grouped(filters, skip: int = 0, limit: int = 10):
                 "path": "$group_info",
                 "preserveNullAndEmptyArrays": True
             }
-        },
-        # Some requests stored createdAt as ISO text: read both forms as a date so the order is true.
-        {"$addFields": {"_sortAt": _SORT_AT}},
-        {"$sort": {"_sortAt": -1, "_id": -1}},
-        {
-            "$skip": skip
-        },
-        {
-            "$limit": limit
         },
         {"$project": {"_sortAt": 0}},
     ])

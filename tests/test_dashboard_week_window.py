@@ -12,23 +12,35 @@ CONVERT = {"$convert": {"input": "$createdAt", "to": "date", "onError": None, "o
 
 
 def _since_clause(filters):
-    return [c for c in filters["$and"] if "$expr" in c]
+    return [c for c in filters["$and"] if any("$expr" in part for part in c.get("$and", []))]
+
+
+def _window(cutoff):
+    """created_since's shape: an index-friendly first clause, then the exact date test."""
+    return {"$and": [
+        {"$or": [{"createdAt": {"$gte": cutoff}}, {"createdAt": {"$type": "string"}}]},
+        {"$expr": {"$gte": [CONVERT, cutoff]}},
+    ]}
+
+
+def _cutoff(clause):
+    return clause["$and"][1]["$expr"]["$gte"][1]
 
 
 def test_since_keeps_requests_from_that_mexico_day_on():
     clause = svc.since_match("2026-12-04", NOW)
-    assert clause == {"$expr": {"$gte": [CONVERT, datetime(2026, 12, 4, 6, 0, tzinfo=timezone.utc)]}}
+    assert clause == _window(datetime(2026, 12, 4, 6, 0, tzinfo=timezone.utc))
 
 
 def test_since_is_clamped_to_30_days():
     clause = svc.since_match("2026-09-01", NOW)
-    assert clause["$expr"]["$gte"][1] == datetime(2026, 11, 11, 6, 0, tzinfo=timezone.utc)
+    assert _cutoff(clause) == datetime(2026, 11, 11, 6, 0, tzinfo=timezone.utc)
 
 
 def test_since_uses_the_mexico_day_late_at_night():
     late = datetime(2026, 12, 10, 5, 30, tzinfo=timezone.utc)  # 23:30 on the 9th in Mexico
     clause = svc.since_match("2026-09-01", late)
-    assert clause["$expr"]["$gte"][1] == datetime(2026, 11, 10, 6, 0, tzinfo=timezone.utc)
+    assert _cutoff(clause) == datetime(2026, 11, 10, 6, 0, tzinfo=timezone.utc)
 
 
 def test_since_missing_adds_nothing():

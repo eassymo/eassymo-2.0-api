@@ -370,3 +370,73 @@ def _compute_legacy(uid: str, group_id: str) -> frozenset:
         else:
             granted.update(legacy_grants(role.get("value")) or [])
     return authz._assignable_keys(granted & active)
+
+
+# ---- Task 6: dashboard window and group join (PartRequestRepository, before the index-friendly rewrite) ----
+
+_SORT_AT_LEGACY = {"$convert": {"input": "$createdAt", "to": "date", "onError": None, "onNull": None}}
+
+
+def created_since_legacy(cutoff: datetime) -> dict:
+    """Match clause: createdAt (date or ISO text) at or after `cutoff`."""
+    return {"$expr": {"$gte": [_SORT_AT_LEGACY, cutoff]}}
+
+
+def find_grouped_legacy(filters, skip: int = 0, limit: int = 10):
+    from app.config import database
+    return database.db["PartRequests"].aggregate([
+        {
+            "$match": filters
+        },
+        {
+            "$lookup": {
+                "from": "groups",
+                "let": {"group_id": {"$toObjectId": "$creatorGroup"}},
+                "pipeline": [
+                    {
+                        "$match": {
+                            "$expr": {"$eq": ["$_id", "$$group_id"]}
+                        }
+                    }
+                ],
+                "as": "group_info"
+            }
+        },
+        {
+            "$unwind": {
+                "path": "$group_info",
+                "preserveNullAndEmptyArrays": True
+            }
+        },
+        # Some requests stored createdAt as ISO text: read both forms as a date so the order is true.
+        {"$addFields": {"_sortAt": _SORT_AT_LEGACY}},
+        {"$sort": {"_sortAt": -1, "_id": -1}},
+        {
+            "$skip": skip
+        },
+        {
+            "$limit": limit
+        },
+        {"$project": {"_sortAt": 0}},
+    ])
+
+
+def find_unquoted_legacy(filters, excluded_ids, limit: int = 200):
+    """Newest first, with the buyer's group as group_info (same lookup as find_grouped)."""
+    from app.config import database
+    return database.db["PartRequests"].aggregate([
+        {"$match": partRequestRepository._unquoted_match(filters, excluded_ids)},
+        {"$addFields": {"_sortAt": _SORT_AT_LEGACY}},
+        {"$sort": {"_sortAt": -1, "_id": -1}},
+        {"$limit": limit},
+        {
+            "$lookup": {
+                "from": "groups",
+                "let": {"group_id": {"$toObjectId": "$creatorGroup"}},
+                "pipeline": [{"$match": {"$expr": {"$eq": ["$_id", "$$group_id"]}}}],
+                "as": "group_info",
+            }
+        },
+        {"$unwind": {"path": "$group_info", "preserveNullAndEmptyArrays": True}},
+        {"$project": {"_sortAt": 0}},
+    ])
