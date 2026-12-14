@@ -1,8 +1,8 @@
-from typing import Callable, List, Set, Tuple, TypeVar
+from typing import Callable, List, Optional, Set, Tuple, TypeVar
 import logging
 from sqlalchemy.exc import DBAPIError, OperationalError, PendingRollbackError
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import or_, func, select, exists, text, tuple_
+from sqlalchemy import case, or_, func, select, exists, text, tuple_
 
 from models import Tiposparte, Tipospartetag, Categorias, Subcategorias
 
@@ -165,11 +165,26 @@ class VehiculoPartesRepository:
         return len(keys)
 
     @staticmethod
+    def _order_by_clauses(query: Optional[str]):
+        cleaned = " ".join((query or "").strip().lower().split())
+        if not cleaned:
+            return (Tiposparte.TipoParteDescripcion,)
+        lowered = func.lower(func.trim(Tiposparte.TipoParteDescripcion))
+        escaped_prefix = cleaned.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        rank = case(
+            (lowered == cleaned, 0),
+            (lowered.like(escaped_prefix, escape="\\"), 1),
+            else_=2,
+        )
+        return (rank, Tiposparte.TipoParteDescripcion)
+
+    @staticmethod
     def find_partes_paginated_fulltext_variants(
         mysql_db: Session,
         variant_groups: List[List[str]],
         offset: int,
         limit: int,
+        query: Optional[str] = None,
     ) -> List[Tiposparte]:
         if not variant_groups:
             return []
@@ -199,7 +214,7 @@ class VehiculoPartesRepository:
                 joinedload(Tiposparte.tipospartetag),
                 joinedload(Tiposparte.subcategorias).joinedload(Subcategorias.categorias),
             )
-            .order_by(Tiposparte.TipoParteDescripcion)
+            .order_by(*VehiculoPartesRepository._order_by_clauses(query))
             .offset(offset)
             .limit(limit)
         )
@@ -219,6 +234,7 @@ class VehiculoPartesRepository:
         regex: str,
         offset: int,
         limit: int,
+        query: Optional[str] = None,
     ) -> List[Tiposparte]:
         def _load() -> List[Tiposparte]:
             q = (
@@ -227,7 +243,7 @@ class VehiculoPartesRepository:
                     joinedload(Tiposparte.tipospartetag),
                     joinedload(Tiposparte.subcategorias).joinedload(Subcategorias.categorias),
                 )
-                .order_by(Tiposparte.TipoParteDescripcion)
+                .order_by(*VehiculoPartesRepository._order_by_clauses(query))
                 .offset(offset)
                 .limit(limit)
             )

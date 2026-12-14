@@ -12,7 +12,11 @@ from app.services import UploadPictureService as uploadPictureService
 from app.services import WhatsappFolioThreadService as whatsappThreadService
 from app.services.VehiculoPartesService import search_partes_paginator
 from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_response
-from app.dependencies.group_auth import assert_group_membership, require_authenticated_uid
+from app.dependencies.group_auth import (
+    assert_group_membership,
+    require_authenticated_uid,
+    require_group_membership_from_header,
+)
 from app.utils.firebase_admin import verify_firebase_token
 import logging
 from typing import Annotated, List, Optional
@@ -61,9 +65,8 @@ def list_folios(
     hide_assigned: bool = Query(False, description="Leave out this group's folios already assigned to a buyer store"),
 ):
     try:
-        caller_uid = require_authenticated_uid(request)
-        assert_group_membership(caller_uid, str(groupselected))
-        response = folioService.list_for_group(groupselected, page=page, limit=limit, search=search, hide_assigned=hide_assigned)
+        gid = require_group_membership_from_header(request)
+        response = folioService.list_for_group(gid, page=page, limit=limit, search=search, hide_assigned=hide_assigned)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
@@ -72,9 +75,8 @@ def list_folios(
 @mostradorRouter.get("/orphans", description="List POS folios without a linked Eassymo customer")
 def list_orphan_folios(request: Request, groupselected: str = Header(None)):
     try:
-        caller_uid = require_authenticated_uid(request)
-        assert_group_membership(caller_uid, str(groupselected))
-        response = folioService.list_orphans(groupselected)
+        gid = require_group_membership_from_header(request)
+        response = folioService.list_orphans(gid)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))

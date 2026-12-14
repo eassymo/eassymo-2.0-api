@@ -1,12 +1,22 @@
+from copy import deepcopy
 from fastapi.responses import JSONResponse
 from fastapi import APIRouter, status, Query, HTTPException, Depends
+from threading import Lock
 from typing import Optional
+from cachetools import TTLCache
 from sqlalchemy.orm import Session
 from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_response
 from app.services.AcesVehiclesService import AcesVehiclesService
 from app.config.database import get_mysql_db
 
 AcesVehiclesRouter = APIRouter(prefix="/AcesVehicles")
+_ACES_SEARCH_CACHE: TTLCache = TTLCache(maxsize=512, ttl=600)
+_ACES_CACHE_LOCK = Lock()
+
+
+def clear_aces_cache() -> None:
+    with _ACES_CACHE_LOCK:
+        _ACES_SEARCH_CACHE.clear()
 
 
 @AcesVehiclesRouter.get("", tags=["Aces Vehicles"])
@@ -19,14 +29,22 @@ def find(
     mysql_db: Session = Depends(get_mysql_db)
 ) -> JSONResponse:
     try:
-        if not search_argument:
+        clean_search = (search_argument or "").strip()
+        if not clean_search:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Please provide a search argument",
             )
 
+        clean_year = (year or "").strip()
+        cache_key = (clean_search.lower(), clean_year, skip, limit)
+        with _ACES_CACHE_LOCK:
+            cached = _ACES_SEARCH_CACHE.get(cache_key)
+        if cached is not None:
+            return deepcopy(cached)
+
         result = AcesVehiclesService.search_vehicles(
-            mysql_db, search_argument, year, skip, limit)
+            mysql_db, clean_search, clean_year or None, skip, limit)
         vehicles = result.vehicles
 
         vehicles_data = []
@@ -46,7 +64,11 @@ def find(
             vehicles_data.append(vehicle_dict)
 
         # `body` stays a plain list (older clients); paging and typo hints live in `meta`.
-        return {**get_successful_response(vehicles_data), "meta": result.meta()}
+        payload = {**get_successful_response(vehicles_data), "meta": result.meta()}
+        if vehicles_data:
+            with _ACES_CACHE_LOCK:
+                _ACES_SEARCH_CACHE[cache_key] = deepcopy(payload)
+        return payload
 
     except HTTPException as e:
         raise e

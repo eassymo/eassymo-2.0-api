@@ -1,5 +1,8 @@
+from copy import deepcopy
 import os
+from threading import Lock
 
+from cachetools import TTLCache
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
@@ -17,6 +20,13 @@ from app.utils import TypeUtilities as typeUtilities
 from app.utils.ResponseUtils import get_successful_response, error_json_response
 
 vehiculoRouter = APIRouter(prefix="/vehiculo", tags=["Vehiculo"])
+_VERSIONES_CACHE: TTLCache = TTLCache(maxsize=512, ttl=600)
+_VERSIONES_CACHE_LOCK = Lock()
+
+
+def clear_versiones_cache() -> None:
+    with _VERSIONES_CACHE_LOCK:
+        _VERSIONES_CACHE.clear()
 
 
 @vehiculoRouter.post("/searchPartesPaginator")
@@ -62,6 +72,11 @@ def find_all_versiones(
 ):
     try:
         country_id = int(os.getenv("COUNTRY_ID", "484"))
+        cache_key = (vehiculoFabricante.strip().lower(), vehiculoModelo.strip().lower(), vehiculoAno, country_id)
+        with _VERSIONES_CACHE_LOCK:
+            cached = _VERSIONES_CACHE.get(cache_key)
+        if cached is not None:
+            return JSONResponse(status_code=status.HTTP_200_OK, content={"data": deepcopy(cached)})
         rows = VehiculoSensibilidadesRepository.find_all_versiones(
             mysql_db, vehiculoFabricante, vehiculoModelo, vehiculoAno, country_id
         )
@@ -69,6 +84,9 @@ def find_all_versiones(
             {"vehiculoSubModelo": r.VehiculoSubModelo, "vehiculoMotorId": r.VehiculoMotorId}
             for r in rows
         ]
+        if data:
+            with _VERSIONES_CACHE_LOCK:
+                _VERSIONES_CACHE[cache_key] = deepcopy(data)
         return JSONResponse(status_code=status.HTTP_200_OK, content={"data": data})
     except HTTPException:
         raise

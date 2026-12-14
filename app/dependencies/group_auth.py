@@ -1,6 +1,8 @@
 """Group membership and owner authorization helpers."""
 
-from typing import Optional
+import logging
+import os
+from typing import Iterable, Optional
 
 from bson.errors import InvalidId
 from fastapi import HTTPException, Request, status
@@ -8,6 +10,34 @@ from fastapi import HTTPException, Request, status
 from app.repositories import GroupRepository as groupRepository
 from app.repositories import UserRolesRepository as userRolesRepository
 from app.repositories import UserRepository as userRepository
+
+logger = logging.getLogger(__name__)
+
+
+def _read_scope_enforcing() -> bool:
+    raw = (os.getenv("AUTHZ_READ_SCOPE_MODE") or "").strip()
+    if not raw:
+        raw = (os.getenv("GROUP_SCOPE_MODE") or "log_only").strip()
+    mode = raw.lower()
+    return mode == "enforce"
+
+
+def _log_read_scope_denied(request: Request, caller_uid: str, detail: str, **extra) -> None:
+    logger.warning(
+        "read_group_scope_denied",
+        extra={
+            "path": getattr(getattr(request, "url", None), "path", ""),
+            "uid": caller_uid,
+            "enforcing": _read_scope_enforcing(),
+            "detail": detail,
+            **extra,
+        },
+    )
+
+
+def is_super_admin_request(request: Request) -> bool:
+    user = getattr(request.state, "user", None)
+    return bool(isinstance(user, dict) and user.get("super_admin") is True)
 
 
 def _caller_uid(request: Request) -> str:
@@ -48,7 +78,7 @@ def user_belongs_to_group(user_uid: str, group_id: str, group_doc: Optional[dict
         return False
 
     if group_doc is None:
-        group_doc = groupRepository.find_by_id(str(group_id).strip())
+        group_doc = groupRepository.find_by_id(group_id)
     if group_doc:
         users = group_doc.get("users") or []
         if str(user_uid) in [str(u) for u in users]:
@@ -69,6 +99,13 @@ def user_belongs_to_group(user_uid: str, group_id: str, group_doc: Optional[dict
     return len(active_roles) > 0
 
 
+def _safe_user_belongs_to_group(user_uid: str, group_id: str) -> bool:
+    try:
+        return user_belongs_to_group(user_uid, group_id)
+    except (InvalidId, ValueError, TypeError):
+        return False
+
+
 def assert_group_membership(caller_uid: str, group_id: str) -> None:
     if not group_id:
         raise HTTPException(
@@ -79,6 +116,58 @@ def assert_group_membership(caller_uid: str, group_id: str) -> None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="User does not belong to this group",
+        )
+
+
+def assert_read_group_access(request: Request, group_id: Optional[str]) -> None:
+    """Ensure caller belongs to `group_id` (or is super_admin). Supports AUTHZ_READ_SCOPE_MODE=log_only|enforce (default log_only)."""
+    if is_super_admin_request(request):
+        return
+    user = getattr(getattr(request, "state", None), "user", None)
+    if not user or not user.get("uid"):
+        _log_read_scope_denied(request, "", "unauthenticated_read", group_id=group_id)
+        if _read_scope_enforcing():
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not authenticated")
+        return
+    caller_uid = str(user["uid"])
+    gid = str(group_id).strip() if group_id else ""
+    if not gid or not _safe_user_belongs_to_group(caller_uid, gid):
+        _log_read_scope_denied(request, caller_uid, "group_membership_required", group_id=gid)
+        if _read_scope_enforcing():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="No tienes acceso a esta tienda.",
+            )
+
+
+def assert_read_any_group_access(
+    request: Request,
+    group_ids: Iterable[Optional[str]],
+    allowed_uids: Iterable[Optional[str]] = (),
+    detail: str = "No tienes acceso a este recurso.",
+) -> None:
+    """Ensure caller is super_admin, matches one of `allowed_uids`, or belongs to at least one of `group_ids`."""
+    if is_super_admin_request(request):
+        return
+    user = getattr(getattr(request, "state", None), "user", None)
+    if not user or not user.get("uid"):
+        _log_read_scope_denied(request, "", "unauthenticated_read", group_ids=list(group_ids))
+        if _read_scope_enforcing():
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not authenticated")
+        return
+    caller_uid = str(user["uid"])
+    uid_set = {str(u).strip() for u in allowed_uids if u and str(u).strip()}
+    if caller_uid in uid_set:
+        return
+    gids = [str(g).strip() for g in group_ids if g and str(g).strip()]
+    for gid in dict.fromkeys(gids):
+        if _safe_user_belongs_to_group(caller_uid, gid):
+            return
+    _log_read_scope_denied(request, caller_uid, "resource_scope_denied", group_ids=gids)
+    if _read_scope_enforcing():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=detail,
         )
 
 
@@ -155,7 +244,7 @@ def require_group_membership_from_header(request: Request) -> str:
     group_id = getattr(request.state, "groupSelected", None)
     if not group_id:
         group_id = request.headers.get("groupselected")
-    group_id = str(group_id) if group_id else ""
+    group_id = str(group_id).strip() if group_id else ""
     try:
         assert_group_membership(caller_uid, group_id)
     except InvalidId:

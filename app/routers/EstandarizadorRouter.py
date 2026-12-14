@@ -1,3 +1,6 @@
+from copy import deepcopy
+from threading import Lock
+from cachetools import TTLCache
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import JSONResponse
 from sqlalchemy.orm import Session
@@ -13,6 +16,13 @@ from app.services.EstandarizadorService import (
 from app.utils.ResponseUtils import error_json_response
 
 estandarizadorRouter = APIRouter(prefix="/estandarizador", tags=["Estandarizador"])
+_ENSAMBLADORAS_CACHE: TTLCache = TTLCache(maxsize=4, ttl=1800)
+_ENSAMBLADORAS_LOCK = Lock()
+
+
+def clear_ensambladoras_cache() -> None:
+    with _ENSAMBLADORAS_LOCK:
+        _ENSAMBLADORAS_CACHE.clear()
 
 
 @estandarizadorRouter.get("/findUnidadesMedidaByParte")
@@ -36,7 +46,14 @@ def find_all_ensambladoras(
     mysql_db: Session = Depends(get_mysql_db),
 ):
     try:
+        with _ENSAMBLADORAS_LOCK:
+            cached = _ENSAMBLADORAS_CACHE.get("all")
+        if cached is not None:
+            return JSONResponse(status_code=status.HTTP_200_OK, content=deepcopy(cached))
         result = get_all_ensambladoras(mysql_db)
+        if isinstance(result, dict) and result.get("lstEnsambladoras"):
+            with _ENSAMBLADORAS_LOCK:
+                _ENSAMBLADORAS_CACHE["all"] = deepcopy(result)
         return JSONResponse(status_code=status.HTTP_200_OK, content=result)
     except HTTPException:
         raise

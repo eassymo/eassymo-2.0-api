@@ -51,9 +51,28 @@ def find(
     search_argument: Optional[str] = Query(None, title="search_argument")
 ):
     try:
+        from app.dependencies.group_auth import assert_read_any_group_access, assert_read_group_access
+
+        if group_id:
+            assert_read_group_access(request, group_id)
         response = OrderService.find(
             id, group_id, current_role, search_argument,
             requesting_user_uid=(getattr(request.state, "user", None) or {}).get("uid"))
+        if id and not group_id and response:
+            if isinstance(response, dict) and ("orders" in response or "sales" in response):
+                items = [*(response.get("orders") or []), *(response.get("sales") or [])]
+            elif isinstance(response, list):
+                items = response
+            else:
+                items = [response]
+            for item in items:
+                g_ids, u_ids = _order_allowed_groups_and_uids(item)
+                assert_read_any_group_access(
+                    request,
+                    g_ids,
+                    allowed_uids=u_ids,
+                    detail="No tienes acceso a esta orden.",
+                )
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return error_json_response(e)
@@ -305,19 +324,87 @@ def cancel_by_buyer(request: Request, id: str, data: CancelByBuyerBody,
         return error_json_response(e)
 
 
+def _order_allowed_groups_and_uids(order_data: dict) -> tuple[list[str], list[str]]:
+    if not isinstance(order_data, dict):
+        return [], []
+    offer = order_data.get("offer") if isinstance(order_data.get("offer"), dict) else {}
+    offer_group = order_data.get("offer_group") if isinstance(order_data.get("offer_group"), dict) else {}
+    request_group = order_data.get("request_group") if isinstance(order_data.get("request_group"), dict) else {}
+    part_request = order_data.get("part_request") if isinstance(order_data.get("part_request"), dict) else {}
+    group_ids = [
+        offer_group.get("_id"),
+        offer.get("group_id"),
+        request_group.get("_id"),
+        part_request.get("creatorGroup"),
+        part_request.get("commissioner_group"),
+        order_data.get("group"),
+    ]
+    delivery_assignment = (
+        order_data.get("delivery_assignment")
+        if isinstance(order_data.get("delivery_assignment"), dict)
+        else {}
+    )
+    allowed_uids = [
+        delivery_assignment.get("user_id"),
+        order_data.get("creator_user"),
+        order_data.get("delivery_user_id"),
+        order_data.get("delivery_assigned_to_user_id"),
+        order_data.get("assigned_to_user_id"),
+        order_data.get("buyer_uid"),
+        part_request.get("creatorUser"),
+    ]
+    return [str(g) for g in group_ids if g], [str(u) for u in allowed_uids if u]
+
+
 @orderRouter.get("/{id}", description="Get order by id", tags=["Orders"], response_model=Order)
 def find_by_id(request: Request, id: str):
     try:
+        from app.dependencies.group_auth import assert_read_any_group_access
+
         response = OrderService.find_by_id(
             id, requesting_user_uid=(getattr(request.state, "user", None) or {}).get("uid"))
+        if response:
+            group_ids, allowed_uids = _order_allowed_groups_and_uids(response)
+            assert_read_any_group_access(
+                request,
+                group_ids,
+                allowed_uids=allowed_uids,
+                detail="No tienes acceso a esta orden.",
+            )
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return error_json_response(e)
 
 
 @orderRouter.post("/change-delivery-time", description="Changes the delivery time of an order", tags=["Orders"])
-def change_delivery_time(data: dict = Body(...)):
+def change_delivery_time(request: Request, data: dict = Body(...)):
     try:
+        from app.dependencies.group_auth import assert_read_any_group_access
+
+        order_id = data.get("order_id")
+        if order_id:
+            existing = OrderService.find_by_id(
+                order_id, requesting_user_uid=(getattr(request.state, "user", None) or {}).get("uid"))
+            if existing:
+                offer = existing.get("offer") if isinstance(existing.get("offer"), dict) else {}
+                offer_group = existing.get("offer_group") if isinstance(existing.get("offer_group"), dict) else {}
+                seller_groups = [offer_group.get("_id"), offer.get("group_id")]
+                delivery_assignment = (
+                    existing.get("delivery_assignment")
+                    if isinstance(existing.get("delivery_assignment"), dict)
+                    else {}
+                )
+                rider_uids = [
+                    delivery_assignment.get("user_id"),
+                    existing.get("delivery_user_id"),
+                    existing.get("delivery_assigned_to_user_id"),
+                ]
+                assert_read_any_group_access(
+                    request,
+                    seller_groups,
+                    allowed_uids=rider_uids,
+                    detail="No tienes permiso para cambiar el horario de esta orden.",
+                )
         response = OrderService.change_delivery_time(
             data["order_id"], data["new_delivery_time"], data["is_delayed"])
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))

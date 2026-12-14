@@ -120,6 +120,12 @@ def test_quoted_count_includes_discards():
 
 def test_route_passes_the_day_window():
     app = FastAPI()
+
+    @app.middleware("http")
+    async def auth_state(request, call_next):
+        request.state.user = {"uid": "u1", "super_admin": True}
+        return await call_next(request)
+
     app.include_router(partRequestRouter)
     client = AsgiClient(app)
     with patch.object(svc, "find_grouped_by_parent_request_uid", return_value=[]) as find:

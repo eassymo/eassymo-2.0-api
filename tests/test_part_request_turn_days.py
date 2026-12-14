@@ -144,6 +144,12 @@ def test_unknown_tz_falls_back_to_mexico_city():
 
 def test_route_returns_days():
     app = FastAPI()
+
+    @app.middleware("http")
+    async def auth_state(request, call_next):
+        request.state.user = {"uid": "u1", "super_admin": True}
+        return await call_next(request)
+
     app.include_router(partRequestRouter)
     client = AsgiClient(app)
     days = [{"day": "2026-11-25", "turns": 5, "to_quote": 4}]

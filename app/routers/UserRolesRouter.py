@@ -4,7 +4,14 @@ from app.schemas.UserRoles import UserRoles
 from app.services import UserRolesService as userRolesService
 from typing import Optional
 from app.utils.ResponseUtils import get_successful_response, error_json_response
-from app.dependencies.group_auth import authorize_role_mutation
+from app.dependencies.group_auth import (
+    _caller_uid,
+    _log_read_scope_denied,
+    assert_read_group_access,
+    authorize_role_mutation,
+    is_super_admin_request,
+    _read_scope_enforcing,
+)
 from fastapi.encoders import jsonable_encoder
 
 
@@ -25,12 +32,32 @@ def insert(request: Request, payload: UserRoles = Body()):
 @userRolesRouter.get("", description="find user roles", tags=["User Roles"])
 @userRolesRouter.get("/", include_in_schema=False)
 def find(
+    request: Request,
     user_id: Optional[str] = Query(None, title="user_uid"),
     role: Optional[str] = Query(None, title="role"),
     group: Optional[str] = Query(None, title="group"),
     active: Optional[bool] = Query(None, title="active")
 ):
     try:
+        if not is_super_admin_request(request):
+            caller_uid = _caller_uid(request)
+            is_self_lookup = user_id is not None and str(user_id).strip() == caller_uid
+            if group is not None and str(group).strip():
+                assert_read_group_access(request, group)
+            elif not is_self_lookup:
+                _log_read_scope_denied(
+                    request,
+                    caller_uid,
+                    "user_roles_scope_denied",
+                    target_user_id=user_id,
+                    role=role,
+                )
+                if _read_scope_enforcing():
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="No tienes acceso a estos roles.",
+                    )
+
         filters = {}
 
         if user_id != None:

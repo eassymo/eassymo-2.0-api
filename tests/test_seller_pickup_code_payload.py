@@ -7,6 +7,7 @@ import pytest
 from bson import ObjectId
 
 import main
+from app.dependencies import group_auth
 from app.services import OrderService, PickupCodeService
 from tests.asgi_client import AsgiClient
 from tests.test_pickup_code import FakeRepo
@@ -37,6 +38,7 @@ def env():
     store = {"doc": _doc()}
     with patch.object(PickupCodeService, "repo", repo), \
          patch.object(PickupCodeService, "_user_in_group", side_effect=lambda uid, gid: uid in MEMBERS.get(gid, set())), \
+         patch.object(group_auth, "user_belongs_to_group", side_effect=lambda uid, gid: uid in MEMBERS.get(gid, set())), \
          patch.object(OrderService.orderRepository, "find", side_effect=lambda f: [dict(store["doc"])]), \
          patch.object(OrderService.orderRepository, "find_by_id", side_effect=lambda i: [dict(store["doc"])]):
         code = PickupCodeService.assign_code(str(OID))
