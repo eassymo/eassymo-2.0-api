@@ -338,6 +338,8 @@ def detail(group_id: str, vehicle_id: str) -> dict:
     ordered, spent = 0, 0.0
     in_transit = None
     with_offers_part = None
+    with_offers_request_id = None
+    in_transit_order_id = None
     transit_at = None
     counts = {"pending": 0, "waiting": 0, "withOffers": 0, "offers": 0}
     for req in requests:
@@ -356,10 +358,12 @@ def detail(group_id: str, vehicle_id: str) -> dict:
             counts["withOffers"] += 1
             counts["offers"] += counted_offers(req, offers_by_req.get(rid, []))
             with_offers_part = _part_name(req)
+            with_offers_request_id = rid
         else:
             at = _utc(order.get("updated_at")) if order else None
             if in_transit is None or (at and (transit_at is None or at > transit_at)):
                 in_transit, transit_at = _part_name(req), at
+                in_transit_order_id = str(order["_id"]) if order and order.get("_id") else None
     first = min((t for t in (_request_time(r) for r in requests) if t), default=None)
     return {
         "car": _car_json(car),
@@ -367,7 +371,9 @@ def detail(group_id: str, vehicle_id: str) -> dict:
         "coverPhotoId": car.get("coverPhotoId") if _cover_url(car) else None,
         "identityLocked": locked,
         "summary": {**counts, "withOffersPart": with_offers_part if counts["withOffers"] == 1 else None,
-                    "inTransitPart": in_transit, "total": len(requests), "ordered": ordered,
+                    "withOffersRequestId": with_offers_request_id if counts["withOffers"] == 1 else None,
+                    "inTransitPart": in_transit, "inTransitOrderId": in_transit_order_id,
+                    "total": len(requests), "ordered": ordered,
                     "spent": round(spent, 2), "firstRequestAt": iso_utc_z(first) if first else None},
         "openParts": counts["waiting"] + counts["withOffers"],
         "plateConflictWith": conflict,
@@ -381,7 +387,12 @@ def _history_item(req: dict, offers: list, order: Optional[dict]) -> dict:
     order_json = None
     if order and state in ("ordered", "delivered", "canceled"):
         store = (order.get("offer_group") or {}).get("name") or ((order.get("offer") or {}).get("group_info") or {}).get("name")
-        order_json = {"store": store, "price": _line_total(order, req), "status": _enum_value(order.get("status"))}
+        order_json = {
+            "orderId": str(order["_id"]) if order.get("_id") is not None else None,
+            "store": store,
+            "price": _line_total(order, req),
+            "status": _enum_value(order.get("status")),
+        }
     created = _request_time(req)
     return {
         "requestId": str(req["_id"]),

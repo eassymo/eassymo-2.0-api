@@ -42,6 +42,35 @@ def _parte_to_item(tipo_parte) -> Dict[str, Any]:
     )
 
 
+def _normalize_part_rank_text(value: Any) -> str:
+    import unicodedata
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    stripped = "".join(ch for ch in text if not unicodedata.combining(ch))
+    return " ".join(stripped.lower().split())
+
+
+def _rerank_partes_for_query(partes: List[Any], query: str) -> List[Any]:
+    """Boost exact matches, then prefix matches, preserving DB order within each tier."""
+    norm_q = _normalize_part_rank_text(query)
+    if not norm_q:
+        return partes
+
+    def tier(item: Any) -> int:
+        raw_desc = (
+            item.get("tipoParteDescripcion", "")
+            if isinstance(item, dict)
+            else getattr(item, "tipoParteDescripcion", "")
+        )
+        desc = _normalize_part_rank_text(raw_desc)
+        if desc == norm_q:
+            return 0
+        if desc.startswith(norm_q):
+            return 1
+        return 2
+
+    return sorted(partes, key=tier)
+
+
 def search_partes_paginator(
     mysql_db: Session, payload: SearchPartesPaginatorRequest
 ) -> Dict[str, Any]:
@@ -57,16 +86,26 @@ def search_partes_paginator(
         )
         if total:
             rows = VehiculoPartesRepository.find_partes_paginated_fulltext_variants(
-                mysql_db, variant_groups, offset, payload.itemsPerPage
+                mysql_db,
+                variant_groups,
+                offset,
+                payload.itemsPerPage,
+                query=payload.historicoBusqueda.criterio,
             )
 
     if not rows and regex:
         total = VehiculoPartesRepository.count_by_regex(mysql_db, regex)
         rows = VehiculoPartesRepository.find_partes_paginated(
-            mysql_db, regex, offset, payload.itemsPerPage
+            mysql_db,
+            regex,
+            offset,
+            payload.itemsPerPage,
+            query=payload.historicoBusqueda.criterio,
         )
 
     partes = [_parte_to_item(r) for r in rows]
+    if payload.page == 0 and partes:
+        partes = _rerank_partes_for_query(partes, payload.historicoBusqueda.criterio)
 
     pages = math.ceil(total / payload.itemsPerPage) if total else 0
     historico = HistoricoBusquedaOutput(

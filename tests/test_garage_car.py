@@ -145,9 +145,29 @@ def test_summary_counts_and_first_request():
 def test_summary_for_a_car_without_requests():
     car = _car()
     out = _detail(Data([car]), car)
-    assert out["summary"] == {"pending": 0, "waiting": 0, "withOffers": 0, "withOffersPart": None, "offers": 0,
-                              "inTransitPart": None, "total": 0, "ordered": 0, "spent": 0, "firstRequestAt": None}
+    assert out["summary"] == {"pending": 0, "waiting": 0, "withOffers": 0, "withOffersPart": None, "withOffersRequestId": None, "offers": 0,
+                              "inTransitPart": None, "inTransitOrderId": None, "total": 0, "ordered": 0, "spent": 0, "firstRequestAt": None}
     assert out["identityLocked"] is False and out["openParts"] == 0 and out["plateConflictWith"] is None
+
+
+def test_summary_links_single_with_offers_request_and_latest_in_transit_order():
+    car = _car()
+    r1 = _req(car, days=4, name="Balatas")
+    r2 = _req(car, days=3, name="Disco")
+    t_old = _req(car, days=2, name="Alternador", status="Offer_selected")
+    t_new = _req(car, days=1, name="Bomba", status="Offer_selected")
+    ord_old = _order(t_old, 100, "DISPATCHED")
+    ord_new = _order(t_new, 200, "DISPATCHED")
+    ord_old["updated_at"] = days_ago(2)
+    ord_new["updated_at"] = days_ago(1)
+
+    single = _detail(Data([car], [r1, t_old, t_new], [_offer(r1, 50)], [ord_old, ord_new]), car)
+    assert single["summary"]["withOffersRequestId"] == str(r1["_id"])
+    assert single["summary"]["inTransitOrderId"] == str(ord_new["_id"])
+
+    multi = _detail(Data([car], [r1, r2], [_offer(r1, 50), _offer(r2, 60)], []), car)
+    assert multi["summary"]["withOffers"] == 2
+    assert multi["summary"]["withOffersRequestId"] is None
 
 
 def test_identity_locked_with_one_request():
@@ -265,9 +285,10 @@ def test_history_defaults_for_missing_quantity_and_sellers():
 def test_history_order_price_is_line_total():
     car = _car()
     req = _req(car, status="Offer_selected", amount=3)
-    item = _history(Data([car], [req], orders=[_order(req, 120.25, "DISPATCHED", store="Autopartes Norte")]), car)["items"][0]
+    ord_doc = _order(req, 120.25, "DISPATCHED", store="Autopartes Norte")
+    item = _history(Data([car], [req], orders=[ord_doc]), car)["items"][0]
     assert item["state"] == "ordered"
-    assert item["order"] == {"store": "Autopartes Norte", "price": 360.75, "status": "DISPATCHED"}
+    assert item["order"] == {"orderId": str(ord_doc["_id"]), "store": "Autopartes Norte", "price": 360.75, "status": "DISPATCHED"}
 
 
 def test_history_canceled_order_shows_canceled_state():

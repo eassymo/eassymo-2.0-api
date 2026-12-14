@@ -35,6 +35,7 @@ def create(request: Request, payload: PartRequest):
 @partRequestRouter.get("", response_description="Will return the list of part requests using the user uid and group uid")
 @partRequestRouter.get("/", include_in_schema=False)
 def find(
+    request: Request,
     user_uid: Optional[str] = Query(
         None, title="user_uid", description="User uid"),
     group_id: Optional[str] = Query(
@@ -43,8 +44,65 @@ def find(
     stat: Optional[str] = Query(None)
 ):
     try:
+        from app.dependencies.group_auth import (
+            _caller_uid,
+            _log_read_scope_denied,
+            _read_scope_enforcing,
+            assert_read_any_group_access,
+            assert_read_group_access,
+            is_super_admin_request,
+        )
+
+        clean_user_uid = user_uid.strip() if isinstance(user_uid, str) and user_uid.strip() else None
+        clean_group_id = group_id.strip() if isinstance(group_id, str) and group_id.strip() else None
+        clean_specific_uid = specific_order_uid.strip() if isinstance(specific_order_uid, str) and specific_order_uid.strip() else None
+        clean_stat = stat.strip() if isinstance(stat, str) and stat.strip() else None
+
+        if clean_group_id:
+            assert_read_group_access(request, clean_group_id)
+
+        if clean_user_uid and not is_super_admin_request(request):
+            caller_uid = _caller_uid(request)
+            if clean_user_uid != caller_uid:
+                _log_read_scope_denied(
+                    request,
+                    caller_uid,
+                    "part_request_foreign_user_uid",
+                    target_user_uid=clean_user_uid,
+                    group_id=clean_group_id,
+                )
+                if _read_scope_enforcing():
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="No tienes acceso a las solicitudes de otro usuario.",
+                    )
+
         response = partRequestService.find(
-            user_uid, group_id, specific_order_uid, stat)
+            clean_user_uid, clean_group_id, clean_specific_uid, clean_stat)
+
+        if clean_specific_uid and response:
+            group_ids = []
+            allowed_uids = []
+            for item in response:
+                if not isinstance(item, dict):
+                    continue
+                if item.get("creatorGroup"):
+                    group_ids.append(item.get("creatorGroup"))
+                if item.get("commissioner_group"):
+                    group_ids.append(item.get("commissioner_group"))
+                for s in (item.get("subscribedSellers") or []):
+                    group_ids.append(s)
+                for f in (item.get("subscribedFollowers") or []):
+                    group_ids.append(f)
+                if item.get("creatorUser"):
+                    allowed_uids.append(item.get("creatorUser"))
+            assert_read_any_group_access(
+                request,
+                group_ids,
+                allowed_uids=allowed_uids,
+                detail="No tienes acceso a esta solicitud.",
+            )
+
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
     except Exception as e:
         return error_json_response(e)
@@ -127,10 +185,15 @@ def find_search_shortcuts(
 
 @partRequestRouter.get("/unquoted", response_description="open requests the seller hasn't answered yet", tags=["PartRequest"])
 def find_unquoted(
+    request: Request = None,
     group_id: str = Query(..., title="group_id", description="seller group"),
     limit: Optional[int] = Query(200, ge=1, le=200, title="limit"),
 ):
     try:
+        from app.dependencies.group_auth import assert_read_group_access
+
+        if request is not None:
+            assert_read_group_access(request, group_id)
         response = partRequestService.find_unquoted_for_seller(group_id, limit=limit)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
     except Exception as e:
@@ -139,12 +202,17 @@ def find_unquoted(
 
 @partRequestRouter.get("/turn-days", response_description="days with open turns for a seller, with what is left to quote", tags=["PartRequest"])
 def find_open_turn_days(
+    request: Request = None,
     seller_group_id: Optional[str] = Query(None, title="seller_group_id", description="seller group"),
     tz: Optional[str] = Query(None, description="IANA time zone of the seller; defaults to America/Mexico_City"),
 ):
     try:
+        from app.dependencies.group_auth import assert_read_group_access
+
         if not seller_group_id:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="seller_group_id is required")
+        if request is not None:
+            assert_read_group_access(request, seller_group_id)
         response = partRequestService.find_open_turn_days(seller_group_id, tz, datetime.now(timezone.utc))
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
     except Exception as e:
@@ -153,11 +221,23 @@ def find_open_turn_days(
 
 @partRequestRouter.get("/vehicles-available-in-requests", tags=["PartRequest"])
 def vehicles_available_in_requests(
+    request: Request = None,
     group_id: Optional[str] = Query(None, title="group_id", description=""),
     group_role: Optional[str] = Query(
         None, title="group_role", description="current logged in role")
 ):
     try:
+        from app.dependencies.group_auth import assert_read_any_group_access, assert_read_group_access
+
+        if request is not None:
+            if group_id and str(group_id).strip():
+                assert_read_group_access(request, group_id)
+            else:
+                assert_read_any_group_access(
+                    request,
+                    [],
+                    detail="Debes indicar una tienda para consultar vehículos.",
+                )
         vehicle_ids = partRequestService.find_distinct_vehicle_ids_in_requests(
             group_id,
             group_role,
@@ -172,6 +252,7 @@ def vehicles_available_in_requests(
 
 @partRequestRouter.get("/group/group-by-parent", response_description="part requests grouped by parent_request_uid", tags=["PartRequest"])
 def find_grouped_by_parent_request_uid(
+    request: Request = None,
     creator_group_id: Optional[str] = Query(None, title="creator_group_id"),
     seller_group_id: Optional[str] = Query(None, title="seller_group_id"),
     part_request_status: Optional[str] = Query(None, title="part_request_status"),
@@ -180,11 +261,25 @@ def find_grouped_by_parent_request_uid(
     created_to: Optional[str] = Query(None, description="ISO instant, exclusive: end of the day to list"),
 ):
     try:
+        from app.dependencies.group_auth import assert_read_any_group_access
+
         try:
             window_from = datetime.fromisoformat(created_from) if created_from else None
             window_to = datetime.fromisoformat(created_to) if created_to else None
         except ValueError:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="created_from / created_to must be ISO dates")
+
+        scoped_groups = [g for g in (creator_group_id, seller_group_id) if g and str(g).strip()]
+        clean_specific_uid = str(specific_order_uid).strip() if specific_order_uid else ""
+        if request is not None:
+            if scoped_groups:
+                assert_read_any_group_access(request, scoped_groups)
+            elif not clean_specific_uid:
+                assert_read_any_group_access(
+                    request,
+                    [],
+                    detail="Debes indicar una tienda o solicitud específica.",
+                )
 
         results = partRequestService.find_grouped_by_parent_request_uid(
             creator_group_id,
@@ -194,6 +289,36 @@ def find_grouped_by_parent_request_uid(
             created_from=window_from,
             created_to=window_to,
         )
+
+        if request is not None and not scoped_groups and results:
+            for batch in results:
+                if not isinstance(batch, dict):
+                    continue
+                b_groups = []
+                b_uids = []
+                if batch.get("creator_group_id"):
+                    b_groups.append(batch.get("creator_group_id"))
+                if batch.get("creatorGroup"):
+                    b_groups.append(batch.get("creatorGroup"))
+                for pr in (batch.get("part_requests") or []):
+                    if not isinstance(pr, dict):
+                        continue
+                    if pr.get("creatorGroup"):
+                        b_groups.append(pr.get("creatorGroup"))
+                    if pr.get("commissioner_group"):
+                        b_groups.append(pr.get("commissioner_group"))
+                    for s in (pr.get("subscribedSellers") or []):
+                        b_groups.append(s)
+                    for f in (pr.get("subscribedFollowers") or []):
+                        b_groups.append(f)
+                    if pr.get("creatorUser"):
+                        b_uids.append(pr.get("creatorUser"))
+                assert_read_any_group_access(
+                    request,
+                    b_groups,
+                    allowed_uids=b_uids,
+                    detail="No tienes acceso a estas solicitudes.",
+                )
 
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(results)))
     except Exception as e:

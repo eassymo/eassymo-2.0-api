@@ -503,31 +503,43 @@ def __format_part_request(part_request):
 
 def find(user_uid: str | None, group_id: str | None, specific_order_uid: str | None, status: str | None):
     try:
+        clean_user_uid = user_uid.strip() if isinstance(user_uid, str) and user_uid.strip() else None
+        clean_group_id = group_id.strip() if isinstance(group_id, str) and group_id.strip() else None
+        clean_specific_uid = specific_order_uid.strip() if isinstance(specific_order_uid, str) and specific_order_uid.strip() else None
+        clean_status = status.strip() if isinstance(status, str) and status.strip() else None
 
         filters: Dict[str, Any] = {}
 
-        if user_uid != None and group_id != None:
+        if clean_user_uid and clean_group_id:
             filters = {
                 "$or": [
-                    {"creatorUser": user_uid},
-                    {"subscribedSellers": group_id},
-                    {"subscribedFollowers": group_id},
+                    {"creatorUser": clean_user_uid},
+                    {"subscribedSellers": clean_group_id},
+                    {"subscribedFollowers": clean_group_id},
                 ]
             }
 
-        if specific_order_uid != None:
-            filters = {**filters, "specific_order_uid": specific_order_uid}
+        if clean_specific_uid:
+            filters = {**filters, "specific_order_uid": clean_specific_uid}
 
-        if status != None:
-            filters = {**filters, "status": status}
+        if not filters:
+            raise HTTPException(
+                status_code=400,
+                detail="At least specific_order_uid or both user_uid and group_id are required",
+            )
+
+        if clean_status:
+            filters = {**filters, "status": clean_status}
 
         found_requests = partRequestRepository.find(filters, {})
 
         found_requests_list = list(found_requests)
         return format_part_requests(found_requests_list)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
-            status_code=500, detail=f'Error while inserting group vehicle {e}')
+            status_code=500, detail=f'Error while fetching part requests: {e}')
 
 
 def find_by_id(id, request: Request | None = None):
