@@ -589,6 +589,15 @@ def find_by_id(id, request: Request | None = None):
                     found_request = enriched_requests[0]
                     enriched = True
 
+            # Snapshot unstripped access lists before __store_view filters them down for the response payload,
+            # so router-level read authz can still authorize subscribed sellers and linked call centers.
+            req_state = getattr(request, "state", None)
+            if req_state is not None:
+                req_state._part_request_authz = {
+                    "subscribedSellers": list(found_request.get("subscribedSellers") or []),
+                    "subscribedFollowers": list(found_request.get("subscribedFollowers") or []),
+                }
+
             # Only the buyer's store reads who changed or removed a part, and other stores' offers and entries.
             if not is_buyer:
                 if not enriched:

@@ -10,6 +10,7 @@ from typing import Optional
 from fastapi import Request, HTTPException
 from datetime import datetime, timezone
 from app.authz import grant_keys
+from app.dependencies.group_auth import assert_read_any_group_access, assert_read_group_access
 from app.dependencies.group_scope import check_group_scope
 from app.services import RouteService, authz
 
@@ -395,14 +396,25 @@ def find_by_id(request: Request, id: str):
         validate_object_id(id, "id")
         response = partRequestService.find_by_id(id, request)
         if isinstance(response, dict):
+            authz_snapshot = getattr(getattr(request, "state", None), "_part_request_authz", None)
+            raw_sellers = (
+                authz_snapshot.get("subscribedSellers")
+                if isinstance(authz_snapshot, dict)
+                else response.get("subscribedSellers")
+            )
+            raw_followers = (
+                authz_snapshot.get("subscribedFollowers")
+                if isinstance(authz_snapshot, dict)
+                else response.get("subscribedFollowers")
+            )
             item_groups = []
-            item_sellers = [s for s in (response.get("subscribedSellers") or []) if s]
+            item_sellers = [s for s in (raw_sellers or []) if s]
             if response.get("creatorGroup"):
                 item_groups.append(response.get("creatorGroup"))
             if response.get("commissioner_group"):
                 item_groups.append(response.get("commissioner_group"))
             item_groups.extend(item_sellers)
-            for f in (response.get("subscribedFollowers") or []):
+            for f in (raw_followers or []):
                 item_groups.append(f)
             if item_sellers:
                 item_groups.extend(linked_callcenter_ids_for_groups(item_sellers))

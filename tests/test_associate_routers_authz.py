@@ -407,3 +407,125 @@ def test_commissioner_accept_offer_rejects_nan_and_non_positive_price(monkeypatc
             json={"offer_id": OFFER_ID, "new_price": 0},
         )
         assert r_zero.status_code == 400
+
+
+def test_part_request_find_by_id_authz_and_callcenter_access(monkeypatch):
+    from app.routers import PartRequestRouter
+
+    monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "enforce")
+    monkeypatch.setenv("GROUP_SCOPE_MODE", "enforce")
+
+    def _build_pr_client(user_uid: str | None):
+        app = FastAPI()
+
+        @app.middleware("http")
+        async def inject_user(request, call_next):
+            if user_uid is not None:
+                request.state.user = {"uid": user_uid, "email": f"{user_uid}@eassymo.test"}
+            return await call_next(request)
+
+        app.include_router(PartRequestRouter.partRequestRouter)
+        return AsgiClient(app)
+
+    fake_doc = {
+        "_id": REQ_ID,
+        "creatorGroup": STORE_FOREIGN,
+        "creatorUser": "buyer-owner",
+        "commissioner_group": None,
+        "subscribedSellers": [STORE_OWN],
+        "subscribedFollowers": [],
+        "createdAt": "2026-12-13T14:10:01Z",
+        "updatedAt": "2026-12-13T14:10:01Z",
+    }
+
+    with (
+        patch.object(PartRequestService, "find_by_id", return_value=fake_doc),
+        patch.object(associate_auth, "linked_callcenter_ids_for_groups", return_value=[CC_ID]),
+    ):
+        # 400 on malformed ObjectId
+        assert _build_pr_client("seller-user").get("/partRequest/not-an-oid").status_code == 400
+
+        # 401 when unauthenticated
+        assert _build_pr_client(None).get(f"/partRequest/{REQ_ID}").status_code == 401
+
+        # 403 for foreign tenant
+        with patch.object(group_auth, "user_belongs_to_group", return_value=False):
+            assert _build_pr_client("stranger").get(f"/partRequest/{REQ_ID}").status_code == 403
+
+        # 200 for subscribed seller
+        with patch.object(
+            group_auth,
+            "user_belongs_to_group",
+            side_effect=lambda uid, gid: uid == "seller-user" and gid == STORE_OWN,
+        ):
+            r_seller = _build_pr_client("seller-user").get(f"/partRequest/{REQ_ID}")
+            assert r_seller.status_code == 200
+            assert r_seller.json()["body"]["_id"] == REQ_ID
+
+        # 200 for linked call center
+        with patch.object(
+            group_auth,
+            "user_belongs_to_group",
+            side_effect=lambda uid, gid: uid == "cc-agent" and gid == CC_ID,
+        ):
+            r_cc = _build_pr_client("cc-agent").get(f"/partRequest/{REQ_ID}")
+            assert r_cc.status_code == 200
+            assert r_cc.json()["body"]["_id"] == REQ_ID
+
+
+def test_part_request_find_by_id_real_service_allows_linked_callcenter_after_store_view(monkeypatch):
+    """Real PartRequestService.find_by_id strips subscribedSellers via __store_view; router authz must still allow linked call centers."""
+    from app.routers import PartRequestRouter
+
+    monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "enforce")
+    monkeypatch.setenv("GROUP_SCOPE_MODE", "enforce")
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def inject_user(request, call_next):
+        request.state.user = {"uid": "cc-agent", "email": "cc@eassymo.test"}
+        return await call_next(request)
+
+    app.include_router(PartRequestRouter.partRequestRouter)
+    client = AsgiClient(app)
+
+    raw_doc = {
+        "_id": ObjectId(REQ_ID),
+        "creatorGroup": STORE_FOREIGN,
+        "creatorUser": "buyer-owner",
+        "commissioner_group": None,
+        "vehicleId": "veh-1",
+        "subscribedSellers": [STORE_OWN],
+        "subscribedFollowers": [],
+        "createdAt": "2026-12-13T14:10:01Z",
+        "updatedAt": "2026-12-13T14:10:01Z",
+        "vehicleInformation": {
+            "year": "2023",
+            "maker": "Nissan",
+            "model": "Versa",
+            "group": STORE_FOREIGN,
+            "user": "buyer-owner",
+            "subModel": "Sense",
+        },
+        "group_info": {"name": "Buyer Shop"},
+        "part": {"tipoParteDescripcion": "Faro"},
+        "status": "Created",
+    }
+
+    with (
+        patch.object(PartRequestService.partRequestRepository, "find_by_id", return_value=[raw_doc]),
+        patch.object(PartRequestService.offerRepository, "find", return_value=[]),
+        patch.object(PartRequestService.offerArchiveRepository, "find", return_value=[]),
+        patch.object(PartRequestService.listService, "get_followers_not_in_my_lists", return_value=[]),
+        patch.object(PartRequestService, "_user_in_group", side_effect=lambda uid, gid: uid == "cc-agent" and gid == CC_ID),
+        patch.object(associate_auth, "linked_callcenter_ids_for_groups", return_value=[CC_ID]),
+        patch.object(group_auth, "user_belongs_to_group", side_effect=lambda uid, gid: uid == "cc-agent" and gid == CC_ID),
+    ):
+        r = client.get(f"/partRequest/{REQ_ID}", headers={"GroupSelected": CC_ID})
+
+    assert r.status_code == 200, r.text
+    body = r.json()["body"]
+    assert body["_id"] == REQ_ID
+    # __store_view still hides other stores' subscribedSellers from the response payload
+    assert body["subscribedSellers"] == []
