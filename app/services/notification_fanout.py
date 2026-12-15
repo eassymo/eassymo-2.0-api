@@ -178,7 +178,7 @@ def fanout_part_request_created(
             if part_request not in bucket:
                 bucket.append(part_request)
 
-    needed_group_ids = sorted({key[2] for key in cc_parts})
+    needed_group_ids = sorted({key[2] for key in cc_parts} | {key[1] for key in cc_parts if key[1]})
     group_names = groupRepository.find_names_by_ids(needed_group_ids) if needed_group_ids else {}
 
     for (cc_user_id, cc_id, cc_group_id), group_parts in cc_parts.items():
@@ -192,8 +192,10 @@ def fanout_part_request_created(
                 vehicle=_vehicle(group_parts[0]),
                 owner=cc_user_id,
                 owner_group=cc_id,
-                navigate_to_url="/callcenter-selection",
+                navigate_to_url="/callcenter",
                 meta_data={"partRequest": group_parts[0], "requestIds": [_request_id(pr) for pr in group_parts]},
+                callcenter_id=cc_id,
+                callcenter_name=group_names.get(cc_id),
             )
         )
 
@@ -230,6 +232,42 @@ def fanout_part_request_to_new_sellers(
                     meta_data=meta_data,
                 )
             )
+
+    if not part_request.get("commissioner_group"):
+        cc_users = callCenterService.get_users_of_callcenters_from_group_ids(
+            [str(g) for g in new_seller_group_ids if g]
+        )
+        if cc_users:
+            needed = sorted(
+                {str(u.get("group_id") or "") for u in cc_users if u.get("group_id")}
+                | {str(u.get("callcenter_id") or "") for u in cc_users if u.get("callcenter_id")}
+            )
+            names = groupRepository.find_names_by_ids(needed) if needed else {}
+            seen_cc = set()
+            for cc_user in cc_users:
+                cc_uid = str(cc_user.get("user_id") or "")
+                cc_id = str(cc_user.get("callcenter_id") or "")
+                cc_gid = str(cc_user.get("group_id") or "")
+                key = (cc_uid, cc_id, cc_gid)
+                if not cc_uid or not cc_id or key in seen_cc:
+                    continue
+                seen_cc.add(key)
+                invited_name = names.get(cc_gid, "")
+                if not invited_name:
+                    continue
+                notifications.append(
+                    create_callcenter_batch_notification(
+                        invited_group_name=invited_name,
+                        part_names=[part_name],
+                        vehicle=_vehicle(part_request),
+                        owner=cc_uid,
+                        owner_group=cc_id,
+                        navigate_to_url="/callcenter",
+                        meta_data={"partRequest": part_request, "requestIds": [part_request_id]},
+                        callcenter_id=cc_id,
+                        callcenter_name=names.get(cc_id),
+                    )
+                )
 
     if notifications:
         send_notifications_batch(notifications)
@@ -273,7 +311,18 @@ def fanout_offer_after_insert(
 
     if status_value == OfferStatus.pending_approval.value:
         cc_info = offer_payload.get("call_center_that_posted_offer") or {}
+        cc_id = (
+            str(cc_info.get("_id") or cc_info.get("id") or "")
+            if isinstance(cc_info, dict)
+            else str(cc_info or "")
+        ) or None
         cc_name = cc_info.get("name") if isinstance(cc_info, dict) else _group_name(str(cc_info or ""))
+        request_id = str(part_request.get("_id") or part_request.get("id") or "")
+        seller_approve_url = (
+            f"{seller_offer_creator_path(request_id)}?action=approve"
+            if request_id
+            else navigate_to_url
+        )
         target_group = str(offer_payload.get("group_id") or "")
         for group_found in _users_by_group_ids([target_group] if target_group else []):
             group_id = str(group_found.get("_id") or target_group)
@@ -287,8 +336,9 @@ def fanout_offer_after_insert(
                         offer_id=offer_id,
                         owner=str(user_id),
                         owner_group=group_id,
-                        navigate_to_url=navigate_to_url,
+                        navigate_to_url=seller_approve_url,
                         meta_data=meta_data,
+                        callcenter_id=cc_id,
                     )
                 )
     elif status_value == OfferStatus.created.value:
@@ -362,6 +412,8 @@ def fanout_callcenter_offer_approved(
     cc_group_id = cc_info.get("_id") or cc_info.get("id") if isinstance(cc_info, dict) else str(cc_info or "")
     if not cc_group_id:
         return
+    cc_group_id = str(cc_group_id)
+    cc_name = (cc_info.get("name") if isinstance(cc_info, dict) else None) or _group_name(cc_group_id)
 
     part_name = (part_request.get("part") or {}).get("tipoParteDescripcion") or ""
     offer_id = str(offer.get("_id") or offer.get("id") or "")
@@ -369,17 +421,33 @@ def fanout_callcenter_offer_approved(
     navigate_to_url = _offer_review_url(part_request)
 
     notifications: List[Notification] = []
-    cc_users = callCenterService.get_users_of_callcenters_from_group_ids([str(cc_group_id)])
-    for cc_user in cc_users:
+    cc_user_ids: List[str] = []
+    seen_cc_uids = set()
+    for group_found in _users_by_group_ids([cc_group_id]):
+        for uid in group_found.get("users") or []:
+            uid_s = str(uid)
+            if uid_s and uid_s not in seen_cc_uids:
+                seen_cc_uids.add(uid_s)
+                cc_user_ids.append(uid_s)
+    from app.repositories import UserRepository as userRepository
+    for user_doc in userRepository.find_all({"groups": cc_group_id}) or []:
+        uid_s = str(user_doc.get("uid") or "")
+        if uid_s and uid_s not in seen_cc_uids:
+            seen_cc_uids.add(uid_s)
+            cc_user_ids.append(uid_s)
+
+    for uid_s in cc_user_ids:
         notifications.append(
             create_callcenter_offer_approval_approved_notification(
                 group_name=approver_group_name or "Tienda",
                 part_name=part_name,
                 vehicle=_vehicle(part_request),
-                owner=str(cc_user.get("user_id") or ""),
-                owner_group=str(cc_user.get("callcenter_id") or ""),
-                navigate_to_url=navigate_to_url,
+                owner=uid_s,
+                owner_group=cc_group_id,
+                navigate_to_url="/callcenter",
                 meta_data=meta_data,
+                callcenter_id=cc_group_id,
+                callcenter_name=cc_name,
             )
         )
 

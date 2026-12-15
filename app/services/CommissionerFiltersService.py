@@ -27,31 +27,32 @@ def build_commissioner_offer_filters(commissioner_id: str):
                                 detail=f'Group {group.name} is not a commissioner')
 
         groups_list = __get_groups_connected_to_commissioner(commissioner_id)
+        groups_for_match = list(dict.fromkeys(groups_list + [commissioner_id]))
 
         part_requests_data = list(partRequestRepository.find(
-            {"subscribedSellers": {"$in": groups_list}}, None))
+            {"$or": [
+                {"commissioner_group": commissioner_id},
+                {"subscribedSellers": {"$in": groups_for_match}},
+            ]}, None))
 
         part_request_ids = [str(part_request_item.get("_id"))
                             for part_request_item in part_requests_data]
-        
-        filters = []
 
-        ##part_request_related_filters = __build_part_request_related_filters(part_request_ids)
+        filters = []
 
         offers_related_filters = __build_offer_related_filters(
             part_request_ids)
-        
-        """ for filter in part_request_related_filters:
-            filters.append(filter) """
 
-        for filter in offers_related_filters:
-            filters.append(filter)
+        for section in offers_related_filters:
+            filters.append(section)
 
         return filters
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=e)
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(e))
 
 
 def __get_groups_connected_to_commissioner(commissioner_id: str):
@@ -65,8 +66,8 @@ def __get_groups_connected_to_commissioner(commissioner_id: str):
             groups_list.extend(groups)
 
         return groups_list
-    except HTTPException as e:
-        raise HTTPException(e)
+    except HTTPException:
+        raise
 
 
 def __build_part_request_related_filters(part_request_ids: List[str]) -> List[FilterSection]:
@@ -138,14 +139,19 @@ def __build_part_request_related_filters(part_request_ids: List[str]) -> List[Fi
 
 
 def __build_offer_related_filters(part_request_ids: List[str]) -> List[FilterSection]:
+    if part_request_ids:
+        filters = {
+            "request_id": {"$in": part_request_ids}
+        }
+        raw_prices = offerRepository.distinct('price', filters) or []
+        prices_found = sorted(p for p in raw_prices if p is not None)
+        status_list = offerRepository.distinct('status', filters) or []
+    else:
+        prices_found = []
+        status_list = []
 
-    filters = {
-        "request_id": {"$in": part_request_ids}
-    }
-
-    prices_found = offerRepository.distinct('price', filters)
-
-    prices_found = sorted(prices_found)
+    min_price = prices_found[0] if prices_found else 0
+    max_price = prices_found[-1] if prices_found else 0
 
     prices_filter_section = FilterSection(
         id="prices",
@@ -154,30 +160,15 @@ def __build_offer_related_filters(part_request_ids: List[str]) -> List[FilterSec
             FilterItem(
                 id="min_price",
                 description="Precio Mínimo",
-                value=prices_found[0],
+                value=min_price,
             ),
             FilterItem(
                 id="max_price",
                 description="Precio Máximo",
-                value=prices_found[len(prices_found)-1]
+                value=max_price,
             )
         ]
     )
-
-    """  brands_list = offerRepository.distinct('brand', filters)
-
-    brands_filter_section = FilterSection(
-        id="brands_filter_section",
-        filterSectionTitle="Marcas",
-        filters=[FilterItem(
-            id=f'{brand}-{idx}',
-            description=brand,
-            value=brand
-        ) for idx, brand in enumerate(brands_list)]
-    ) """
-
-
-    status_list = offerRepository.distinct('status', filters)
 
     # Map status enum values to Spanish descriptions
     status_translations = {
@@ -190,9 +181,9 @@ def __build_offer_related_filters(part_request_ids: List[str]) -> List[FilterSec
 
     status_filter_items = [FilterItem(
         id=f'status-{idx}',
-        description=status_translations.get(status, status),
-        value=status
-    ) for idx, status in enumerate(status_list)]
+        description=status_translations.get(st, st),
+        value=st
+    ) for idx, st in enumerate(status_list)]
 
     status_filter_section = FilterSection(
         id='status-filter-section',

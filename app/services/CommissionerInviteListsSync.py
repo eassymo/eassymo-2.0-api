@@ -1,27 +1,22 @@
 """List mutations for commissioner ↔ invited-group relationships — no commissioner invite imports."""
 
-from typing import Iterable
+from typing import Iterable, Optional
 
 from app.repositories import ListsRepository as listsRepository
 
 
 def strip_invited_from_commissionables_list(
-    inviting_user_uid: str,
     commissioner_group_id: str,
     invited_group_id: str,
+    initiating_user_uid: Optional[str] = None,
 ) -> None:
-    user_lists = list(
-        listsRepository.find(
-            {"user_uid": inviting_user_uid, "group_id": commissioner_group_id},
-        ),
+    """Strip `invited_group_id` from every «Comisionables» list belonging to `commissioner_group_id`."""
+    docs: Iterable[dict] = listsRepository.find(
+        {"group_id": commissioner_group_id, "name": "Comisionables"},
     )
-    commissionable_list = [
-        u for u in user_lists if u.get("name") == "Comisionables"
-    ]
-    if not commissionable_list:
-        return
-    cid = str(commissionable_list[0]["_id"])
-    listsRepository.remove_group_from_list(cid, invited_group_id)
+    for doc in docs:
+        cid = str(doc["_id"])
+        listsRepository.remove_group_from_list(cid, invited_group_id)
 
 
 def strip_commissioner_from_all_comisionistas_lists(

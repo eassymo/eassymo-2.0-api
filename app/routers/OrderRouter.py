@@ -331,12 +331,19 @@ def _order_allowed_groups_and_uids(order_data: dict) -> tuple[list[str], list[st
     offer_group = order_data.get("offer_group") if isinstance(order_data.get("offer_group"), dict) else {}
     request_group = order_data.get("request_group") if isinstance(order_data.get("request_group"), dict) else {}
     part_request = order_data.get("part_request") if isinstance(order_data.get("part_request"), dict) else {}
+    cc_posted = offer.get("call_center_that_posted_offer")
+    cc_posted_id = (
+        cc_posted.get("_id") or cc_posted.get("id")
+        if isinstance(cc_posted, dict)
+        else (str(cc_posted) if cc_posted else None)
+    )
     group_ids = [
         offer_group.get("_id"),
         offer.get("group_id"),
         request_group.get("_id"),
         part_request.get("creatorGroup"),
         part_request.get("commissioner_group"),
+        cc_posted_id,
         order_data.get("group"),
     ]
     delivery_assignment = (

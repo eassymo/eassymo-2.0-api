@@ -17,7 +17,7 @@ CASES = [
      "Nueva oferta de Refaccionaria Autopartes Alex", "Conjunto de rotor de disco de freno · $1,250", "buy", None),
     ("WORKSHOP_PENDING_APPROVAL", nc.create_offer_workshop_approval,
      dict(store_name="AUTOPARTES ALEX", part_name="Conjunto De Rotor", price=1250, offer_id="of1"),
-     "Una oferta espera tu aprobación", "Conjunto de rotor · $1,250 · Autopartes Alex", "buy", "offer:of1:approve"),
+     "Una oferta espera tu aprobación", "Conjunto de rotor · $1,250 · Autopartes Alex", "buy", "offer:of1:workshop_approve"),
     ("OFFER_SELECTED_BY_COMMISSIONER", nc.create_offer_selected_by_commissioner_to_origin_group_notification,
      dict(store_name="AUTOPARTES ALEX", part_name="Árbol De Levas", order_id=ORDER, price=450),
      "Tu comisionado pidió una pieza", "Árbol de levas · $450 · Autopartes Alex", "buy", None),

@@ -300,7 +300,8 @@ def test_callcenter_names_one_query_only_for_groups_with_users():
     parts = [_part("r1", "Filtro", sellers)]
     cc = [{"group_id": "s7", "user_id": "cc-u", "callcenter_id": "cc1"}]
     sent, lookup, find_by_id = _run_fanout(parts, [], sellers, cc_users=cc)
-    lookup.assert_called_once_with(["s7"])
+    lookup.assert_called_once()
+    assert set(lookup.call_args.args[0]) == {"s7", "cc1"}
     find_by_id.assert_not_called()
     assert len(sent) == 1
 

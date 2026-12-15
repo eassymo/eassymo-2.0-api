@@ -1067,7 +1067,6 @@ def __filter_part_offer_by_request_id(offers: List[Offer], request: PartRequest,
                 if (
                     _offer_status_value(offer) != OfferStatus.pending_approval.value
                     or has_commissioner
-                    or _offer_posted_via_call_center(offer)
                 )
             ]
 
@@ -2019,6 +2018,11 @@ def join_seller_to_part_request(parent_request_id: str | None, new_seller_group_
         for part_request in pending:
             subs = list(part_request.subscribedSellers or [])
             followers = part_request.subscribedFollowers
+            expanded_join = expand_subscribed_sellers_with_accepted_comisionados(
+                [new_seller_group_id],
+                creator_group_id=part_request.creatorGroup,
+            )
+            candidate_sellers = list(dict.fromkeys([*subs, *expanded_join]))
             decision = None
             if part_request.origin != "mostrador":
                 previous_audience = sellerReachService.audience(subs, followers)
@@ -2031,7 +2035,7 @@ def join_seller_to_part_request(parent_request_id: str | None, new_seller_group_
                     decision = sellerReachService.decide(
                         part_request.creatorGroup,
                         part_request.id,
-                        sellerReachService.audience([*subs, new_seller_group_id], followers),
+                        sellerReachService.audience(candidate_sellers, followers),
                         previous_audience,
                         current_tier,
                         now,
@@ -2044,7 +2048,7 @@ def join_seller_to_part_request(parent_request_id: str | None, new_seller_group_
                     continue
                 if decision["tier"] == "wide" and current_tier != "wide":
                     reserved.append((part_request.creatorGroup, decision["day"], part_request.id))
-            planned.append((part_request, decision))
+            planned.append((part_request, decision, candidate_sellers))
 
         if not planned:
             raise sellerReachService.SellerReachError(
@@ -2055,8 +2059,8 @@ def join_seller_to_part_request(parent_request_id: str | None, new_seller_group_
 
         # Phase 2: write. A slot leaves `reserved` only once its doc is written.
         edited_part_request_ids: List[str] = []
-        for part_request, decision in planned:
-            part_request.subscribedSellers = [*(part_request.subscribedSellers or []), new_seller_group_id]
+        for part_request, decision, candidate_sellers in planned:
+            part_request.subscribedSellers = candidate_sellers
             # Only what joining changes. Writing toJson() back stored createdAt/updatedAt as ISO text.
             edit_payload = {"subscribedSellers": part_request.subscribedSellers, "updatedAt": now}
             if decision is not None:

@@ -1,4 +1,5 @@
 from app.repositories import PartRequestRepository as partRequestRepository
+import math
 from app.repositories import OfferRepository as offerRepository
 from app.repositories import GroupRepository as groupRepository
 from app.repositories import ListsRepository as listRepository
@@ -14,7 +15,7 @@ from datetime import datetime, timedelta
 from app.services import OfferService as offerService
 from app.factories.NotificationsCreator import (
     create_offer_selected_notification, create_offer_selected_by_commissioner_to_origin_group_notification)
-from app.schemas.Notification import Notification
+from app.schemas.Notification import Notification, NotificationType
 from app.utils.notification_routes import order_management_path
 from app.utils.notifications import send_notification
 
@@ -56,19 +57,24 @@ def get_commissioner_offers(
                             for part_request_item in part_requests_data]
 
         part_requests: List[PartRequest] = []
+        creator_group_ids = list(
+            dict.fromkeys(
+                str(pr.get("creatorGroup"))
+                for pr in part_requests_data
+                if pr.get("creatorGroup")
+            )
+        )
+        creator_groups_by_id: Dict[str, GroupSchema] = {}
+        if creator_group_ids:
+            for g_doc in groupRepository.find_many_by_string_ids(creator_group_ids, {"name": 1}):
+                creator_groups_by_id[str(g_doc["_id"])] = GroupSchema(**g_doc)
 
         for part_request_data in part_requests_data:
             part_request = PartRequest(**part_request_data)
-            part_requests.append(
-                part_request
-            )
-
-            creator_group_data = groupRepository.find_by_id(
-                part_request.creatorGroup, {"name": 1})
-
-            if creator_group_data != None:
-                creator_group = GroupSchema(**creator_group_data)
+            creator_group = creator_groups_by_id.get(str(part_request.creatorGroup))
+            if creator_group is not None:
                 part_request.group_info = creator_group
+            part_requests.append(part_request)
 
         if len(part_requests) == 0:
             return []
@@ -91,40 +97,47 @@ def get_commissioner_offers(
                 price_filter["$lte"] = max_price
             additional_filters["price"] = price_filter
 
-        date_filter = {}
-        
+        dt_range: Dict[str, Any] = {}
+        iso_range: Dict[str, Any] = {}
+        space_range: Dict[str, Any] = {}
+
         if from_date is not None:
             try:
                 from_datetime = datetime.fromisoformat(from_date.replace('Z', '+00:00'))
-                date_filter["$gte"] = str(from_datetime)
+                dt_range["$gte"] = from_datetime
+                iso_range["$gte"] = from_datetime.isoformat()
+                space_range["$gte"] = str(from_datetime)
             except (ValueError, AttributeError):
                 pass
-        else:
-            """ ten_days_ago = datetime.utcnow() - timedelta(days=10)
-            date_filter["$gte"] = str(ten_days_ago) """
-            
+
         if to_date is not None:
             try:
                 to_datetime = datetime.fromisoformat(to_date.replace('Z', '+00:00'))
-                date_filter["$lte"] = str(to_datetime)
+                dt_range["$lte"] = to_datetime
+                iso_range["$lte"] = to_datetime.isoformat()
+                space_range["$lte"] = str(to_datetime)
             except (ValueError, AttributeError):
                 pass
-                
-        if date_filter:
-            additional_filters["createdAt"] = date_filter
+
+        if dt_range:
+            additional_filters["$or"] = [
+                {"createdAt": dt_range},
+                {"createdAt": iso_range},
+                {"createdAt": space_range},
+            ]
 
         if offer_status is not None and offer_status.strip():
             try:
-                status_list = [status.strip() for status in offer_status.split(',') if status.strip()]
-                
+                status_list = [st.strip() for st in offer_status.split(',') if st.strip()]
+
                 valid_statuses = []
-                for status in status_list:
+                for st in status_list:
                     try:
-                        status_value = OfferStatus(status).value
+                        status_value = OfferStatus(st).value
                         valid_statuses.append(status_value)
                     except ValueError:
                         continue
-                
+
                 if valid_statuses:
                     if len(valid_statuses) == 1:
                         additional_filters["status"] = valid_statuses[0]
@@ -196,9 +209,7 @@ def get_commissioner_offers(
                 if include_offer:
                     filtered_offers.append(offer)
             
-            # If search was applied and we have filtered results, use them
-            if filtered_offers:
-                offers = filtered_offers
+            offers = filtered_offers
 
         for offer in offers:
             for part_request in part_requests:
@@ -232,8 +243,13 @@ def get_commissioner_offers(
             })
 
         return formatted_response
-    except (PyMongoError, HTTPException) as e:
-        raise HTTPException(e)
+    except HTTPException:
+        raise
+    except PyMongoError as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(e),
+        )
 
 
 def __get_groups_connected_to_commissioner(commissioner_id: str):
@@ -247,85 +263,104 @@ def __get_groups_connected_to_commissioner(commissioner_id: str):
             groups_list.extend(groups)
 
         return groups_list
-    except HTTPException as e:
-        raise HTTPException(e)
+    except HTTPException:
+        raise
+
+
+_ACTIVE_SIBLING_OFFER_STATUSES = {
+    OfferStatus.created,
+    OfferStatus.pending_approval,
+    OfferStatus.workshop_approval_pending,
+    OfferStatus.pending_changes,
+}
 
 
 def accept_commissioner_offer(offer_id: str, user_token: str, group_selected: str, new_price: float):
     try:
         offer_data = offerRepository.find_offer_by_id(offer_id)
 
-        if offer_data == None:
+        if offer_data is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                                 detail=f'No offer was found with id {offer_id}')
         offer = Offer(**offer_data)
 
-        if new_price < offer.price:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
-                                detail=f'The price should be equal or higher than the original offer price')
-
         part_request_data = list(
             partRequestRepository.find_by_id(offer.request_id))
 
-        if part_request_data == None or len(part_request_data) == 0:
+        if part_request_data is None or len(part_request_data) == 0:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                                 detail=f'No request was found with id {offer.request_id}')
 
         part_request: PartRequest = PartRequest(**part_request_data[0])
 
-        if group_selected != part_request.commissioner_group:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                                detail=f'This commissioner is not authorized to accept this offer')
+        if str(group_selected) != str(part_request.commissioner_group):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                detail='This commissioner is not authorized to accept this offer')
+
+        offer_status_val = offer.status.value if isinstance(offer.status, OfferStatus) else str(offer.status)
+        if offer_status_val not in (OfferStatus.pending_approval.value, OfferStatus.created.value):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail='Esta oferta ya no puede ser aceptada.',
+            )
+
+        if not isinstance(new_price, (int, float)) or isinstance(new_price, bool) or not math.isfinite(new_price) or new_price <= 0:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail='Invalid price')
+
+        if new_price < offer.price:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail='The price should be equal or higher than the original offer price')
 
         group_selected_data = groupRepository.find_by_id(group_selected)
-
-        group: GroupSchema
-        if group_selected_data != None:
+        store_name = ""
+        if group_selected_data is not None:
             group = GroupSchema(**group_selected_data)
+            store_name = group.name or ""
 
+        # Set commissioner_price ONLY on the winning offer before creating the order.
+        offer.commissioner_price = new_price
+        offerService.edit_offer(offer.id, offer)
+
+        # Transition active sibling offers to Rejected without touching their commissioner_price.
         part_request_offers_list = list(
             offerRepository.find({"request_id": offer.request_id}))
 
-        rejected_ids: List[str] = []
-
         for offer_data_item in part_request_offers_list:
             offer_item = Offer(**offer_data_item)
+            if str(offer_item.id) == str(offer.id):
+                continue
+            if offer_item.status in _ACTIVE_SIBLING_OFFER_STATUSES:
+                offer_item.update_status(OfferStatus.rejected)
+                offerService.edit_offer(offer_item.id, offer_item)
 
-            offer_item.commissioner_price = new_price
-
-            offer_item.update_status(OfferStatus.rejected)
-            edited_offer = offerService.edit_offer(offer_item.id, offer_item)
-
-            rejected_ids.append(edited_offer["_id"])
-
-        # once we accept the offer we must generate the order
+        # Select the winning offer and generate the order (also notifies the winning seller once).
         offerService.change_offer_status(
             offer.request_id, offer_id=offer.id, status=OfferStatus.selected.value, user_token=user_token)
 
-        oder_data = orderRepository.find_one({"offer._id": offer.id})
+        order_data = orderRepository.find_one({"offer._id": offer.id})
 
-        if offer_data != None:
-            order = Order(**oder_data)
+        if order_data is not None:
+            order = Order(**order_data)
 
-            __build_and_send_offer_group_notifications(
-                offer.group_id, order, store_name=group.name, user_token=user_token)
             __build_and_send_request_creator_accepted_offer_notification(
                 request_group=part_request.creatorGroup,
                 order=order,
-                store_name=group.name,
-                user_token=user_token
+                store_name=store_name,
+                user_token=user_token,
+                price=new_price,
             )
 
             return {
-                "status": offer.status,
+                "status": OfferStatus.selected.value,
                 "offerId": offer.id,
                 "orderId": order.id
             }
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail='Error while creating order')
-    except HTTPException as e:
-        raise HTTPException(e)
+    except HTTPException:
+        raise
 
 
 def __build_and_send_offer_group_notifications(
@@ -338,7 +373,7 @@ def __build_and_send_offer_group_notifications(
         offer_creator_user_list = groupRepository.find_users_by_group_id(
             offer_creator_group_id)
 
-        if offer_creator_user_list == None:
+        if offer_creator_user_list is None:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                                 detail='Cannot find users to notify')
 
@@ -351,8 +386,8 @@ def __build_and_send_offer_group_notifications(
                 store_name=store_name,
                 user_token=user_token,
             )
-    except HTTPException as e:
-        raise HTTPException(e)
+    except HTTPException:
+        raise
 
 
 def build_and_send_notification(
@@ -400,25 +435,26 @@ def __build_and_send_request_creator_accepted_offer_notification(
     request_group: str,
     order: Order,
     store_name: str,
-    user_token: str
+    user_token: str,
+    price: Optional[float] = None,
 ):
     try:
         request_creator_user_list = groupRepository.find_users_by_group_id(
             request_group)
 
-        if request_creator_user_list == None:
+        if request_creator_user_list is None:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                                 detail='Cannot find users from request origin to notify')
 
-        for user_id in request_creator_user_list.get("users"):
-
+        for user_id in request_creator_user_list.get("users") or []:
             build_and_accepted_offer_notification_for_req_creator(
                 user_id=user_id,
                 group_id=request_group,
                 order_id=order.id,
                 part_name=order.part_request.part.get("tipoParteDescripcion"),
                 store_name=store_name,
-                user_token=user_token
+                user_token=user_token,
+                price=price,
             )
 
     except Exception as e:
@@ -431,24 +467,30 @@ def build_and_accepted_offer_notification_for_req_creator(
         order_id: str,
         store_name: str,
         part_name: str,
-        user_token: str
+        user_token: str,
+        price: Optional[float] = None,
 ):
     try:
-        if not user_id:
+        if isinstance(user_id, dict):
+            owner_id = user_id.get("_id") or user_id.get("uid") or user_id.get("id")
+        else:
+            owner_id = user_id
+
+        if not owner_id:
             print(f"⚠️ Warning: Invalid user_id format: {user_id}")
             return
 
-        notification: Notification
-
         notification = create_offer_selected_by_commissioner_to_origin_group_notification(
             order_id=order_id,
-            owner=user_id,
+            owner=owner_id,
             store_name=store_name,
             owner_group=group_id,
             part_name=part_name,
             navigate_to_url=order_management_path(order_id),
-            meta_data={"orderId": order_id}
+            meta_data={"orderId": order_id},
+            price=price,
         )
+        notification.type = NotificationType.OFFER_SELECTED_BY_COMMISSIONER_TO_ORIGIN_GROUP
 
         send_notification(notification, user_token)
     except Exception as e:
@@ -467,5 +509,10 @@ def get_commissioner_orders(commissioner_id: str):
             return [order.toJson() for order in orders]
 
         return []
-    except (PyMongoError, HTTPException) as e:
-        raise HTTPException(e)
+    except HTTPException:
+        raise
+    except PyMongoError as e:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=str(e),
+        )

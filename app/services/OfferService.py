@@ -43,7 +43,49 @@ def _group_acts_as_callcenter(group: GroupSchema) -> bool:
     return len(callCenterConnectionRepository.find({"callcenter_id": group.id})) > 0
 
 
-def insert(payload: Offer, user_token: str):
+def _extract_callcenter_id(payload: Offer) -> Optional[str]:
+    cc_info = getattr(payload, "call_center_that_posted_offer", None)
+    if not cc_info:
+        return None
+    if isinstance(cc_info, dict):
+        raw = cc_info.get("_id") or cc_info.get("id")
+    else:
+        raw = getattr(cc_info, "id", None) or getattr(cc_info, "_id", None)
+    raw_s = str(raw).strip() if raw else ""
+    return raw_s or None
+
+
+def _enforce_callcenter_offer_rules(
+    payload: Offer,
+    part_request: Optional[PartRequest],
+    request: Optional[Request] = None,
+) -> None:
+    cc_id = _extract_callcenter_id(payload)
+    if not cc_id:
+        return
+    from app.dependencies import associate_auth, group_auth
+
+    if request is not None and not group_auth.is_super_admin_request(request):
+        caller_uid = group_auth.require_authenticated_uid(request)
+        if not group_auth.user_belongs_to_group(caller_uid, cc_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="No perteneces a este call center.",
+            )
+    if not associate_auth.assert_callcenter_manages_store(cc_id, str(payload.group_id or "")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Tu call center no está vinculado a esta tienda.",
+        )
+    if isinstance(part_request, dict):
+        has_commissioner = bool(part_request.get("commissioner_group"))
+    else:
+        has_commissioner = part_request is not None and part_request.commissioner_group is not None
+    if not has_commissioner and _status_value(payload.status) == OfferStatus.created.value:
+        payload.status = OfferStatus.pending_approval
+
+
+def insert(payload: Offer, user_token: str, request: Optional[Request] = None):
     try:
         if payload.offer_group_uid == None:
             offer_group_uid = str(uuid4())
@@ -66,6 +108,16 @@ def insert(payload: Offer, user_token: str):
             else:
                 raise ValueError(f"Invalid offer type: {type(payload.status)}")
 
+        part_request_data = partRequestRepository.find_one_by_id(
+            payload.request_id)
+
+        part_request: PartRequest | None = None
+
+        if part_request_data != None:
+            part_request = PartRequest(**part_request_data)
+
+        _enforce_callcenter_offer_rules(payload, part_request, request=request)
+
         brand_payload = Brand(label=payload.brand, user_uid=payload.user_uid)
         brandService.insert(brand_payload)
 
@@ -83,26 +135,22 @@ def insert(payload: Offer, user_token: str):
 
         payload.createdAt = datetime.now(ZoneInfo('UTC'))
 
-        part_request_data = partRequestRepository.find_one_by_id(
-            payload.request_id)
-
-        part_request: PartRequest | None = None
-
-        if part_request_data != None:
-            part_request = PartRequest(**part_request_data)
-
-            if part_request.commissioner_group != None:
-                payload.status = OfferStatus.workshop_approval_pending
-
-                __send_workshop_notification_for_approval(
-                    part_request.creatorGroup, part_request, payload, user_token)
+        send_workshop_approval = False
+        if part_request is not None and part_request.commissioner_group != None:
+            payload.status = OfferStatus.workshop_approval_pending
+            send_workshop_approval = True
 
         offer_payload = payload.toJson()
 
         offer_payload.pop('_id')
 
         inserted_id = offerRepository.insert(offer_payload).inserted_id
+        payload.id = str(inserted_id)
         _resolve_decisions_quietly(f"request:{payload.request_id}:quote:{payload.group_id}")
+
+        if send_workshop_approval and part_request is not None:
+            __send_workshop_notification_for_approval(
+                part_request.creatorGroup, part_request, payload, user_token)
 
         if part_request is not None:
             from app.services import notification_fanout
@@ -114,6 +162,8 @@ def insert(payload: Offer, user_token: str):
             )
 
         return str(inserted_id)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f'Error while creating offer Error: {e}')
@@ -483,8 +533,44 @@ def find_request_offers_by_groups(request_id: str):
     }
 
 
-def edit_offer(offer_uid: str, payload: Offer):
+def edit_offer(offer_uid: str, payload: Offer, request: Optional[Request] = None):
     try:
+        if request is not None:
+            existing_doc = None
+            try:
+                existing_doc = offerRepository.find_offer_by_id(offer_uid)
+            except Exception:
+                existing_doc = None
+            existing_cc = (
+                existing_doc.get("call_center_that_posted_offer")
+                if isinstance(existing_doc, dict)
+                else None
+            )
+            if existing_cc and not _extract_callcenter_id(payload):
+                if isinstance(existing_cc, dict):
+                    try:
+                        payload.call_center_that_posted_offer = GroupSchema(**existing_cc)
+                    except Exception:
+                        payload.call_center_that_posted_offer = existing_cc
+                else:
+                    payload.call_center_that_posted_offer = existing_cc
+
+            cc_id = _extract_callcenter_id(payload)
+            if not cc_id:
+                group_selected = request.headers.get("groupSelected") or request.headers.get("groupselected")
+                if group_selected and str(group_selected) != str(payload.group_id or ""):
+                    sel_group = groupRepository.find_by_id(str(group_selected))
+                    if isinstance(sel_group, dict) and sel_group.get("is_callcenter"):
+                        payload.call_center_that_posted_offer = GroupSchema(**sel_group)
+                        cc_id = str(group_selected)
+
+            if cc_id:
+                part_request_data = (
+                    partRequestRepository.find_one_by_id(payload.request_id)
+                    if getattr(payload, "request_id", None)
+                    else None
+                )
+                _enforce_callcenter_offer_rules(payload, part_request_data, request=request)
 
         offer_json = payload.toJson()
         offer_json.pop("_id")
@@ -639,6 +725,8 @@ def change_offer_status(request_id: str, offer_id: str, status: str, user_token:
         if previous_status in (OfferStatus.pending_approval, OfferStatus.workshop_approval_pending) \
                 and offer_status != previous_status:
             _resolve_decisions_quietly(f"offer:{offer_id}:approve")
+            if previous_status == OfferStatus.workshop_approval_pending:
+                _resolve_decisions_quietly(f"offer:{offer_id}:workshop_approve")
 
         if len(order_id) > 0:
             offer_json["order_id"] = order_id

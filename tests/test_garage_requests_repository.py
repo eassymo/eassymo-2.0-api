@@ -58,7 +58,7 @@ def test_shop_that_posted_an_offer_participates():
         assert repo.shop_participates(CAR, SELLER) is True
     flt = db["Offers"].filters[0]
     assert flt["request_id"] == {"$in": ["r1"]}
-    assert {"group_id": SELLER} in flt["$or"] and {"call_center_that_posted_offer": SELLER} in flt["$or"]
+    assert {"group_id": SELLER} in flt["$or"] and {"call_center_that_posted_offer._id": SELLER} in flt["$or"]
 
 
 def test_unrelated_shop_or_car_without_live_requests_does_not_participate():

@@ -41,6 +41,7 @@ class DecisionState:
     orders: Dict[str, dict] = field(default_factory=dict)
     folios: Dict[str, dict] = field(default_factory=dict)
     offers: Dict[str, dict] = field(default_factory=dict)
+    commissioner_invites: Dict[str, dict] = field(default_factory=dict)
 
 
 def _parse(key: str) -> Tuple[str, List[str]]:
@@ -55,6 +56,10 @@ def _parse(key: str) -> Tuple[str, List[str]]:
         return "folio", [parts[1]]
     if parts[0] == "offer" and len(parts) == 3 and parts[2] == "approve":
         return "approve", [parts[1]]
+    if parts[0] == "offer" and len(parts) == 3 and parts[2] == "workshop_approve":
+        return "workshop_approve", [parts[1]]
+    if parts[0] == "commissioner_invite" and len(parts) == 2 and parts[1]:
+        return "commissioner_invite", [parts[1]]
     return "", []
 
 
@@ -81,6 +86,12 @@ def is_settled(key: str, state: DecisionState, now: datetime, asked_at: Optional
     if kind == "approve":
         offer = state.offers.get(ids[0])
         return offer is None or offer.get("status") not in AWAITING_APPROVAL
+    if kind == "workshop_approve":
+        offer = state.offers.get(ids[0])
+        return offer is None or offer.get("status") != "Workshop_Approval_Pending"
+    if kind == "commissioner_invite":
+        invite = state.commissioner_invites.get(ids[0])
+        return invite is None or invite.get("status") != "PENDING"
     return False
 
 
@@ -109,6 +120,7 @@ def load_state(keys: Iterable[str]) -> DecisionState:
     order_ids: Set[str] = set()
     folio_ids: Set[str] = set()
     offer_ids: Set[str] = set()
+    commissioner_invite_ids: Set[str] = set()
     for key in keys:
         kind, ids = _parse(key)
         if kind == "quote":
@@ -120,8 +132,10 @@ def load_state(keys: Iterable[str]) -> DecisionState:
             order_ids.add(ids[0])
         elif kind == "folio":
             folio_ids.add(ids[0])
-        elif kind == "approve":
+        elif kind in ("approve", "workshop_approve"):
             offer_ids.add(ids[0])
+        elif kind == "commissioner_invite":
+            commissioner_invite_ids.add(ids[0])
 
     request_ids = {rid for rid in request_ids if _object_ids([rid])}
     state = DecisionState(requests=_by_id("PartRequests", request_ids))
@@ -157,6 +171,8 @@ def load_state(keys: Iterable[str]) -> DecisionState:
         state.folios = _by_id("MostradorFolios", folio_ids)
     if offer_ids:
         state.offers = _by_id("Offers", offer_ids)
+    if commissioner_invite_ids:
+        state.commissioner_invites = _by_id("CommissionerInvites", commissioner_invite_ids)
     return state
 
 
