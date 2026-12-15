@@ -24,6 +24,8 @@ def structured_notification(
     action: Optional[Dict[str, str]] = None,
     decision_key: Optional[str] = None,
     visible_roles: Optional[List[str]] = None,
+    callcenter_id: Optional[str] = None,
+    callcenter_name: Optional[str] = None,
 ) -> Notification:
     """A v2 notice: title/body/side drive the screen and the push; message stays for older clients."""
     return Notification(
@@ -41,6 +43,8 @@ def structured_notification(
         navigateToUrl=navigate_to_url,
         read=False,
         metaData=meta_data,
+        callcenterId=callcenter_id,
+        callcenterName=callcenter_name,
     )
 
 
@@ -238,7 +242,7 @@ def create_offer_workshop_approval(
         body=_join(sentence_case(part_name), _money(price), display_name(store_name)),
         side="buy", vehicle=vehicle,
         action={"label": "Revisar", "href": navigate_to_url},
-        decision_key=f"offer:{offer_id}:approve" if offer_id else None,
+        decision_key=f"offer:{offer_id}:workshop_approve" if offer_id else None,
         owner=owner, owner_group=owner_group, visible_roles=visible_roles,
         navigate_to_url=navigate_to_url, meta_data=meta_data,
     )
@@ -307,7 +311,7 @@ def create_offer_selected_by_commissioner_to_origin_group_notification(
 ) -> Notification:
     # store_name is the commissioner (kept for call sites); the seller is shown when known.
     return structured_notification(
-        type=NotificationType.OFFER_SELECTED,
+        type=NotificationType.OFFER_SELECTED_BY_COMMISSIONER_TO_ORIGIN_GROUP,
         title="Tu comisionado pidió una pieza",
         body=_join(sentence_case(part_name), _money(price), display_name(seller_name or store_name)),
         side="buy", vehicle=vehicle,
@@ -487,6 +491,8 @@ def create_callcenter_connected_group_selected_notification(
     visible_roles: Optional[List[str]] = None,
     *,
     vehicle: str = "",
+    callcenter_id: Optional[str] = None,
+    callcenter_name: Optional[str] = None,
 ) -> Notification:
     part_description = (meta_data.get("partRequest") or {}).get("part", {}).get("tipoParteDescripcion", "")
     return structured_notification(
@@ -496,6 +502,8 @@ def create_callcenter_connected_group_selected_notification(
         side="sell", vehicle=vehicle,
         owner=owner, owner_group=owner_group, visible_roles=visible_roles,
         navigate_to_url=navigate_to_url, meta_data=meta_data,
+        callcenter_id=callcenter_id or owner_group,
+        callcenter_name=callcenter_name,
     )
 
 
@@ -508,6 +516,8 @@ def create_callcenter_batch_notification(
     meta_data: Dict[str, Any],
     *,
     vehicle: str = "",
+    callcenter_id: Optional[str] = None,
+    callcenter_name: Optional[str] = None,
 ) -> Notification:
     """One notice for every part of a send that a call-center group received."""
     part_names = [n for n in part_names if n]
@@ -515,7 +525,15 @@ def create_callcenter_batch_notification(
         meta = {**meta_data}
         meta.setdefault("partRequest", {"part": {"tipoParteDescripcion": part_names[0]}})
         return create_callcenter_connected_group_selected_notification(
-            invited_group_name, owner, owner_group, navigate_to_url, meta, vehicle=vehicle)
+            invited_group_name,
+            owner,
+            owner_group,
+            navigate_to_url,
+            meta,
+            vehicle=vehicle,
+            callcenter_id=callcenter_id or owner_group,
+            callcenter_name=callcenter_name,
+        )
     return structured_notification(
         type=NotificationType.CALLCENTER_CONNECTED_GROUP_SELECTED_FOR_REQUEST,
         title=f"{display_name(invited_group_name)} recibió {len(part_names)} piezas",
@@ -523,6 +541,8 @@ def create_callcenter_batch_notification(
         side="sell", vehicle=vehicle,
         owner=owner, owner_group=owner_group, visible_roles=None,
         navigate_to_url=navigate_to_url, meta_data=meta_data,
+        callcenter_id=callcenter_id or owner_group,
+        callcenter_name=callcenter_name,
     )
 
 
@@ -538,6 +558,7 @@ def create_offer_approval_request_notification(
     price: Optional[float] = None,
     vehicle: str = "",
     offer_id: Optional[str] = None,
+    callcenter_id: Optional[str] = None,
 ) -> Notification:
     offer_id = offer_id or meta_data.get("offerId")
     detail = _join(sentence_case(part_name), _money(price))
@@ -550,6 +571,8 @@ def create_offer_approval_request_notification(
         decision_key=f"offer:{offer_id}:approve" if offer_id else None,
         owner=owner, owner_group=owner_group, visible_roles=visible_roles,
         navigate_to_url=navigate_to_url, meta_data=meta_data,
+        callcenter_id=callcenter_id,
+        callcenter_name=call_center_name,
     )
 
 
@@ -563,6 +586,8 @@ def create_callcenter_offer_approval_approved_notification(
     visible_roles: Optional[List[str]] = None,
     *,
     vehicle: str = "",
+    callcenter_id: Optional[str] = None,
+    callcenter_name: Optional[str] = None,
 ) -> Notification:
     return structured_notification(
         type=NotificationType.CALLCENTER_OFFER_APPROVAL_APPROVED,
@@ -571,6 +596,8 @@ def create_callcenter_offer_approval_approved_notification(
         side="sell", vehicle=vehicle,
         owner=owner, owner_group=owner_group, visible_roles=visible_roles,
         navigate_to_url=navigate_to_url, meta_data=meta_data,
+        callcenter_id=callcenter_id or owner_group,
+        callcenter_name=callcenter_name,
     )
 
 

@@ -101,6 +101,7 @@ class Offer(BaseModel):
             data["group_info"] = self.group_info.toJson()
 
         if data.get("call_center_that_posted_offer") is not None and self.call_center_that_posted_offer is not None:
-            data["call_center_that_posted_offer"] = self.call_center_that_posted_offer.toJson()
+            cc_obj = self.call_center_that_posted_offer
+            data["call_center_that_posted_offer"] = cc_obj.toJson() if hasattr(cc_obj, "toJson") else cc_obj
 
         return data

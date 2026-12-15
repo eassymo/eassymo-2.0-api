@@ -21,7 +21,7 @@ def insert(request: Request, payload: Offer = Body(...)):
         if authorization and authorization.startswith("Bearer "):
             user_token = authorization.replace("Bearer ", "")
 
-        response = offerService.insert(payload, user_token)
+        response = offerService.insert(payload, user_token, request=request)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
     except Exception as e:
         return error_json_response(e)
@@ -75,9 +75,9 @@ def get_offers_by_groups(request: Request, request_id: str):
 
 
 @offerRouter.put("/edit-offer/{offer_uid}", description="Edit an offer", tags=["Offers"])
-def edit_offer(offer_uid: str, payload: Offer = Body(...)):
+def edit_offer(request: Request, offer_uid: str, payload: Offer = Body(...)):
     try:
-        response = offerService.edit_offer(offer_uid, payload)
+        response = offerService.edit_offer(offer_uid, payload, request=request)
         serialized_response = jsonable_encoder(response)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(serialized_response))
     except Exception as e:

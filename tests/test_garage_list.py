@@ -332,7 +332,7 @@ def test_one_part_with_three_offers():
     assert pending["withOffers"] == 1 and pending["offers"] == 3
 
 
-def test_pending_approval_counts_with_commissioner_or_call_center_only():
+def test_pending_approval_counts_with_commissioner_only():
     car = _car()
     plain = _req(car, name="A")
     commissioned = _req(car, name="B", commissioner_group="64b7f0f0f0f0f0f0f0f0f0aa")
@@ -342,15 +342,15 @@ def test_pending_approval_counts_with_commissioner_or_call_center_only():
               _offer(commissioned, status="Pending_Approval"), _offer(commissioned),
               cc_offer]
     pending = _list(Data([car], [plain, commissioned, via_call_center], offers))["items"][0]["pending"]
-    assert pending["waiting"] == 1          # plain Pending_Approval is not visible to the buyer
-    assert pending["withOffers"] == 2 and pending["offers"] == 3
+    assert pending["waiting"] == 2          # plain and unapproved call-center Pending_Approval stay hidden from buyer
+    assert pending["withOffers"] == 1 and pending["offers"] == 2
 
 
 def test_part_state_pending_approval_rules():
     po = {"status": "Pending_Approval"}
     assert GarageService.part_state({"status": "Created"}, [po], None) == "waiting"
     assert GarageService.part_state({"status": "Created", "commissioner_group": "g1"}, [po], None) == "has_offers"
-    assert GarageService.part_state({"status": "Created"}, [dict(po, call_center_that_posted_offer={"id": "x"})], None) == "has_offers"
+    assert GarageService.part_state({"status": "Created"}, [dict(po, call_center_that_posted_offer={"_id": "x"})], None) == "waiting"
 
 
 def test_database_error_is_a_generic_500_without_the_driver_text():

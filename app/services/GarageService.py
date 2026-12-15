@@ -32,16 +32,16 @@ def _has_id(group) -> bool:
 
 
 def counted_offers(request: dict, offers: list) -> int:
-    """Offers the buyer sees on a part: same rule as the dashboard's offers_amount (PartRequestService
-    __count_offers_for_grouped_dashboard): Created, Workshop_Approval_Pending, and Pending_Approval only when the
-    request has a commissioner_group or the offer was posted by a call center."""
+    """Offers the buyer sees on a part: same rule as the dashboard's offers_amount (dashboard_states
+    count_offers_for_dashboard): Created, Workshop_Approval_Pending, and Pending_Approval only when the
+    request has a commissioner_group (unapproved call-center offers stay hidden until approved to Created)."""
     has_commissioner = bool(str(request.get("commissioner_group") or "").strip())
     n = 0
     for offer in offers:
         status = _enum_value(offer.get("status"))
         if status in ("Created", "Workshop_Approval_Pending"):
             n += 1
-        elif status == "Pending_Approval" and (has_commissioner or _has_id(offer.get("call_center_that_posted_offer"))):
+        elif status == "Pending_Approval" and has_commissioner:
             n += 1
     return n
 

@@ -27,13 +27,13 @@ def test_buyer_offers_when_badge_count_positive():
     assert dashboard_state(_req(), [_offer("Created")], 1) == "offers"
     assert dashboard_state(_req(), [_offer("Workshop_Approval_Pending")], 1) == "offers"
     assert dashboard_state(_req(commissioner="c1"), [_offer("Pending_Approval")], 1) == "offers"
-    assert dashboard_state(_req(), [_offer("Pending_Approval", {"_id": "cc"})], 1) == "offers"
 
 
 def test_buyer_waiting_otherwise():
     assert dashboard_state(_req(), [], 1) == "waiting"
-    # a Pending_Approval offer with no commissioner or call center is hidden from the buyer
+    # a Pending_Approval offer with no commissioner (including unapproved call-center quotes) stays hidden from the buyer
     assert dashboard_state(_req(), [_offer("Pending_Approval")], 1) == "waiting"
+    assert dashboard_state(_req(), [_offer("Pending_Approval", {"_id": "cc"})], 1) == "waiting"
     assert dashboard_state(_req(), [_offer("No_Inventory")], 1) == "waiting"
 
 

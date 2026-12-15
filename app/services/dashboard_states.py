@@ -60,8 +60,8 @@ def count_offers_for_dashboard(offers_for_request: Iterable[Any], request: Any) 
     """
     Dashboard list badge for GET /partRequest/grouped counts:
     - Created,
-    - Pending_Approval when the request has a commissioner or the offer was
-      posted via a call center,
+    - Pending_Approval only when the request has a commissioner (unapproved
+      call-center offers remain hidden from the buyer until approved to Created),
     - Workshop_Approval_Pending (awaiting workshop technical validation).
     """
     has_commissioner = part_request_has_commissioner(request)
@@ -73,7 +73,7 @@ def count_offers_for_dashboard(offers_for_request: Iterable[Any], request: Any) 
         elif sv == OfferStatus.workshop_approval_pending.value:
             n += 1
         elif sv == OfferStatus.pending_approval.value:
-            if has_commissioner or offer_posted_via_call_center(offer):
+            if has_commissioner:
                 n += 1
     return n
 

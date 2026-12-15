@@ -8,23 +8,41 @@ def count_for_vehicle(vehicle_id: str) -> int:
 
 
 def shop_participates(vehicle_id: str, group_id: str) -> bool:
-    """True when the shop sees a live request for this car as a seller: subscribed, commissioner or offer poster."""
+    """True when the shop sees a live request for this car as a seller: subscribed, commissioner, linked call center, or offer poster."""
     group_id = str(group_id)
     rows = list(database.db["PartRequests"].find(
         {"vehicleId": str(vehicle_id), "removed": {"$exists": False}},
         {"subscribedSellers": 1, "commissioner_group": 1}))
+    all_subscribed_sellers = []
     for row in rows:
-        if group_id in [str(s) for s in row.get("subscribedSellers") or []]:
+        sellers = [str(s) for s in row.get("subscribedSellers") or [] if s is not None]
+        if group_id in sellers:
             return True
         if row.get("commissioner_group") is not None and str(row["commissioner_group"]) == group_id:
             return True
+        all_subscribed_sellers.extend(sellers)
     if not rows:
         return False
     posted = database.db["Offers"].find_one(
         {"request_id": {"$in": [str(r["_id"]) for r in rows]},
-         "$or": [{"group_id": group_id}, {"call_center_that_posted_offer": group_id}]},
+         "$or": [{"group_id": group_id}, {"call_center_that_posted_offer._id": group_id}]},
         {"_id": 1})
-    return posted is not None
+    if posted is not None:
+        return True
+    unique_sellers = list(dict.fromkeys(all_subscribed_sellers))
+    if unique_sellers:
+        try:
+            cc_coll = database.db["callcenterConnection"]
+        except KeyError:
+            cc_coll = None
+        if cc_coll is not None:
+            linked = cc_coll.find_one(
+                {"callcenter_id": group_id, "group_id": {"$in": unique_sellers}},
+                {"_id": 1},
+            )
+            if linked is not None:
+                return True
+    return False
 
 
 def sync_vehicle_snapshot(vehicle_id: str, fields: dict) -> int:

@@ -81,27 +81,28 @@ def find(
             clean_user_uid, clean_group_id, clean_specific_uid, clean_stat)
 
         if clean_specific_uid and response:
-            group_ids = []
-            allowed_uids = []
+            from app.dependencies.associate_auth import linked_callcenter_ids_for_groups
             for item in response:
                 if not isinstance(item, dict):
                     continue
+                item_groups = []
+                item_sellers = [s for s in (item.get("subscribedSellers") or []) if s]
                 if item.get("creatorGroup"):
-                    group_ids.append(item.get("creatorGroup"))
+                    item_groups.append(item.get("creatorGroup"))
                 if item.get("commissioner_group"):
-                    group_ids.append(item.get("commissioner_group"))
-                for s in (item.get("subscribedSellers") or []):
-                    group_ids.append(s)
+                    item_groups.append(item.get("commissioner_group"))
+                item_groups.extend(item_sellers)
                 for f in (item.get("subscribedFollowers") or []):
-                    group_ids.append(f)
-                if item.get("creatorUser"):
-                    allowed_uids.append(item.get("creatorUser"))
-            assert_read_any_group_access(
-                request,
-                group_ids,
-                allowed_uids=allowed_uids,
-                detail="No tienes acceso a esta solicitud.",
-            )
+                    item_groups.append(f)
+                if item_sellers:
+                    item_groups.extend(linked_callcenter_ids_for_groups(item_sellers))
+                item_uids = [item.get("creatorUser")] if item.get("creatorUser") else []
+                assert_read_any_group_access(
+                    request,
+                    item_groups,
+                    allowed_uids=item_uids,
+                    detail="No tienes acceso a esta solicitud.",
+                )
 
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
     except Exception as e:
@@ -300,6 +301,7 @@ def find_grouped_by_parent_request_uid(
                     b_groups.append(batch.get("creator_group_id"))
                 if batch.get("creatorGroup"):
                     b_groups.append(batch.get("creatorGroup"))
+                b_sellers = []
                 for pr in (batch.get("part_requests") or []):
                     if not isinstance(pr, dict):
                         continue
@@ -309,10 +311,15 @@ def find_grouped_by_parent_request_uid(
                         b_groups.append(pr.get("commissioner_group"))
                     for s in (pr.get("subscribedSellers") or []):
                         b_groups.append(s)
+                        if s:
+                            b_sellers.append(s)
                     for f in (pr.get("subscribedFollowers") or []):
                         b_groups.append(f)
                     if pr.get("creatorUser"):
                         b_uids.append(pr.get("creatorUser"))
+                if b_sellers:
+                    from app.dependencies.associate_auth import linked_callcenter_ids_for_groups
+                    b_groups.extend(linked_callcenter_ids_for_groups(b_sellers))
                 assert_read_any_group_access(
                     request,
                     b_groups,
@@ -384,7 +391,28 @@ def buyer_route(request: Request, part_request_id: str):
 @partRequestRouter.get("/{id}", response_description="Will return the specific part response")
 def find_by_id(request: Request, id: str):
     try:
+        from app.dependencies.associate_auth import linked_callcenter_ids_for_groups, validate_object_id
+        validate_object_id(id, "id")
         response = partRequestService.find_by_id(id, request)
+        if isinstance(response, dict):
+            item_groups = []
+            item_sellers = [s for s in (response.get("subscribedSellers") or []) if s]
+            if response.get("creatorGroup"):
+                item_groups.append(response.get("creatorGroup"))
+            if response.get("commissioner_group"):
+                item_groups.append(response.get("commissioner_group"))
+            item_groups.extend(item_sellers)
+            for f in (response.get("subscribedFollowers") or []):
+                item_groups.append(f)
+            if item_sellers:
+                item_groups.extend(linked_callcenter_ids_for_groups(item_sellers))
+            item_uids = [response.get("creatorUser")] if response.get("creatorUser") else []
+            assert_read_any_group_access(
+                request,
+                item_groups,
+                allowed_uids=item_uids,
+                detail="No tienes acceso a esta solicitud.",
+            )
         response = {
             **response,
             "createdAt": str(response["createdAt"]),

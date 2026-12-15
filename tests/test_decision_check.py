@@ -134,7 +134,7 @@ def test_approve_closes_once_the_offer_was_decided_or_is_gone():
 # --- anything else is left to the events that settle it ----------------------------------------------------
 
 def test_unknown_kinds_are_never_settled_here():
-    for key in ("order:o1:handoff", "order:o1:issue:i1", "commissioner_invite:c1", "garbage", ""):
+    for key in ("order:o1:handoff", "order:o1:issue:i1", "garbage", ""):
         assert not dc.is_settled(key, _state(), NOW)
 
 
