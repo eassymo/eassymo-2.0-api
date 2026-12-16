@@ -72,6 +72,8 @@ def find_by_request_id_and_group(request_id: str, group_ids: List[str], is_callc
                 "createdAt": 1,
                 "call_center_that_posted_offer": 1,
                 "call_center_user_that_posted_offer": 1,
+                "commissioner_price": 1,
+                "before_change": 1,
             }
         },
         {

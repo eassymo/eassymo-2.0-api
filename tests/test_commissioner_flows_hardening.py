@@ -514,9 +514,63 @@ class TestAcceptCommissionerOfferHardening:
         assert sent_notifications[0].ownerGroup == OID_WORKSHOP
         assert sent_notifications[0].type == NotificationType.OFFER_SELECTED_BY_COMMISSIONER_TO_ORIGIN_GROUP
 
+    def test_accept_offer_leaves_unsent_pending_changes_drafts_untouched(self):
+        draft_oid = str(ObjectId())
+        winning = _make_offer_doc(OID_OFFER_1, price=244.0, status=OfferStatus.pending_approval.value)
+        unsent_draft = _make_offer_doc(draft_oid, price=244.0, status=OfferStatus.pending_changes.value)
+        part_request_doc = _make_part_request_doc()
+        order_doc = {
+            "_id": OID_ORDER,
+            "offer": winning,
+            "part_request": part_request_doc,
+            "status": "WAITING_FOR_CONFIRMATION",
+            "creator_user": "buyer-u1",
+            "group": OID_WORKSHOP,
+        }
+        edited_ids = []
+
+        with (
+            patch.object(CommissionerService.offerRepository, "find_offer_by_id", return_value=winning),
+            patch.object(CommissionerService.partRequestRepository, "find_by_id", return_value=[part_request_doc]),
+            patch.object(
+                CommissionerService.groupRepository,
+                "find_by_id",
+                return_value={"_id": OID_COMM, "name": "Comisionista Ian", "is_commissioner": True},
+            ),
+            patch.object(
+                CommissionerService.offerRepository,
+                "find",
+                return_value=[winning, unsent_draft],
+            ),
+            patch.object(
+                CommissionerService.offerService,
+                "edit_offer",
+                side_effect=lambda oid, obj: edited_ids.append((oid, obj.status)),
+            ),
+            patch.object(CommissionerService.offerService, "change_offer_status"),
+            patch.object(CommissionerService.orderRepository, "find_one", return_value=order_doc),
+            patch.object(
+                CommissionerService.groupRepository,
+                "find_users_by_group_id",
+                return_value={"users": ["buyer-u1"]},
+            ),
+            patch.object(CommissionerService, "send_notification"),
+        ):
+            CommissionerService.accept_commissioner_offer(
+                OID_OFFER_1, user_token="tok", group_selected=OID_COMM, new_price=300.0
+            )
+
+        assert not [c for c in edited_ids if c[0] == draft_oid]
+
     @pytest.mark.parametrize(
         "bad_status",
-        [OfferStatus.selected.value, OfferStatus.rejected.value, OfferStatus.no_inventory.value],
+        [
+            OfferStatus.selected.value,
+            OfferStatus.rejected.value,
+            OfferStatus.no_inventory.value,
+            OfferStatus.workshop_approval_pending.value,
+            OfferStatus.pending_changes.value,
+        ],
     )
     def test_accept_offer_rejects_already_settled_status_with_409(self, bad_status):
         offer_doc = _make_offer_doc(OID_OFFER_1, price=500.0, status=bad_status)
@@ -905,3 +959,401 @@ class TestCommissionerOffersAndFiltersHardening:
         assert has_dt_clause
         assert has_str_clause
         assert captured_additional["status"] == {"$in": ["Pending_Approval", "Selected"]}
+
+
+# ---------------------------------------------------------------------------
+# 6. End-to-End Taller Technical Approval -> Commissioner Pipeline Regressions
+# ---------------------------------------------------------------------------
+
+
+class TestWorkshopApprovalAndCommissionerPipeline:
+    def test_expand_subscribed_sellers_and_commissioner_reach_exclude_creator_group(self):
+        from app.services import PartRequestService as prs
+
+        # Even if creatorGroup is already in subscribed_sellers (e.g. from commissioner list reach),
+        # expand_subscribed_sellers_with_accepted_comisionados and _commissioner_reach must never leave
+        # creatorGroup in subscribedSellers.
+        near_self = SimpleNamespace(id=OID_WORKSHOP)
+        near_other = SimpleNamespace(id=OID_SELLER)
+        with patch.object(
+            prs,
+            "__find_commissioner_group_connections",
+            return_value={"commissioner_groups_from_lists": [near_self, near_other]},
+        ):
+            reach_ids = prs._commissioner_reach(OID_WORKSHOP, OID_COMM)
+        assert OID_WORKSHOP not in reach_ids
+        assert reach_ids == [OID_SELLER]
+
+        with (
+            patch.object(
+                prs.groupRepository,
+                "find_many_by_string_ids",
+                return_value=[{"_id": ObjectId(OID_COMM), "is_commissioner": True}],
+            ),
+            patch.object(
+                prs.commissionerInviteRepository,
+                "find_accepted_invited_group_ids_for_commissioners",
+                return_value=[OID_WORKSHOP, OID_SELLER],
+            ),
+        ):
+            expanded = prs.expand_subscribed_sellers_with_accepted_comisionados(
+                [OID_COMM, OID_WORKSHOP],
+                creator_group_id=OID_WORKSHOP,
+            )
+        assert OID_WORKSHOP not in expanded
+        assert expanded == [OID_COMM, OID_SELLER]
+
+    def test_insert_autosave_draft_on_commissioner_request_stays_pending_changes(self):
+        from app.services import OfferService as osvc
+
+        pr_doc = _make_part_request_doc(OID_REQUEST, creator_group=OID_WORKSHOP, commissioner_group=OID_COMM)
+        draft_payload = Offer(
+            request_id=OID_REQUEST,
+            user_uid="seller-u1",
+            group_id=OID_SELLER,
+            unit_of_measure="Pieza",
+            price=None,
+            brand="WWW",
+            guarantee="",
+            internalComments="",
+            publicComments="",
+            status=OfferStatus.pending_changes,
+        )
+        inserted_docs = []
+
+        def fake_insert(doc):
+            inserted_docs.append(doc)
+            return SimpleNamespace(inserted_id=ObjectId(OID_OFFER_1))
+
+        with (
+            patch.object(osvc.partRequestRepository, "find_one_by_id", return_value=pr_doc),
+            patch.object(osvc.brandService, "insert"),
+            patch.object(osvc.guaranteeService, "insert"),
+            patch.object(
+                osvc.groupRepository,
+                "find_by_id",
+                return_value={"_id": ObjectId(OID_SELLER), "name": "Llantera Garay", "type": 1},
+            ),
+            patch.object(osvc.offerRepository, "insert", side_effect=fake_insert),
+            patch.object(osvc, "_resolve_decisions_quietly"),
+            patch.object(osvc, "build_and_send_notification") as mock_notify,
+        ):
+            osvc.insert(draft_payload, user_token="tok")
+
+        assert len(inserted_docs) == 1
+        assert inserted_docs[0]["status"] == OfferStatus.pending_changes.value
+        mock_notify.assert_not_called()
+
+    def test_edit_offer_sending_draft_on_commissioner_request_coerces_to_workshop_pending_and_preserves_group_info(self):
+        from app.services import OfferService as osvc
+
+        pr_doc = _make_part_request_doc(OID_REQUEST, creator_group=OID_WORKSHOP, commissioner_group=OID_COMM)
+        orig_created_at = "2026-12-15T22:50:00Z"
+        orig_group_info = {"_id": OID_SELLER, "name": "Llantera Garay", "type": 1}
+        stored = {
+            "doc": {
+                "_id": ObjectId(OID_OFFER_1),
+                "request_id": OID_REQUEST,
+                "group_id": OID_SELLER,
+                "user_uid": "seller-u1",
+                "status": OfferStatus.pending_changes.value,
+                "group_info": orig_group_info,
+                "createdAt": orig_created_at,
+                "price": None,
+                "brand": "WWW",
+            }
+        }
+
+        def fake_edit_from(uid, patch_data):
+            before = dict(stored["doc"])
+            stored["doc"] = {**before, **patch_data}
+            return before
+
+        send_payload = Offer(
+            request_id=OID_REQUEST,
+            user_uid="seller-u1",
+            group_id=OID_SELLER,
+            unit_of_measure="Pieza",
+            price=244.0,
+            brand="WWW",
+            code="G7262",
+            guarantee="1 mes",
+            internalComments="",
+            publicComments="Garay",
+            status=OfferStatus.created,
+        )
+
+        with (
+            patch.object(osvc.partRequestRepository, "find_one_by_id", return_value=pr_doc),
+            patch.object(osvc.offerRepository, "edit_offer_from", side_effect=fake_edit_from),
+            patch.object(osvc.brandService, "insert"),
+            patch.object(osvc.guaranteeService, "insert"),
+            patch.object(
+                osvc.groupRepository,
+                "find_users_by_group_id",
+                return_value={"_id": ObjectId(OID_WORKSHOP), "users": ["workshop-u1"]},
+            ),
+            patch.object(osvc, "build_and_send_notification") as mock_notify,
+        ):
+            res = osvc.edit_offer(OID_OFFER_1, send_payload)
+
+        assert res["status"] == OfferStatus.workshop_approval_pending.value
+        assert stored["doc"]["status"] == OfferStatus.workshop_approval_pending.value
+        assert stored["doc"]["group_info"] == orig_group_info
+        assert stored["doc"]["createdAt"] == orig_created_at
+        mock_notify.assert_called_once()
+        assert mock_notify.call_args.kwargs["status"] == OfferStatus.workshop_approval_pending
+        assert mock_notify.call_args.kwargs["group_id"] == OID_WORKSHOP
+        assert mock_notify.call_args.kwargs["store_name"] == "Llantera Garay"
+
+    def test_change_offer_status_workshop_approval_handles_missing_group_info_and_surfaces_to_commissioner(self):
+        from app.services import OfferService as osvc
+
+        pr_doc = _make_part_request_doc(OID_REQUEST, creator_group=OID_WORKSHOP, commissioner_group=OID_COMM)
+        offer_without_group_info = _make_offer_doc(
+            OID_OFFER_1,
+            request_id=OID_REQUEST,
+            group_id=OID_SELLER,
+            price=244.0,
+            status=OfferStatus.workshop_approval_pending.value,
+            brand="WWW",
+        )
+        offer_without_group_info["group_info"] = None
+
+        saved_offer = {}
+
+        def fake_edit_offer(oid, data):
+            saved_offer.update(data)
+            return {"_id": ObjectId(oid), **data}
+
+        sent_notifications = []
+
+        with (
+            patch.object(osvc.partRequestRepository, "find_one_by_id", return_value=pr_doc),
+            patch.object(osvc.offerRepository, "find_offer_by_id", return_value=offer_without_group_info),
+            patch.object(osvc.offerRepository, "edit_offer", side_effect=fake_edit_offer),
+            patch.object(
+                osvc.groupRepository,
+                "find_users_by_group_id",
+                return_value={"_id": ObjectId(OID_COMM), "users": ["comm-u1"]},
+            ),
+            patch.object(
+                osvc.groupRepository,
+                "find_by_id",
+                side_effect=lambda gid, proj=None: (
+                    {"_id": ObjectId(OID_SELLER), "name": "Llantera Garay", "type": 1}
+                    if str(gid) == OID_SELLER
+                    else {"_id": ObjectId(OID_COMM), "name": "Comisionista Norte", "is_commissioner": True}
+                ),
+            ),
+            patch.object(osvc, "_resolve_decisions_quietly"),
+            patch.object(osvc, "send_notification", side_effect=lambda n, t: sent_notifications.append(n)),
+        ):
+            updated = osvc.change_offer_status(OID_REQUEST, OID_OFFER_1, "Pending_Approval", "tok")
+
+        assert updated["status"] == OfferStatus.pending_approval.value
+        assert saved_offer["status"] == OfferStatus.pending_approval.value
+        assert len(sent_notifications) == 1
+        assert sent_notifications[0].navigateToUrl == "/commissioner"
+
+        # Once transitioned to Pending_Approval, CommissionerService.get_commissioner_offers returns it
+        approved_doc = {**offer_without_group_info, **saved_offer, "_id": OID_OFFER_1}
+        with (
+            patch.object(
+                CommissionerService.groupRepository,
+                "find_by_id",
+                return_value={"_id": OID_COMM, "name": "Comisionista Norte", "is_commissioner": True},
+            ),
+            patch.object(
+                CommissionerService.groupRepository,
+                "find_many_by_string_ids",
+                return_value=[{"_id": OID_WORKSHOP, "name": "Refaccionaria Alex"}],
+            ),
+            patch.object(CommissionerService.listRepository, "find_by_user_and_group", return_value=[]),
+            patch.object(CommissionerService.partRequestRepository, "find", return_value=[pr_doc]),
+            patch.object(CommissionerService.offerRepository, "find_by_request_ids", return_value=[approved_doc]),
+        ):
+            comm_groups = CommissionerService.get_commissioner_offers(OID_COMM)
+
+        assert len(comm_groups) == 1
+        assert len(comm_groups[0]["offers"]) == 1
+        assert comm_groups[0]["offers"][0]["_id"] == OID_OFFER_1
+        assert comm_groups[0]["offers"][0]["status"] == OfferStatus.pending_approval.value
+
+    def test_buyer_viewer_ignores_self_offer_owner_group_and_hides_unsent_drafts(self):
+        from app.services import PartRequestService as prs
+
+        pr_doc = _make_part_request_doc(OID_REQUEST, creator_group=OID_WORKSHOP, commissioner_group=OID_COMM)
+        pr_doc["_id"] = ObjectId(OID_REQUEST)
+        draft_offer = {
+            **_make_offer_doc(OID_OFFER_1, request_id=OID_REQUEST, group_id=OID_SELLER, status=OfferStatus.pending_changes.value),
+            "_id": ObjectId(OID_OFFER_1),
+        }
+        workshop_offer = {
+            **_make_offer_doc(OID_OFFER_2, request_id=OID_REQUEST, group_id=OID_SELLER, status=OfferStatus.workshop_approval_pending.value),
+            "_id": ObjectId(OID_OFFER_2),
+        }
+
+        def fake_offer_find(flt, proj=None):
+            # Simulate Mongo filtering on status and group_id
+            docs = [draft_offer, workshop_offer]
+            if "group_id" in flt:
+                docs = [d for d in docs if d["group_id"] == flt["group_id"]]
+            st_flt = flt.get("status")
+            if isinstance(st_flt, str):
+                docs = [d for d in docs if d["status"] == st_flt]
+            elif isinstance(st_flt, dict):
+                if "$ne" in st_flt:
+                    docs = [d for d in docs if d["status"] != st_flt["$ne"]]
+                if "$nin" in st_flt:
+                    docs = [d for d in docs if d["status"] not in st_flt["$nin"]]
+            return docs
+
+        with (
+            patch.object(prs, "_viewer", return_value=("buyer-u1", OID_WORKSHOP, True)),
+            patch.object(prs.listService, "get_followers_not_in_my_lists", return_value=[]),
+            patch.object(prs.offerRepository, "find", side_effect=fake_offer_find),
+            patch.object(
+                prs.groupRepository,
+                "find_many_by_string_ids",
+                return_value=[{"_id": ObjectId(OID_SELLER), "name": "Llantera Garay", "type": 1}],
+            ),
+            patch.object(prs, "__check_if_group_is_favorite", return_value=False),
+            patch.object(prs, "__check_if_group_is_in_non_favorite_list", return_value=False),
+        ):
+            # Buyer accidentally sent offer_owner_group=OID_WORKSHOP (their own group while currentRole=="2")
+            attach_for_viewer = getattr(prs, "__attach_offers_for_viewer")
+            res = attach_for_viewer(
+                MagicMock(),
+                [pr_doc],
+                OID_WORKSHOP,
+                [],
+                None,
+                offer_owner_group=OID_WORKSHOP,
+            )
+
+        assert len(res) == 1
+        returned_ids = [o["_id"] for o in res[0]["offers"]]
+        assert returned_ids == [OID_OFFER_2]
+
+    def test_offers_by_groups_redacts_unordered_price_and_excludes_buyer_and_commissioner_on_commissioner_request(self):
+        from app.services import OfferService as osvc
+
+        pr_doc = _make_part_request_doc(OID_REQUEST, creator_group=OID_WORKSHOP, commissioner_group=OID_COMM)
+        pr_doc["subscribedSellers"] = [OID_SELLER, OID_COMM, OID_WORKSHOP]
+        workshop_offer = {
+            "_id": ObjectId(OID_OFFER_1),
+            "group_id": OID_SELLER,
+            "price": 244.0,
+            "status": OfferStatus.workshop_approval_pending.value,
+            "createdAt": datetime(2026, 12, 15, 22, 59, tzinfo=timezone.utc),
+        }
+
+        with (
+            patch.object(osvc.partRequestRepository, "find_one_by_id", return_value=pr_doc),
+            patch.object(osvc, "_find_existing_order_for_selection", return_value=None),
+            patch.object(osvc.offerRepository, "find_by_request_id_and_group", return_value=[workshop_offer]),
+            patch.object(
+                osvc.requestStatusByGroupRepository,
+                "find_by_request_id_and_groups",
+                return_value=[],
+                create=True,
+            ),
+            patch.object(
+                osvc.groupRepository,
+                "find_many_by_string_ids",
+                return_value=[{"_id": ObjectId(OID_SELLER), "name": "Llantera Garay", "type": 1}],
+            ),
+        ):
+            scoreboard = osvc.find_request_offers_by_groups(OID_REQUEST)
+
+        assert [g["_id"] for g in scoreboard["have_offered"]] == [OID_SELLER]
+        assert scoreboard["have_offered"][0]["offer_summary"]["price"] is None
+        assert scoreboard["have_not_offered"] == []
+
+    def test_wire_redaction_and_multi_option_winning_seller_never_leak_raw_seller_cost(self):
+        from app.services import OfferService as osvc, PartRequestService as prs
+
+        pr_doc = _make_part_request_doc(OID_REQUEST, creator_group=OID_WORKSHOP, commissioner_group=OID_COMM)
+        pr_doc["_id"] = ObjectId(OID_REQUEST)
+        rejected_cheap = {
+            **_make_offer_doc(OID_OFFER_1, request_id=OID_REQUEST, group_id=OID_SELLER, price=200.0, status=OfferStatus.rejected.value),
+            "_id": ObjectId(OID_OFFER_1),
+            "createdAt": datetime(2026, 12, 15, 22, 50, tzinfo=timezone.utc),
+        }
+        selected_winning = {
+            **_make_offer_doc(
+                OID_OFFER_2,
+                request_id=OID_REQUEST,
+                group_id=OID_SELLER,
+                price=280.0,
+                status=OfferStatus.selected.value,
+                commissioner_price=350.0,
+            ),
+            "_id": ObjectId(OID_OFFER_2),
+            "createdAt": datetime(2026, 12, 15, 22, 55, tzinfo=timezone.utc),
+        }
+        active_order = {
+            "_id": ObjectId(OID_ORDER),
+            "offer": {"_id": OID_OFFER_2, "group_id": OID_SELLER, "commissioner_price": 350.0},
+        }
+
+        # 1. RequestMonitor (/offer/offers-by-groups) picks the ordered option and exposes only commissioner_price=350
+        with (
+            patch.object(osvc.partRequestRepository, "find_one_by_id", return_value=pr_doc),
+            patch.object(osvc, "_find_existing_order_for_selection", return_value=active_order),
+            patch.object(
+                osvc.offerRepository,
+                "find_by_request_id_and_group",
+                return_value=[rejected_cheap, selected_winning],
+            ),
+            patch.object(
+                osvc.requestStatusByGroupRepository,
+                "find_by_request_id_and_groups",
+                return_value=[],
+                create=True,
+            ),
+            patch.object(
+                osvc.groupRepository,
+                "find_many_by_string_ids",
+                return_value=[{"_id": ObjectId(OID_SELLER), "name": "Llantera Garay", "type": 1}],
+            ),
+        ):
+            scoreboard = osvc.find_request_offers_by_groups(OID_REQUEST)
+
+        summary = scoreboard["have_offered"][0]["offer_summary"]
+        assert summary["offer_id"] == OID_OFFER_2
+        assert summary["price"] == 350.0
+
+        # 2. Sibling viewer payload redacts raw price on Rejected (None) and exposes only commissioner_price on Selected (350)
+        with (
+            patch.object(prs, "_viewer", return_value=("buyer-u1", OID_WORKSHOP, True)),
+            patch.object(prs.listService, "get_followers_not_in_my_lists", return_value=[]),
+            patch.object(prs.offerRepository, "find", return_value=[rejected_cheap, selected_winning]),
+            patch.object(
+                prs.groupRepository,
+                "find_many_by_string_ids",
+                return_value=[{"_id": ObjectId(OID_SELLER), "name": "Llantera Garay", "type": 1}],
+            ),
+            patch.object(prs, "__check_if_group_is_favorite", return_value=False),
+            patch.object(prs, "__check_if_group_is_in_non_favorite_list", return_value=False),
+        ):
+            attach_for_viewer = getattr(prs, "__attach_offers_for_viewer")
+            viewer_parts = attach_for_viewer(MagicMock(), [pr_doc], OID_WORKSHOP, [], None, None)
+
+        offers_by_id = {o["_id"]: o for o in viewer_parts[0]["offers"]}
+        assert offers_by_id[OID_OFFER_1]["price"] is None
+        assert offers_by_id[OID_OFFER_2]["price"] == 350.0
+
+        # 3. Direct buyer selection bypass via change_offer_status is blocked without commissioner_price
+        unpriced_comm_offer = Offer(**_make_offer_doc(OID_OFFER_3, price=244.0, status=OfferStatus.pending_approval.value))
+        with (
+            patch.object(osvc, "_get_part_request_data", return_value=prs.PartRequest(**pr_doc)),
+            patch.object(osvc, "_get_offer_data", return_value=unpriced_comm_offer),
+        ):
+            with pytest.raises(HTTPException) as exc:
+                osvc.change_offer_status(OID_REQUEST, OID_OFFER_3, "selected", "tok")
+            assert exc.value.status_code == 403
+
+
+

@@ -124,6 +124,8 @@ def expand_subscribed_sellers_with_accepted_comisionados(
     merged: List[str] = []
     merged_set: set[str] = set()
     for gid in normalized:
+        if creator and gid == creator:
+            continue
         if gid not in merged_set:
             merged_set.add(gid)
             merged.append(gid)
@@ -170,11 +172,16 @@ def _commissioner_reach(creator_group: str, commissioner_group: Optional[str]) -
     """Stores near the buyer from the commissioner's lists, added to every part's sellers."""
     if commissioner_group is None:
         return []
+    creator = str(creator_group).strip() if creator_group else ""
     connections = __find_commissioner_group_connections(
         creator_group_id=creator_group,
         commissioner_group_id=commissioner_group
     )
-    return [group.id for group in connections["commissioner_groups_from_lists"]]
+    return [
+        group.id
+        for group in connections["commissioner_groups_from_lists"]
+        if not (creator and str(group.id).strip() == creator)
+    ]
 
 
 def _part_audiences(
@@ -1070,14 +1077,29 @@ def __filter_part_offer_by_request_id(offers: List[Offer], request: PartRequest,
         cv = _normalize_group_id_for_offer_filter(creator_group)
         if gv == cv:
             has_commissioner = _part_request_has_commissioner(request)
-            matching_offers = [
-                offer
-                for offer in matching_offers
-                if (
-                    _offer_status_value(offer) != OfferStatus.pending_approval.value
-                    or has_commissioner
-                )
-            ]
+            filtered: List[Offer] = []
+            for offer in matching_offers:
+                sv = _offer_status_value(offer)
+                if sv in (OfferStatus.pending_changes.value, OfferStatus.no_inventory.value):
+                    continue
+                if sv == OfferStatus.pending_approval.value and not has_commissioner:
+                    continue
+                if has_commissioner:
+                    comm_val = getattr(offer, "commissioner_price", None)
+                    redacted_price = comm_val if sv == OfferStatus.selected.value else None
+                    redacted_comm = comm_val if sv == OfferStatus.selected.value else None
+                    if hasattr(offer, "model_copy"):
+                        offer = offer.model_copy(
+                            update={"price": redacted_price, "commissioner_price": redacted_comm}
+                        )
+                    else:
+                        import copy
+
+                        offer = copy.copy(offer)
+                        offer.price = redacted_price
+                        offer.commissioner_price = redacted_comm
+                filtered.append(offer)
+            matching_offers = filtered
 
     return matching_offers
 
@@ -1413,9 +1435,14 @@ def __attach_offers_for_viewer(
     entries."""
     logged_in_user, store, is_buyer = _viewer(request, creator_group_id)
     if is_buyer:
+        effective_owner_group = (
+            None
+            if offer_owner_group and str(offer_owner_group).strip() == str(creator_group_id).strip()
+            else offer_owner_group
+        )
         return __attach_offers_to_part_requests(
             part_request_data_list, creator_group_id, logged_in_user, filters_dict, status,
-            offer_owner_group=offer_owner_group, skip_removed=True)
+            offer_owner_group=effective_owner_group, skip_removed=True)
     if store:
         return [__store_view(part, store) for part in __attach_offers_to_part_requests(
             part_request_data_list, creator_group_id, logged_in_user, filters_dict, status,
@@ -1462,8 +1489,12 @@ def __attach_offers_to_part_requests(
         if status is not None:
             offer_filters["status"] = status
         elif not offer_owner_group:
-            # The buyer can't pick an offer the store withdrew (it canceled the order); sellers still see theirs.
-            offer_filters["status"] = {"$ne": OfferStatus.no_inventory.value}
+            # The buyer can't pick an offer the store withdrew (No_Inventory) or an unsent draft (Pending_Changes);
+            # unapproved call-center Pending_Approval also stays hidden unless commissioner_group owns the flow.
+            hidden_from_buyer = [OfferStatus.no_inventory.value, OfferStatus.pending_changes.value]
+            if not _part_request_has_commissioner(part_request_data):
+                hidden_from_buyer.append(OfferStatus.pending_approval.value)
+            offer_filters["status"] = {"$nin": hidden_from_buyer}
 
         # A seller asking for their own quoting screen gets only their group's offers, never another seller's.
         if offer_owner_group:
@@ -1491,8 +1522,15 @@ def __attach_offers_to_part_requests(
             ObjectId(offer_group_id)  # a malformed id raises InvalidId, as the per-offer find_by_id did
         group_docs = {str(doc["_id"]): doc for doc in groupRepository.find_many_by_string_ids(offer_group_ids)} \
             if offer_group_ids else {}
+        has_commissioner_part = _part_request_has_commissioner(part_request_data)
         for offer_data in part_request_offers:
             offer_json = Offer(**offer_data).toJson()
+            if not offer_owner_group and has_commissioner_part:
+                if str(offer_json.get("status")) == OfferStatus.selected.value:
+                    offer_json["price"] = offer_json.get("commissioner_price")
+                else:
+                    offer_json["price"] = None
+                    offer_json["commissioner_price"] = None
             group_info = group_docs.get(str(offer_json["group_id"]))
             group = GroupSchema(**group_info)
             offer_json["group_info"] = group.toJson()
@@ -2014,6 +2052,9 @@ def join_seller_to_part_request(parent_request_id: str | None, new_seller_group_
             if part_request.status != PartRequestStatus.CREATED:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
                                     detail="The part request status does not allow this operation")
+            if str(new_seller_group_id).strip() == str(part_request.creatorGroup or "").strip():
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                                    detail="No puedes unirte como proveedor a tu propia solicitud.")
 
         pending = [p for p in part_requests if new_seller_group_id not in (p.subscribedSellers or [])]
         if not pending:
