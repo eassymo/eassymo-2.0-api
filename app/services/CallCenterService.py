@@ -9,6 +9,7 @@ from pymongo.errors import PyMongoError
 from app.repositories import (
     CallCenterConnectionRepository,
     CallCenterManagementListRepository,
+    CallCenterRequestStatusRepository,
     GroupRepository,
     OfferRepository,
     PartRequestRepository,
@@ -45,6 +46,27 @@ def _offer_sort_key(offer: Dict[str, Any], index: int) -> tuple:
     return (ts, index)
 
 
+def _offer_status_str(offer: Dict[str, Any]) -> Optional[str]:
+    raw_status = offer.get("status")
+    if raw_status is None:
+        return None
+    return raw_status.value if hasattr(raw_status, "value") else str(raw_status)
+
+
+def _extract_offer_cc_id(offer: Dict[str, Any]) -> Optional[str]:
+    cc = offer.get("call_center_that_posted_offer")
+    if cc is None:
+        return None
+    if isinstance(cc, dict):
+        val = cc.get("_id") or cc.get("id")
+        return str(val).strip() if val is not None and str(val).strip() else None
+    if isinstance(cc, (str, ObjectId)):
+        s = str(cc).strip()
+        return s if s else None
+    val = getattr(cc, "id", None) or getattr(cc, "_id", None)
+    return str(val).strip() if val is not None and str(val).strip() else None
+
+
 def _build_offer_summary(group_offers: List[Dict[str, Any]]) -> Dict[str, Any]:
     if not group_offers:
         return {
@@ -54,27 +76,56 @@ def _build_offer_summary(group_offers: List[Dict[str, Any]]) -> Dict[str, Any]:
             "latest_price": None,
         }
 
-    latest_index, latest = max(
-        enumerate(group_offers),
+    rejected_offers = [
+        offer for offer in group_offers if _offer_status_str(offer) == "Rejected"
+    ]
+    active_offers = [
+        offer for offer in group_offers if _offer_status_str(offer) != "Rejected"
+    ]
+
+    if active_offers:
+        _, latest = max(
+            enumerate(active_offers),
+            key=lambda item: _offer_sort_key(item[1], item[0]),
+        )
+        latest_status = _offer_status_str(latest)
+        raw_brand = latest.get("brand")
+        latest_brand = str(raw_brand) if raw_brand is not None else None
+        raw_price = latest.get("price")
+        latest_price = (
+            float(raw_price)
+            if isinstance(raw_price, (int, float)) and not isinstance(raw_price, bool)
+            else None
+        )
+        summary: Dict[str, Any] = {
+            "count": len(active_offers),
+            "latest_status": latest_status,
+            "latest_brand": latest_brand,
+            "latest_price": latest_price,
+        }
+        if rejected_offers:
+            summary["rejected_count"] = len(rejected_offers)
+        return summary
+
+    # Only rejected offers exist: keep active count=0 and surface "Rejected" so CC sees "No aprobada"
+    _, latest_rejected = max(
+        enumerate(rejected_offers),
         key=lambda item: _offer_sort_key(item[1], item[0]),
     )
-    del latest_index
-
-    raw_status = latest.get("status")
-    latest_status = raw_status.value if hasattr(raw_status, "value") else (str(raw_status) if raw_status is not None else None)
-    raw_brand = latest.get("brand")
+    raw_brand = latest_rejected.get("brand")
     latest_brand = str(raw_brand) if raw_brand is not None else None
-    raw_price = latest.get("price")
+    raw_price = latest_rejected.get("price")
     latest_price = (
         float(raw_price)
         if isinstance(raw_price, (int, float)) and not isinstance(raw_price, bool)
         else None
     )
     return {
-        "count": len(group_offers),
-        "latest_status": latest_status,
+        "count": 0,
+        "latest_status": "Rejected",
         "latest_brand": latest_brand,
         "latest_price": latest_price,
+        "rejected_count": len(rejected_offers),
     }
 
 
@@ -192,10 +243,8 @@ def find(callcenter_id: str, filters: Dict[str, Any]) -> Dict[str, Any]:
                 OfferRepository.find(
                     {
                         "request_id": {"$in": all_request_ids},
-                        "$or": [
-                            {"group_id": {"$in": all_needed_group_ids}},
-                            {"call_center_that_posted_offer._id": callcenter_id},
-                        ],
+                        "call_center_that_posted_offer._id": str(callcenter_id),
+                        "group_id": {"$in": all_needed_group_ids},
                     },
                     {
                         "group_id": 1,
@@ -205,25 +254,45 @@ def find(callcenter_id: str, filters: Dict[str, Any]) -> Dict[str, Any]:
                         "price": 1,
                         "createdAt": 1,
                         "updatedAt": 1,
+                        "call_center_that_posted_offer": 1,
                     },
                 )
+            )
+            if all_request_ids and all_needed_group_ids
+            else []
+        )
+
+        # Group offers by request_id with defensive fail-closed in-memory CC ownership check
+        offers_by_request: Dict[str, List[Dict[str, Any]]] = {}
+        for offer in all_offers:
+            if _extract_offer_cc_id(offer) != str(callcenter_id):
+                continue
+            request_id = str(offer.get("request_id"))
+            offers_by_request.setdefault(request_id, []).append(offer)
+
+        # Batch-fetch isolated call-center request statuses once (0 N+1s)
+        cc_statuses = (
+            CallCenterRequestStatusRepository.find_many(
+                {
+                    "callcenter_id": str(callcenter_id),
+                    "request_id": {"$in": all_request_ids},
+                }
             )
             if all_request_ids
             else []
         )
-
-        # Group offers by request_id for fast lookup
-        offers_by_request: Dict[str, List[Dict[str, Any]]] = {}
-        for offer in all_offers:
-            request_id = str(offer.get("request_id"))
-            offers_by_request.setdefault(request_id, []).append(offer)
+        cc_status_by_key: Dict[tuple, Dict[str, Any]] = {}
+        for status_doc in cc_statuses or []:
+            req_key = str(status_doc.get("request_id") or "")
+            grp_key = str(status_doc.get("group_id") or "")
+            if req_key and grp_key:
+                cc_status_by_key[(req_key, grp_key)] = status_doc
 
         part_requests = []
         for part_request_data in part_requests_data:
             part_request = PartRequest(**part_request_data)
 
             offers_for_part_request = offers_by_request.get(part_request.id, [])
-            part_request.offers_amount = len(offers_for_part_request)
 
             # Only emit rows for stores in the active effective_set
             subscribed_groups = list(
@@ -234,7 +303,7 @@ def find(callcenter_id: str, filters: Dict[str, Any]) -> Dict[str, Any]:
                 )
             )
 
-            part_request_json = part_request.toJson()
+            subscribed_groups_list: List[Dict[str, Any]] = []
             for group_id in subscribed_groups:
                 group = groups_by_id.get(group_id)
                 if not group:
@@ -245,19 +314,37 @@ def find(callcenter_id: str, filters: Dict[str, Any]) -> Dict[str, Any]:
                     for offer in offers_for_part_request
                     if str(offer.get("group_id")) == group_id
                 ]
+                offer_summary = _build_offer_summary(group_offers)
+                cc_status_doc = cc_status_by_key.get((str(part_request.id), group_id))
 
-                subscribed_group_details = {
-                    "group_id": group_id,
-                    "owner": group.get("owner"),
-                    "group_name": group.get("name") if group else "Unknown",
-                    "offers_count": len(group_offers),
-                    "offer_summary": _build_offer_summary(group_offers),
-                }
+                subscribed_groups_list.append(
+                    {
+                        "group_id": group_id,
+                        "owner": group.get("owner"),
+                        "group_name": group.get("name") if group else "Unknown",
+                        "offers_count": offer_summary["count"],
+                        "offer_summary": offer_summary,
+                        "callcenter_status": (
+                            cc_status_doc.get("status") if cc_status_doc else None
+                        ),
+                        "callcenter_status_id": (
+                            str(cc_status_doc.get("_id"))
+                            if cc_status_doc and cc_status_doc.get("_id")
+                            else None
+                        ),
+                    }
+                )
 
+            part_request.offers_amount = sum(
+                item["offers_count"] for item in subscribed_groups_list
+            )
+            part_request_json = part_request.toJson()
+            for subscribed_group_details in subscribed_groups_list:
                 part_requests.append(
                     {
                         **part_request_json,
                         "subscribed_group": subscribed_group_details,
+                        "subscribed_groups": subscribed_groups_list,
                     }
                 )
 

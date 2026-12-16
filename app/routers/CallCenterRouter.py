@@ -6,7 +6,9 @@ from fastapi.responses import JSONResponse
 
 from app.dependencies import group_auth
 from app.dependencies.associate_auth import exc_detail, validate_object_id
-from app.services import CallCenterService
+from app.repositories import GroupRepository
+from app.schemas.CallCenterRequestStatus import CallCenterRequestStatusCreate
+from app.services import CallCenterRequestStatusService, CallCenterService
 from app.utils.ResponseUtils import get_successful_response
 
 callCenterRouter = APIRouter(prefix="/callCenter")
@@ -112,6 +114,116 @@ def get_related_groups(request: Request, callcenter_id: str):
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content=get_successful_response(jsonable_encoder(response)),
+        )
+    except HTTPException as e:
+        return _http_error(e)
+
+
+def _require_callcenter_context(request: Request) -> tuple[str, Optional[str]]:
+    if group_auth.is_super_admin_request(request):
+        raw_group = getattr(request.state, "groupSelected", None) or request.headers.get("groupselected")
+        cc_id = validate_object_id(raw_group, "groupSelected")
+        user = getattr(request.state, "user", None)
+        uid = str(user.get("uid")) if isinstance(user, dict) and user.get("uid") else None
+        return cc_id, uid
+
+    uid = group_auth.require_authenticated_uid(request)
+    raw_group = getattr(request.state, "groupSelected", None) or request.headers.get("groupselected")
+    validate_object_id(raw_group, "groupSelected")
+    cc_id = group_auth.require_group_membership_from_header(request)
+    group_doc = GroupRepository.find_by_id(cc_id)
+    if not group_doc or group_doc.get("is_callcenter") is not True:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Solo un call center puede gestionar estados aislados de call center.",
+        )
+    return cc_id, uid
+
+
+@callCenterRouter.post(
+    "/request-status",
+    description="Mark a part request Agotado/No manejo for this call center + linked store only",
+    tags=["Call Center"],
+)
+def upsert_callcenter_request_status(
+    request: Request,
+    payload: CallCenterRequestStatusCreate = Body(...),
+):
+    try:
+        cc_id, uid = _require_callcenter_context(request)
+        response = CallCenterRequestStatusService.upsert_status(
+            callcenter_id=cc_id,
+            group_id=payload.group_id,
+            request_id=payload.request_id,
+            status_value=payload.status,
+            user_uid=uid,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=get_successful_response(jsonable_encoder(response)),
+        )
+    except HTTPException as e:
+        return _http_error(e)
+
+
+@callCenterRouter.get(
+    "/request-status",
+    description="List isolated call center statuses for this call center",
+    tags=["Call Center"],
+)
+def list_callcenter_request_statuses(
+    request: Request,
+    group_id: Optional[str] = Query(None, title="group_id"),
+    request_id: Optional[str] = Query(None, title="request_id"),
+):
+    try:
+        cc_id, _ = _require_callcenter_context(request)
+        response = CallCenterRequestStatusService.list_statuses(
+            callcenter_id=cc_id,
+            group_id=group_id,
+            request_id=request_id,
+        )
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=get_successful_response(jsonable_encoder(response)),
+        )
+    except HTTPException as e:
+        return _http_error(e)
+
+
+@callCenterRouter.delete(
+    "/request-status/{status_id}",
+    description="Restore (remove) an isolated call center status by id",
+    tags=["Call Center"],
+)
+def delete_callcenter_request_status_by_id(request: Request, status_id: str):
+    try:
+        cc_id, _ = _require_callcenter_context(request)
+        deleted = CallCenterRequestStatusService.delete_status_by_id(cc_id, status_id)
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=get_successful_response(deleted),
+        )
+    except HTTPException as e:
+        return _http_error(e)
+
+
+@callCenterRouter.delete(
+    "/request-status",
+    description="Restore (remove) an isolated call center status by (group_id, request_id)",
+    tags=["Call Center"],
+)
+def delete_callcenter_request_status_by_key(
+    request: Request,
+    group_id: str = Query(..., title="group_id"),
+    request_id: str = Query(..., title="request_id"),
+):
+    try:
+        cc_id, _ = _require_callcenter_context(request)
+        deleted = CallCenterRequestStatusService.delete_status_by_key(cc_id, group_id, request_id)
+        return JSONResponse(
+            status_code=status.HTTP_200_OK,
+            content=get_successful_response(deleted),
         )
     except HTTPException as e:
         return _http_error(e)

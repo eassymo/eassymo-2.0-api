@@ -1,7 +1,14 @@
 from typing import Optional
-from fastapi import APIRouter, Body, Query, status
+from fastapi import APIRouter, Body, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
+from app.dependencies import group_auth
+from app.dependencies.associate_auth import exc_detail, validate_object_id
+from app.repositories import (
+    CallCenterConnectionRepository,
+    GroupRepository,
+    RequestStatusByGroupRepository,
+)
 from app.schemas.RequestStatusByGroup import RequestStatusByGroup
 from app.services import RequestStatusByGroupService
 from app.utils.ResponseUtils import get_successful_response
@@ -9,11 +16,52 @@ from app.utils.ResponseUtils import get_successful_response
 requestStatusByGroupRouter = APIRouter(prefix="/requestStatusByGroup")
 
 
+def _http_error(exc: HTTPException) -> JSONResponse:
+    return JSONResponse(status_code=exc.status_code, content={"error": exc_detail(exc)})
+
+
+def _assert_seller_can_mutate_status(request: Request, target_group_id: Optional[str]) -> None:
+    if group_auth.is_super_admin_request(request):
+        if target_group_id is not None and str(target_group_id).strip():
+            validate_object_id(target_group_id, "group_id")
+        return
+    caller_uid = group_auth.require_authenticated_uid(request)
+    raw_selected = getattr(request.state, "groupSelected", None) or request.headers.get("groupselected")
+    selected_gid: Optional[str] = None
+    if raw_selected is not None and str(raw_selected).strip():
+        selected_gid = validate_object_id(raw_selected, "GroupSelected")
+        group_doc = GroupRepository.find_by_id(selected_gid)
+        is_callcenter = bool(group_doc and group_doc.get("is_callcenter") is True) or (
+            CallCenterConnectionRepository.find_one({"callcenter_id": selected_gid}) is not None
+        )
+        if is_callcenter:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="El call center no puede marcar agotado o no manejo para la tienda. Usa el estado del call center.",
+            )
+    if not target_group_id or not str(target_group_id).strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="group_id es requerido.",
+        )
+    target_gid = validate_object_id(target_group_id, "group_id")
+    if selected_gid and selected_gid != target_gid:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="No puedes modificar el estado de otra tienda.",
+        )
+    group_auth.assert_group_membership(caller_uid, target_gid)
+
+
 @requestStatusByGroupRouter.post("", response_model=RequestStatusByGroup)
 @requestStatusByGroupRouter.post("/", include_in_schema=False)
-def insert(payload: RequestStatusByGroup = Body(None)):
-    response = RequestStatusByGroupService.insert(payload)
-    return JSONResponse(status_code=status.HTTP_200_OK, content=response.toJson())
+def insert(request: Request, payload: RequestStatusByGroup = Body(None)):
+    try:
+        _assert_seller_can_mutate_status(request, getattr(payload, "group_id", None))
+        response = RequestStatusByGroupService.insert(payload)
+        return JSONResponse(status_code=status.HTTP_200_OK, content=response.toJson())
+    except HTTPException as exc:
+        return _http_error(exc)
 
 
 @requestStatusByGroupRouter.get("/", response_model=RequestStatusByGroup)
@@ -31,17 +79,44 @@ def find_by_group_and_request_id(
 
 
 @requestStatusByGroupRouter.put("/{id}", response_model=RequestStatusByGroup)
-def update(id: str, payload: RequestStatusByGroup = Body(None)):
-    response = RequestStatusByGroupService.update(id, payload)
+def update(request: Request, id: str, payload: RequestStatusByGroup = Body(None)):
+    try:
+        status_id = validate_object_id(id, "id")
+        existing = RequestStatusByGroupRepository.find_by_id(status_id)
+        target_gid = existing.group_id if existing else getattr(payload, "group_id", None)
+        _assert_seller_can_mutate_status(request, target_gid)
+        if existing is not None:
+            payload_gid = getattr(payload, "group_id", None)
+            if payload_gid is not None and str(payload_gid).strip():
+                cleaned_payload_gid = validate_object_id(payload_gid, "group_id")
+                if cleaned_payload_gid != str(existing.group_id).strip():
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="No puedes reasignar el estado a otra tienda.",
+                    )
+        response = RequestStatusByGroupService.update(status_id, payload)
 
-    if response:
-        response = response.toJson()
+        if response:
+            response = response.toJson()
 
-    return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
+        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
+    except HTTPException as exc:
+        return _http_error(exc)
 
 
 @requestStatusByGroupRouter.delete("/{id}", response_model=bool)
-def delete(id: str):
-    response = RequestStatusByGroupService.delete(id)
+def delete(request: Request, id: str):
+    try:
+        status_id = validate_object_id(id, "id")
+        existing = RequestStatusByGroupRepository.find_by_id(status_id)
+        if existing is not None:
+            _assert_seller_can_mutate_status(request, existing.group_id)
+        else:
+            # Still block unauthenticated and callcenter callers even if id does not exist.
+            selected_group = getattr(request.state, "groupSelected", None) or request.headers.get("groupselected")
+            _assert_seller_can_mutate_status(request, selected_group)
+        response = RequestStatusByGroupService.delete(status_id)
 
-    return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
+        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
+    except HTTPException as exc:
+        return _http_error(exc)

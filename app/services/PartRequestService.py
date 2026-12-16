@@ -20,7 +20,13 @@ from app.repositories import RequestStatusByGroupRepository as requestStatusByGr
 from app.repositories import ChatRepository as chatRepository
 from app.repositories import GroupConfigRepository as groupConfigRepository
 from app.repositories import ListsRepository as listRepository
+from app.repositories import CallCenterConnectionRepository as callCenterConnectionRepository
+from app.repositories import CallCenterRequestStatusRepository as callCenterRequestStatusRepository
 from app.repositories import CommissionerInviteRepository as commissionerInviteRepository
+from app.services.CallCenterService import (
+    _build_offer_summary as _build_cc_offer_summary,
+    _extract_offer_cc_id,
+)
 from app.schemas.Groups import GroupType, GroupSchema
 from app.schemas.Offer import Offer
 from fastapi import HTTPException, Request, status
@@ -581,17 +587,35 @@ def find_by_id(id, request: Request | None = None):
 
             creator_group_id = found_request.get("creatorGroup")
             logged_in_user, store, is_buyer = _viewer(request, creator_group_id)
+            cc_linked_stores = (
+                _cc_linked_stores_for_viewer(store)
+                if (store and not is_buyer)
+                else None
+            )
             enriched = False
             if creator_group_id and (is_buyer or store):
-                # The buyer's store gets every offer; another store only its own (and what it lost to a removal).
-                enriched_requests = __attach_offers_to_part_requests(
-                    [found_request],
-                    creator_group_id,
-                    logged_in_user,
-                    [],
-                    None,
-                    None if is_buyer else store,
-                )
+                if cc_linked_stores is not None:
+                    enriched_requests = __attach_offers_to_part_requests(
+                        [found_request],
+                        creator_group_id,
+                        logged_in_user,
+                        [],
+                        None,
+                        offer_owner_group=None,
+                        callcenter_id=store,
+                        is_buyer_view=False,
+                    )
+                else:
+                    # The buyer's store gets every offer; another store only its own (and what it lost to a removal).
+                    enriched_requests = __attach_offers_to_part_requests(
+                        [found_request],
+                        creator_group_id,
+                        logged_in_user,
+                        [],
+                        None,
+                        None if is_buyer else store,
+                        is_buyer_view=is_buyer,
+                    )
                 if enriched_requests:
                     found_request = enriched_requests[0]
                     enriched = True
@@ -609,6 +633,8 @@ def find_by_id(id, request: Request | None = None):
             if not is_buyer:
                 if not enriched:
                     found_request = {**__unenriched_part(found_request), "offers": []}
+                if cc_linked_stores is not None:
+                    _attach_cc_subscribed_groups([found_request], store, cc_linked_stores)
                 found_request = __store_view(found_request, store)
                 found_request["partList"] = [
                     {k: v for k, v in __store_view(part, store).items() if k != "offers"}
@@ -616,9 +642,139 @@ def find_by_id(id, request: Request | None = None):
                 ]
 
         return found_request
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f'Error while inserting group vehicle {e}')
+
+
+def _cc_linked_stores_for_viewer(store_id: Optional[str]) -> Optional[List[str]]:
+    """Return deduplicated connected store IDs if `store_id` is a call-center group, else None."""
+    clean_id = str(store_id or "").strip()
+    if not clean_id or not ObjectId.is_valid(clean_id):
+        return None
+    try:
+        docs = list(groupRepository.find_many_by_string_ids([clean_id], {"is_callcenter": 1}))
+    except KeyError:
+        return None
+    group_doc = docs[0] if docs else None
+    if not isinstance(group_doc, dict) or group_doc.get("is_callcenter") is not True:
+        return None
+    connections = callCenterConnectionRepository.find_many({"callcenter_id": clean_id}) or []
+    linked: List[str] = []
+    seen: set[str] = set()
+    for conn in connections:
+        gid = conn.get("group_id") if isinstance(conn, dict) else getattr(conn, "group_id", None)
+        gid_str = str(gid).strip() if gid is not None else ""
+        if gid_str and gid_str not in seen:
+            seen.add(gid_str)
+            linked.append(gid_str)
+    return linked
+
+
+def _attach_cc_subscribed_groups(
+    parts: List[dict],
+    cc_id: str,
+    linked_store_ids: List[str],
+) -> None:
+    """Attach `subscribed_groups` (linked stores only) to each part before __store_view strips subscribedSellers."""
+    if not parts:
+        return
+    linked_set = set(linked_store_ids)
+    part_ids: List[str] = []
+    sellers_by_part: Dict[str, List[str]] = {}
+    needed_group_ids: List[str] = []
+    seen_groups: set[str] = set()
+
+    for part in parts:
+        pid = str(part.get("_id") or "")
+        if not pid:
+            part["subscribed_groups"] = []
+            continue
+        part_ids.append(pid)
+        raw_sellers = _normalize_subscribed_seller_ids(part.get("subscribedSellers"))
+        part_linked = [sid for sid in raw_sellers if sid in linked_set]
+        sellers_by_part[pid] = part_linked
+        for sid in part_linked:
+            if sid not in seen_groups:
+                seen_groups.add(sid)
+                needed_group_ids.append(sid)
+
+    if not part_ids or not needed_group_ids:
+        for part in parts:
+            part["subscribed_groups"] = []
+        return
+
+    groups_by_id: Dict[str, Dict[str, Any]] = {}
+    for doc in groupRepository.find_many_by_string_ids(needed_group_ids, {"name": 1, "owner": 1}):
+        groups_by_id[str(doc["_id"])] = doc
+
+    cc_offers = list(
+        offerRepository.find(
+            {
+                "request_id": {"$in": part_ids},
+                "group_id": {"$in": needed_group_ids},
+                "call_center_that_posted_offer._id": str(cc_id),
+            },
+            {
+                "group_id": 1,
+                "request_id": 1,
+                "status": 1,
+                "brand": 1,
+                "price": 1,
+                "createdAt": 1,
+                "updatedAt": 1,
+                "call_center_that_posted_offer": 1,
+            },
+        )
+    )
+    offers_by_key: Dict[tuple, List[Dict[str, Any]]] = {}
+    for offer in cc_offers:
+        if _extract_offer_cc_id(offer) != str(cc_id):
+            continue
+        req_k = str(offer.get("request_id") or "")
+        grp_k = str(offer.get("group_id") or "")
+        if req_k and grp_k:
+            offers_by_key.setdefault((req_k, grp_k), []).append(offer)
+
+    cc_statuses = callCenterRequestStatusRepository.find_many(
+        {
+            "callcenter_id": str(cc_id),
+            "request_id": {"$in": part_ids},
+        }
+    ) or []
+    status_by_key: Dict[tuple, Dict[str, Any]] = {}
+    for sdoc in cc_statuses:
+        req_k = str(sdoc.get("request_id") or "")
+        grp_k = str(sdoc.get("group_id") or "")
+        if req_k and grp_k:
+            status_by_key[(req_k, grp_k)] = sdoc
+
+    for part in parts:
+        pid = str(part.get("_id") or "")
+        entries: List[Dict[str, Any]] = []
+        for gid in sellers_by_part.get(pid, []):
+            gdoc = groups_by_id.get(gid)
+            if not gdoc:
+                continue
+            group_offers = offers_by_key.get((pid, gid), [])
+            summary = _build_cc_offer_summary(group_offers)
+            sdoc = status_by_key.get((pid, gid))
+            entries.append(
+                {
+                    "group_id": gid,
+                    "owner": gdoc.get("owner"),
+                    "group_name": gdoc.get("name") or "Unknown",
+                    "offers_count": summary["count"],
+                    "offer_summary": summary,
+                    "callcenter_status": sdoc.get("status") if sdoc else None,
+                    "callcenter_status_id": (
+                        str(sdoc.get("_id")) if sdoc and sdoc.get("_id") else None
+                    ),
+                }
+            )
+        part["subscribed_groups"] = entries
 
 
 def _viewer(request: Request | None, creator_group_id) -> tuple:
@@ -1442,11 +1598,36 @@ def __attach_offers_for_viewer(
         )
         return __attach_offers_to_part_requests(
             part_request_data_list, creator_group_id, logged_in_user, filters_dict, status,
-            offer_owner_group=effective_owner_group, skip_removed=True)
+            offer_owner_group=effective_owner_group, skip_removed=True, is_buyer_view=True)
     if store:
+        cc_linked_stores = _cc_linked_stores_for_viewer(store)
+        if cc_linked_stores is not None:
+            clean_owner_group = str(offer_owner_group).strip() if offer_owner_group else None
+            if clean_owner_group and clean_owner_group != str(store):
+                if clean_owner_group not in set(cc_linked_stores):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Tu call center no está vinculado con esta tienda.",
+                    )
+                target_store_id = clean_owner_group
+            else:
+                target_store_id = None
+            enriched_parts = __attach_offers_to_part_requests(
+                part_request_data_list,
+                creator_group_id,
+                logged_in_user,
+                filters_dict,
+                status,
+                offer_owner_group=target_store_id,
+                skip_removed=True,
+                callcenter_id=store,
+                is_buyer_view=False,
+            )
+            _attach_cc_subscribed_groups(enriched_parts, store, cc_linked_stores)
+            return [__store_view(part, store) for part in enriched_parts]
         return [__store_view(part, store) for part in __attach_offers_to_part_requests(
             part_request_data_list, creator_group_id, logged_in_user, filters_dict, status,
-            offer_owner_group=store, skip_removed=True)]
+            offer_owner_group=store, skip_removed=True, is_buyer_view=False)]
     return [__store_view({**__unenriched_part(part), "offers": []}, None)
             for part in part_request_data_list if not part.get("removed")]
 
@@ -1459,8 +1640,15 @@ def __attach_offers_to_part_requests(
     status: Optional[str] = None,
     offer_owner_group: Optional[str] = None,
     skip_removed: bool = False,
+    callcenter_id: Optional[str] = None,
+    is_buyer_view: Optional[bool] = None,
 ) -> List[dict]:
     """skip_removed: the buyer's lists leave out parts they removed; a single-part read (find_by_id) keeps them."""
+    buyer_view = (
+        (not offer_owner_group and not callcenter_id)
+        if is_buyer_view is None
+        else bool(is_buyer_view)
+    )
     part_requests_with_offers = []
     follower_group_ids = set(
         listService.get_followers_not_in_my_lists(logged_in_user, creator_group_id)
@@ -1469,26 +1657,32 @@ def __attach_offers_to_part_requests(
     for part_request_data in part_request_data_list:
         removed = part_request_data.get("removed")
         discarded_offers = None
-        if removed and not offer_owner_group and skip_removed:
+        if removed and callcenter_id:
+            if skip_removed:
+                continue
+        elif removed and not offer_owner_group and skip_removed:
             continue  # the buyer removed it: gone from their own lists
-        if removed and offer_owner_group:
+        elif removed and offer_owner_group:
             # A store sees a part the buyer removed only if it had quoted it, with what it lost.
             discarded_offers = __discarded_offers(str(part_request_data.get("_id")), offer_owner_group)
             if not discarded_offers:
                 continue
 
-        # A store never gets the buyer's uid: it reads when and what, not who.
-        part_request_dict = __serialized_part(part_request_data, hide_who=bool(offer_owner_group))
+        # A store or call center never gets the buyer's uid: it reads when and what, not who.
+        part_request_dict = __serialized_part(
+            part_request_data,
+            hide_who=bool(offer_owner_group or callcenter_id),
+        )
         if discarded_offers is not None:
             part_request_dict["discarded_offers"] = discarded_offers
 
-        offer_filters = {
+        offer_filters: Dict[str, Any] = {
             "request_id": part_request_dict.get("_id"),
         }
 
         if status is not None:
             offer_filters["status"] = status
-        elif not offer_owner_group:
+        elif not offer_owner_group and not callcenter_id:
             # The buyer can't pick an offer the store withdrew (No_Inventory) or an unsent draft (Pending_Changes);
             # unapproved call-center Pending_Approval also stays hidden unless commissioner_group owns the flow.
             hidden_from_buyer = [OfferStatus.no_inventory.value, OfferStatus.pending_changes.value]
@@ -1498,7 +1692,11 @@ def __attach_offers_to_part_requests(
 
         # A seller asking for their own quoting screen gets only their group's offers, never another seller's.
         if offer_owner_group:
-            offer_filters["group_id"] = offer_owner_group
+            offer_filters["group_id"] = str(offer_owner_group)
+
+        # A call center gets strictly its own posted offers, never seller-direct or rival call centers' offers.
+        if callcenter_id:
+            offer_filters["call_center_that_posted_offer._id"] = str(callcenter_id)
 
         if filters_dict and len(filters_dict) > 0:
             custom_filters = __build_filters_for_sibling_requests(
@@ -1512,8 +1710,30 @@ def __attach_offers_to_part_requests(
                 if str(offer_owner_group) not in allowed:
                     offer_filters["group_id"] = {"$in": []}
             offer_filters.update(custom_filters)
+            if callcenter_id:
+                offer_filters["call_center_that_posted_offer._id"] = str(callcenter_id)
 
         part_request_offers = list[Any](offerRepository.find(offer_filters))
+
+        has_commissioner_part = _part_request_has_commissioner(part_request_data)
+        if callcenter_id:
+            part_request_offers = [
+                o
+                for o in part_request_offers
+                if _extract_offer_cc_id(o) == str(callcenter_id)
+                and (not offer_owner_group or str(o.get("group_id")) == str(offer_owner_group))
+            ]
+        elif buyer_view:
+            filtered_buyer_offers = []
+            for o in part_request_offers:
+                o_status = _offer_status_value(o)
+                is_cc_offer = _offer_posted_via_call_center(o)
+                if is_cc_offer and o_status == OfferStatus.rejected.value:
+                    continue
+                if is_cc_offer and not has_commissioner_part and o_status == OfferStatus.pending_approval.value:
+                    continue
+                filtered_buyer_offers.append(o)
+            part_request_offers = filtered_buyer_offers
 
         offers = []
         # One read for every store that quoted this part.
@@ -1522,15 +1742,17 @@ def __attach_offers_to_part_requests(
             ObjectId(offer_group_id)  # a malformed id raises InvalidId, as the per-offer find_by_id did
         group_docs = {str(doc["_id"]): doc for doc in groupRepository.find_many_by_string_ids(offer_group_ids)} \
             if offer_group_ids else {}
-        has_commissioner_part = _part_request_has_commissioner(part_request_data)
         for offer_data in part_request_offers:
             offer_json = Offer(**offer_data).toJson()
-            if not offer_owner_group and has_commissioner_part:
+            if not offer_owner_group and not callcenter_id and has_commissioner_part:
                 if str(offer_json.get("status")) == OfferStatus.selected.value:
                     offer_json["price"] = offer_json.get("commissioner_price")
                 else:
                     offer_json["price"] = None
                     offer_json["commissioner_price"] = None
+            if buyer_view:
+                offer_json.pop("call_center_that_posted_offer", None)
+                offer_json.pop("call_center_user_that_posted_offer", None)
             group_info = group_docs.get(str(offer_json["group_id"]))
             group = GroupSchema(**group_info)
             offer_json["group_info"] = group.toJson()

@@ -15,21 +15,36 @@ def find(filters, projection={}):
     return database.db["Offers"].find(filters, projection)
 
 
-def find_by_request_id_and_group(request_id: str, group_ids: List[str], is_callcenter=False):
+def find_by_request_id_and_group(
+    request_id: str,
+    group_ids: List[str],
+    is_callcenter=False,
+    callcenter_id: Optional[str] = None,
+):
 
-    filters = {
+    filters: Dict[str, Any] = {
         "request_id": request_id
     }
 
-    if group_ids != None and len(group_ids) > 0:
-        filters["group_id"] = {"$in": group_ids}
-
-    if is_callcenter is True and group_ids:
-        filters.pop("group_id", None)
-        filters["$or"] = [
-            {"call_center_that_posted_offer._id": group_ids[0]},
-            {"group_id": {"$in": group_ids}},
+    cc_id = str(callcenter_id).strip() if callcenter_id else ""
+    if cc_id:
+        filters["call_center_that_posted_offer._id"] = cc_id
+        clean_group_ids = [
+            str(g).strip()
+            for g in (group_ids or [])
+            if g is not None and str(g).strip()
         ]
+        if clean_group_ids and set(clean_group_ids) != {cc_id}:
+            filters["group_id"] = {"$in": clean_group_ids}
+    elif group_ids is not None and len(group_ids) > 0:
+        if is_callcenter is True:
+            cc_key = str(group_ids[0]).strip()
+            filters["$or"] = [
+                {"call_center_that_posted_offer._id": cc_key},
+                {"group_id": cc_key},
+            ]
+        else:
+            filters["group_id"] = {"$in": group_ids}
 
     return database.db["Offers"].aggregate([
         {
