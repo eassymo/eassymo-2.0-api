@@ -53,31 +53,11 @@ def get_commissioner_offers(
                 {"commissioner_group": commissioner_id},
             ]}, None))
 
+        if len(part_requests_data) == 0:
+            return []
+
         part_request_ids = [str(part_request_item.get("_id"))
                             for part_request_item in part_requests_data]
-
-        part_requests: List[PartRequest] = []
-        creator_group_ids = list(
-            dict.fromkeys(
-                str(pr.get("creatorGroup"))
-                for pr in part_requests_data
-                if pr.get("creatorGroup")
-            )
-        )
-        creator_groups_by_id: Dict[str, GroupSchema] = {}
-        if creator_group_ids:
-            for g_doc in groupRepository.find_many_by_string_ids(creator_group_ids, {"name": 1}):
-                creator_groups_by_id[str(g_doc["_id"])] = GroupSchema(**g_doc)
-
-        for part_request_data in part_requests_data:
-            part_request = PartRequest(**part_request_data)
-            creator_group = creator_groups_by_id.get(str(part_request.creatorGroup))
-            if creator_group is not None:
-                part_request.group_info = creator_group
-            part_requests.append(part_request)
-
-        if len(part_requests) == 0:
-            return []
 
         additional_filters = {
             "status": {
@@ -150,10 +130,34 @@ def get_commissioner_offers(
             offerRepository.find_by_request_ids(part_request_ids, None, additional_filters)
         )
 
-        offers: List[Offer] = []
+        offers: List[Offer] = [Offer(**offer) for offer in offers_data] if offers_data else []
 
-        if len(offers_data) > 0:
-            offers = [Offer(**offer) for offer in offers_data]
+        needed_group_ids = list(
+            dict.fromkeys(
+                [
+                    *(str(pr.get("creatorGroup")) for pr in part_requests_data if pr.get("creatorGroup")),
+                    *(str(o.group_id) for o in offers if o.group_info is None and o.group_id),
+                ]
+            )
+        )
+        groups_by_id: Dict[str, GroupSchema] = {}
+        if needed_group_ids:
+            for g_doc in groupRepository.find_many_by_string_ids(needed_group_ids, {"name": 1}):
+                groups_by_id[str(g_doc["_id"])] = GroupSchema(**g_doc)
+
+        part_requests: List[PartRequest] = []
+        for part_request_data in part_requests_data:
+            part_request = PartRequest(**part_request_data)
+            creator_group = groups_by_id.get(str(part_request.creatorGroup))
+            if creator_group is not None:
+                part_request.group_info = creator_group
+            part_requests.append(part_request)
+
+        for offer in offers:
+            if offer.group_info is None and offer.group_id:
+                seller_group = groups_by_id.get(str(offer.group_id))
+                if seller_group is not None:
+                    offer.group_info = seller_group
 
         specific_orders_uids_dicts = {}
 
@@ -271,7 +275,6 @@ _ACTIVE_SIBLING_OFFER_STATUSES = {
     OfferStatus.created,
     OfferStatus.pending_approval,
     OfferStatus.workshop_approval_pending,
-    OfferStatus.pending_changes,
 }
 
 
@@ -308,7 +311,7 @@ def accept_commissioner_offer(offer_id: str, user_token: str, group_selected: st
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                                 detail='Invalid price')
 
-        if new_price < offer.price:
+        if offer.price is None or new_price < offer.price:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                                 detail='The price should be equal or higher than the original offer price')
 

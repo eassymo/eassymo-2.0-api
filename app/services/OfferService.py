@@ -136,7 +136,15 @@ def insert(payload: Offer, user_token: str, request: Optional[Request] = None):
         payload.createdAt = datetime.now(ZoneInfo('UTC'))
 
         send_workshop_approval = False
-        if part_request is not None and part_request.commissioner_group != None:
+        has_commissioner = (
+            part_request is not None
+            and part_request.commissioner_group is not None
+            and str(part_request.commissioner_group).strip() != ""
+        )
+        if has_commissioner and _status_value(payload.status) in (
+            OfferStatus.created.value,
+            OfferStatus.workshop_approval_pending.value,
+        ):
             payload.status = OfferStatus.workshop_approval_pending
             send_workshop_approval = True
 
@@ -169,6 +177,20 @@ def insert(payload: Offer, user_token: str, request: Optional[Request] = None):
             status_code=500, detail=f'Error while creating offer Error: {e}')
 
 
+def _resolve_offer_store_name(offer_data: Offer) -> str:
+    if offer_data.group_info and getattr(offer_data.group_info, "name", None):
+        return str(offer_data.group_info.name)
+    gid = getattr(offer_data, "group_id", None)
+    if gid and ObjectId.is_valid(str(gid)):
+        try:
+            doc = groupRepository.find_by_id(str(gid))
+            if isinstance(doc, dict) and doc.get("name"):
+                return str(doc["name"])
+        except Exception:
+            pass
+    return ""
+
+
 def __send_workshop_notification_for_approval(request_creator_id: str,
                                               part_request_data: PartRequest,
                                               offer_data: Offer,
@@ -178,18 +200,18 @@ def __send_workshop_notification_for_approval(request_creator_id: str,
     request_creator_user_list = groupRepository.find_users_by_group_id(
         request_creator_id)
 
-    if request_creator_user_list == None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
-                            detail='Cannot find users to notify')
+    if not request_creator_user_list:
+        return
 
-    for user_id in request_creator_user_list.get("users"):
+    store_name = _resolve_offer_store_name(offer_data)
+    for user_id in request_creator_user_list.get("users") or []:
         build_and_send_notification(
             user_id=user_id,
             group_id=request_creator_id,
-            part_name=part_request_data.part.get("tipoParteDescripcion"),
+            part_name=(part_request_data.part or {}).get("tipoParteDescripcion") or "",
             offer_id=offer_data.id,
             part_request_id=part_request_data.id,
-            store_name=offer_data.group_info.name,
+            store_name=store_name,
             user_token=user_token,
             status=OfferStatus.workshop_approval_pending,
             parent_request_uid=part_request_data.parent_request_uid,
@@ -249,10 +271,21 @@ def find_by_request_id_and_group(request: Request, part_request_id: str, group_i
         found_offers_dicts = list(offerRepository.find_by_request_id_and_group(
             part_request_id, group_ids, acts_as_callcenter))
 
+        has_commissioner = bool(
+            part_request.commissioner_group and str(part_request.commissioner_group).strip()
+        )
+
         if not group_ids:
-            # The buyer can't pick an offer the store withdrew (it canceled the order); sellers still see theirs.
-            found_offers_dicts = [o for o in found_offers_dicts
-                                  if _status_value(o.get("status")) != OfferStatus.no_inventory.value]
+            # The buyer can't pick an offer the store withdrew (No_Inventory) or an unsent draft (Pending_Changes);
+            # unapproved call-center Pending_Approval also stays hidden unless commissioner_group owns the flow.
+            hidden_from_buyer = {OfferStatus.no_inventory.value, OfferStatus.pending_changes.value}
+            if not has_commissioner:
+                hidden_from_buyer.add(OfferStatus.pending_approval.value)
+            found_offers_dicts = [
+                o
+                for o in found_offers_dicts
+                if _status_value(o.get("status")) not in hidden_from_buyer
+            ]
 
         if len(found_offers_dicts) == 0:
             return []
@@ -261,6 +294,10 @@ def find_by_request_id_and_group(request: Request, part_request_id: str, group_i
         found_offers: List[Dict[str, any]] = [
             {**Offer(**offer_data).toJson(), "before_change": bool(offer_data.get("before_change"))}
             for offer_data in found_offers_dicts]
+
+        if not group_ids and has_commissioner:
+            for offer in found_offers:
+                _redact_buyer_commissioner_offer_dict(offer)
 
         follower_group_ids = {
             str(follower.get('_id')) for follower in followers if follower.get('_id')
@@ -404,24 +441,48 @@ def __format_offer_list(offer_list):
 
 
 # The offer creator saves the option being typed as a draft and sends it later through edit_offer, so the
-# buyer's «Nueva oferta» (or the approvers' request) goes out when a draft becomes a sent offer, once.
-_SENT_FROM_DRAFT = {OfferStatus.created.value, OfferStatus.pending_approval.value}
+# buyer's «Nueva oferta» (or the approvers' / workshop's request) goes out when a draft becomes a sent offer, once.
+_SENT_FROM_DRAFT = {
+    OfferStatus.created.value,
+    OfferStatus.pending_approval.value,
+    OfferStatus.workshop_approval_pending.value,
+}
 
 
-def _notify_if_draft_was_sent(previous: dict, edited: dict, offer_id: str) -> None:
+def _notify_if_draft_was_sent(
+    previous: dict,
+    edited: dict,
+    offer_id: str,
+    user_token: Optional[str] = None,
+    part_request_data: Optional[dict] = None,
+) -> None:
     if _status_value(previous.get("status")) != OfferStatus.pending_changes.value:
         return
     if _status_value(edited.get("status")) not in _SENT_FROM_DRAFT:
         return
     try:
-        part_request_data = partRequestRepository.find_one_by_id(str(edited.get("request_id") or ""))
-        if part_request_data is None:
+        pr_doc = part_request_data or partRequestRepository.find_one_by_id(str(edited.get("request_id") or ""))
+        if pr_doc is None:
+            return
+        pr_obj = PartRequest(**pr_doc)
+        if (
+            pr_obj.commissioner_group
+            and str(pr_obj.commissioner_group).strip() != ""
+            and _status_value(edited.get("status")) == OfferStatus.workshop_approval_pending.value
+        ):
+            offer_obj = Offer(**{**edited, "_id": str(offer_id)})
+            __send_workshop_notification_for_approval(
+                pr_obj.creatorGroup,
+                pr_obj,
+                offer_obj,
+                user_token or "",
+            )
             return
         from app.services import notification_fanout
 
         notification_fanout.fanout_offer_after_insert(
             offer_payload={k: v for k, v in edited.items() if k != "_id"},
-            part_request=PartRequest(**part_request_data).toJson(),
+            part_request=pr_obj.toJson(),
             offer_id=offer_id,
         )
     except Exception:
@@ -440,11 +501,31 @@ def _status_value(status):
     return status.value if hasattr(status, "value") else status
 
 
+def _redact_buyer_commissioner_offer_dict(offer_dict: dict) -> dict:
+    """Redact raw seller cost on buyer-facing commissioner offer payloads; Selected exposes only commissioner_price."""
+    if _status_value(offer_dict.get("status")) == OfferStatus.selected.value:
+        offer_dict["price"] = offer_dict.get("commissioner_price")
+    else:
+        offer_dict["price"] = None
+        offer_dict["commissioner_price"] = None
+    return offer_dict
+
+
 def find_request_offers_by_groups(request_id: str):
     part_request_data = partRequestRepository.find_one_by_id(request_id)
     part_request = PartRequest(**part_request_data)
+    has_commissioner = bool(
+        part_request.commissioner_group and str(part_request.commissioner_group).strip()
+    )
+    excluded_self_ids = {str(part_request.creatorGroup or "").strip()} - {""}
+    if has_commissioner:
+        excluded_self_ids.add(str(part_request.commissioner_group or "").strip())
     # Selected sellers plus the buyer's followers, each store once.
-    store_ids = dict.fromkeys([*(part_request.subscribedSellers or []), *(part_request.subscribedFollowers or [])])
+    store_ids = dict.fromkeys(
+        sid
+        for sid in [*(part_request.subscribedSellers or []), *(part_request.subscribedFollowers or [])]
+        if str(sid).strip() not in excluded_self_ids
+    )
 
     seller_dict = list(map(lambda seller_id: {
         "seller_id": seller_id,
@@ -471,23 +552,50 @@ def find_request_offers_by_groups(request_id: str):
         for request_status in requestStatusByGroupRepository.find_by_request_id_and_groups(request_id, group_ids):
             status_by_group.setdefault(str(request_status.group_id), request_status)
 
-    for seller in seller_dict:
-        offers = offers_by_group.get(str(seller["seller_id"]), [])
+    ordered_offer_id = str(((active_order or {}).get("offer") or {}).get("_id") or "")
 
-        # Offers the store withdrew (No_Inventory, e.g. it canceled the order) or that were rejected don't count.
-        live = [o for o in offers if _status_value(o.get("status")) != "No_Inventory"]
+    for seller in seller_dict:
+        raw_offers = offers_by_group.get(str(seller["seller_id"]), [])
+        offers = [o for o in raw_offers if _status_value(o.get("status")) != OfferStatus.pending_changes.value]
+        is_ordered_seller = bool(active_order) and str(seller["seller_id"]) == ordered_group
+
+        # Offers the store withdrew (No_Inventory, e.g. it canceled the order) don't count; on commissioner requests
+        # unselected Rejected siblings also must not mask live/ordered options.
+        live = [
+            o
+            for o in offers
+            if _status_value(o.get("status")) != "No_Inventory"
+            and (not has_commissioner or is_ordered_seller or _status_value(o.get("status")) != OfferStatus.rejected.value)
+        ]
         if live:
             seller["has_offered"] = True
-            best = min(live, key=lambda o: o.get("price") if o.get("price") is not None else float("inf"))
+            ordered_match = None
+            if is_ordered_seller:
+                ordered_match = (
+                    next((o for o in live if ordered_offer_id and str(o.get("_id")) == ordered_offer_id), None)
+                    or next((o for o in live if _status_value(o.get("status")) == OfferStatus.selected.value), None)
+                )
+            best = ordered_match or min(
+                live,
+                key=lambda o: o.get("price") if o.get("price") is not None else float("inf"),
+            )
             created = best.get("createdAt")
+            if has_commissioner:
+                summary_price = (
+                    best.get("commissioner_price")
+                    if is_ordered_seller and best.get("commissioner_price") is not None
+                    else (((active_order or {}).get("offer") or {}).get("commissioner_price") if is_ordered_seller else None)
+                )
+            else:
+                summary_price = best.get("price")
             seller["offer_summary"] = {
                 "offer_id": str(best["_id"]) if best.get("_id") is not None else None,
-                "price": best.get("price"),
+                "price": summary_price,
                 "created_at": created.isoformat() if hasattr(created, "isoformat") else (str(created) if created else ""),
-                "ordered": bool(active_order) and str(seller["seller_id"]) == ordered_group,
-                "order_id": str(active_order["_id"]) if active_order and str(seller["seller_id"]) == ordered_group else None,
+                "ordered": is_ordered_seller,
+                "order_id": str(active_order["_id"]) if active_order and is_ordered_seller else None,
             }
-        elif offers:
+        elif offers and not (has_commissioner and all(_status_value(o.get("status")) == OfferStatus.rejected.value for o in offers)):
             seller["no_stock"] = True  # every offer this store made was withdrawn (it canceled)
 
         request_status = status_by_group.get(str(seller["seller_id"]))
@@ -535,7 +643,13 @@ def find_request_offers_by_groups(request_id: str):
 
 def edit_offer(offer_uid: str, payload: Offer, request: Optional[Request] = None):
     try:
+        user_token: Optional[str] = None
+        part_request_data: Optional[dict] = None
         if request is not None:
+            authorization = request.headers.get("Authorization")
+            if authorization and authorization.startswith("Bearer "):
+                user_token = authorization.replace("Bearer ", "")
+
             existing_doc = None
             try:
                 existing_doc = offerRepository.find_offer_by_id(offer_uid)
@@ -572,8 +686,33 @@ def edit_offer(offer_uid: str, payload: Offer, request: Optional[Request] = None
                 )
                 _enforce_callcenter_offer_rules(payload, part_request_data, request=request)
 
+        req_id_raw = getattr(payload, "request_id", None)
+        if (
+            _status_value(payload.status) == OfferStatus.created.value
+            and payload.commissioner_price is None
+            and req_id_raw
+            and ObjectId.is_valid(str(req_id_raw))
+        ):
+            if part_request_data is None:
+                try:
+                    part_request_data = partRequestRepository.find_one_by_id(str(req_id_raw))
+                except Exception:
+                    part_request_data = None
+            if isinstance(part_request_data, dict) and str(part_request_data.get("commissioner_group") or "").strip():
+                payload.status = OfferStatus.workshop_approval_pending
+
         offer_json = payload.toJson()
-        offer_json.pop("_id")
+        offer_json.pop("_id", None)
+        # Preserve stored immutable/enriched fields when the edit payload carries schema defaults / None.
+        offer_json.pop("createdAt", None)
+        if payload.group_info is None:
+            offer_json.pop("group_info", None)
+        if payload.commissioner_price is None:
+            offer_json.pop("commissioner_price", None)
+        if payload.call_center_that_posted_offer is None:
+            offer_json.pop("call_center_that_posted_offer", None)
+        if payload.call_center_user_that_posted_offer is None:
+            offer_json.pop("call_center_user_that_posted_offer", None)
         # An edited offer is the store's answer to any change the buyer made to the part.
         offer_json["before_change"] = False
         previous = offerRepository.edit_offer_from(offer_uid, offer_json)
@@ -581,7 +720,13 @@ def edit_offer(offer_uid: str, payload: Offer, request: Optional[Request] = None
             # The store withdrew it (moved to OffersArchive) while this editor was still open.
             raise HTTPException(status_code=404, detail="Esta opción ya no existe.")
         edited_offer = {**previous, **offer_json}
-        _notify_if_draft_was_sent(previous, edited_offer, offer_uid)
+        _notify_if_draft_was_sent(
+            previous,
+            edited_offer,
+            offer_uid,
+            user_token=user_token,
+            part_request_data=part_request_data,
+        )
 
         brand_payload = Brand(label=payload.brand, user_uid=payload.user_uid)
         brandService.insert(brand_payload)
@@ -639,10 +784,15 @@ def _selected_offer_response(offer: Offer, order_doc: dict) -> dict:
 def change_offer_status(request_id: str, offer_id: str, status: str, user_token: str):
     try:
         part_request: PartRequest = _get_part_request_data(request_id)
+        if part_request is None:
+            raise HTTPException(status_code=404, detail="Esta solicitud no existe.")
         offer: Offer = _get_offer_data(offer_id)
         if offer is None:
             # Withdrawn by its store (moved to OffersArchive): it can't be chosen or moved any more.
             raise HTTPException(status_code=409, detail="Esta oferta ya no está disponible.")
+        offer_req_id = getattr(offer, "request_id", None)
+        if isinstance(offer_req_id, str) and offer_req_id and str(offer_req_id) != str(request_id):
+            raise HTTPException(status_code=400, detail="La oferta no pertenece a esta solicitud.")
         previous_status = offer.status
         offer_status = OfferStatus[status.lower()]
         order_id: str = ""
@@ -659,6 +809,20 @@ def change_offer_status(request_id: str, offer_id: str, status: str, user_token:
                     )
                 offer.update_status(OfferStatus.pending_approval)
             case offer_status.selected:
+                if _status_value(previous_status) == OfferStatus.pending_changes.value:
+                    raise HTTPException(status_code=409, detail="Esta oferta aún es un borrador sin enviar.")
+                req_comm = getattr(part_request, "commissioner_group", None)
+                if isinstance(req_comm, str) and req_comm.strip():
+                    if _status_value(previous_status) == OfferStatus.workshop_approval_pending.value:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="El taller debe validar la especificación técnica primero.",
+                        )
+                    if getattr(offer, "commissioner_price", None) is None and _status_value(previous_status) != OfferStatus.selected.value:
+                        raise HTTPException(
+                            status_code=403,
+                            detail="Solo el comisionista puede cerrar esta compra.",
+                        )
                 existing_order = _find_existing_order_for_selection(request_id)
                 if existing_order is not None:
                     existing_offer_id = existing_order.get("offer", {}).get("_id")
@@ -779,22 +943,24 @@ def __create_workshop_approved_for_commissioner_notification(
     offer_data: Offer,
     user_token: str
 ):
+    if not commissioner_id:
+        return
 
     commissioner_user_list = groupRepository.find_users_by_group_id(
         commissioner_id)
 
-    if commissioner_user_list == None:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
-                            detail='Cannot find users to notify')
+    if not commissioner_user_list:
+        return
 
-    for user_id in commissioner_user_list.get("users"):
+    store_name = _resolve_offer_store_name(offer_data)
+    for user_id in commissioner_user_list.get("users") or []:
         build_and_send_notification(
             user_id=user_id,
             group_id=commissioner_id,
-            part_name=part_request_data.part.get("tipoParteDescripcion"),
+            part_name=(part_request_data.part or {}).get("tipoParteDescripcion") or "",
             offer_id=offer_data.id,
             part_request_id=part_request_data.id,
-            store_name=offer_data.group_info.name,
+            store_name=store_name,
             user_token=user_token,
             status=OfferStatus.pending_approval,
             parent_request_uid=part_request_data.parent_request_uid,
@@ -867,8 +1033,8 @@ def _get_offer_data(offer_id: str) -> Offer:
 def _serialize_offer_doc(doc: dict, role: str) -> dict:
     serialized = Offer(**doc).toJson()
     serialized["role"] = role
-    if doc.get("part_request"):
-        pr = doc["part_request"]
+    pr = doc.get("part_request")
+    if pr:
         serialized["part_request_snapshot"] = {
             "_id": str(pr.get("_id", "")),
             "creatorGroup": pr.get("creatorGroup"),
@@ -877,6 +1043,11 @@ def _serialize_offer_doc(doc: dict, role: str) -> dict:
             "vehicleInformation": pr.get("vehicleInformation"),
             "createdAt": str(pr.get("createdAt", "")),
         }
+    if role == "buyer" and (
+        doc.get("_has_commissioner")
+        or bool(isinstance(pr, dict) and str(pr.get("commissioner_group") or "").strip())
+    ):
+        _redact_buyer_commissioner_offer_dict(serialized)
     if doc.get("group_info"):
         gi = doc["group_info"]
         serialized["group_info"] = {
@@ -924,20 +1095,37 @@ def find_by_group(
         for doc in offerRepository.find(seller_filters)
     ]
 
-    buyer_request_ids = [
-        str(doc["_id"])
-        for doc in partRequestRepository.find(
+    buyer_prs = list(
+        partRequestRepository.find(
             {"creatorGroup": group_id},
-            {"_id": 1},
+            {"_id": 1, "commissioner_group": 1},
         )
-    ]
+    )
+    buyer_request_ids = [str(doc["_id"]) for doc in buyer_prs]
+    comm_req_ids = {
+        str(doc["_id"])
+        for doc in buyer_prs
+        if str(doc.get("commissioner_group") or "").strip()
+    }
     buyer_docs: List[dict] = []
     if buyer_request_ids:
-        buyer_filters = {"request_id": {"$in": buyer_request_ids}, **status_filter}
-        buyer_docs = [
-            {**doc, "_role": "buyer"}
-            for doc in offerRepository.find(buyer_filters)
-        ]
+        buyer_filters: Dict = {"request_id": {"$in": buyer_request_ids}}
+        if status:
+            buyer_filters["status"] = status
+        else:
+            buyer_filters["status"] = {
+                "$nin": [OfferStatus.no_inventory.value, OfferStatus.pending_changes.value]
+            }
+        for doc in offerRepository.find(buyer_filters):
+            rid = str(doc.get("request_id") or "")
+            has_comm = rid in comm_req_ids
+            if (
+                not status
+                and not has_comm
+                and _status_value(doc.get("status")) == OfferStatus.pending_approval.value
+            ):
+                continue
+            buyer_docs.append({**doc, "_role": "buyer", "_has_commissioner": has_comm})
 
     if role == "seller":
         merged = seller_docs
@@ -1035,7 +1223,7 @@ def build_and_send_notification(
                 owner_group=group_id,
                 store_name=store_name,
                 part_name=part_name,
-                navigate_to_url=buyer_url,
+                navigate_to_url="/commissioner",
                 meta_data=meta_data,
             )
         else:
