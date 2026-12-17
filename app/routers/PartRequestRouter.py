@@ -10,6 +10,8 @@ from typing import Optional
 from fastapi import Request, HTTPException
 from datetime import datetime, timezone
 from app.authz import grant_keys
+from app.dependencies import group_auth
+from app.dependencies.associate_auth import validate_object_id
 from app.dependencies.group_auth import assert_read_any_group_access, assert_read_group_access
 from app.dependencies.group_scope import check_group_scope
 from app.services import RouteService, authz
@@ -563,14 +565,25 @@ def remove_part_request(
 
 
 @partRequestRouter.post("/{part_request_id}/send-reminder", tags=["PartRequest"])
-def send_seller_reminder(part_request_id: str, payload=Body(...)):
+def send_seller_reminder(request: Request, part_request_id: str, payload=Body(...)):
     try:
-        pending_group_ids = payload.get("pending_group_ids") or []
+        part_request_id = validate_object_id(part_request_id, "part_request_id")
+        group_selected = group_auth.require_group_membership_from_header(request)
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload inválido.")
+        raw_pending = payload.get("pending_group_ids")
+        if raw_pending is None:
+            pending_group_ids = []
+        elif isinstance(raw_pending, list):
+            pending_group_ids = raw_pending
+        else:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="pending_group_ids debe ser una lista.")
         store_name = payload.get("store_name") or ""
         sent = partRequestService.send_seller_reminder(
             part_request_id,
             pending_group_ids,
             store_name,
+            caller_group_id=group_selected,
         )
         return JSONResponse(
             status_code=status.HTTP_200_OK,

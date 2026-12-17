@@ -128,6 +128,14 @@ class PartRequest(BaseModel):
         None, description="detailed information of the group")
     offers_amount: Optional[int] = Field(None)
     commissioner_group: Optional[str] = Field(None)
+    commissioner_group_name: Optional[str] = Field(
+        default=None,
+        description="Display name of commissioner_group for buyer/commissioner monitor views",
+    )
+    commissioner_added_sellers: Optional[List[str]] = Field(
+        default=None,
+        description="Seller group IDs added to this request by the assigned commissioner from their network",
+    )
     fulfillment_type: FulfillmentType = Field(
         default=FulfillmentType.delivery,
         description="delivery: ship to delivery_address; pickup: buyer collects at seller",
