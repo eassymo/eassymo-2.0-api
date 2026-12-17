@@ -630,7 +630,13 @@ def find_by_id(id, request: Request | None = None):
                 }
 
             # Only the buyer's store reads who changed or removed a part, and other stores' offers and entries.
-            if not is_buyer:
+            if is_buyer:
+                comm_gid = str(found_request.get("commissioner_group") or "").strip()
+                if comm_gid and ObjectId.is_valid(comm_gid) and not found_request.get("commissioner_group_name"):
+                    comm_doc = groupRepository.find_by_id(comm_gid)
+                    if comm_doc and comm_doc.get("name"):
+                        found_request["commissioner_group_name"] = comm_doc.get("name")
+            else:
                 if not enriched:
                     found_request = {**__unenriched_part(found_request), "offers": []}
                 if cc_linked_stores is not None:
@@ -1828,7 +1834,7 @@ def __store_view(part: dict, store: Optional[str]) -> dict:
     def mine(group_id) -> bool:
         return store is not None and str(group_id) == store
 
-    for key in ("subscribedSellers", "subscribedFollowers", "capped_sellers", "nonCompatibleSellers"):
+    for key in ("subscribedSellers", "subscribedFollowers", "capped_sellers", "nonCompatibleSellers", "commissioner_added_sellers"):
         if key in part:
             part[key] = _own_entries(part[key], store)
     if isinstance(part.get("reach_plan"), dict) and "capped_sellers" in part["reach_plan"]:
@@ -2462,6 +2468,7 @@ def find_grouped_by_parent_request_uid(
 
 FIRST_REMINDER_AFTER = timedelta(minutes=15)
 REMINDER_AFTER = timedelta(hours=1)
+WIDEN_AFTER = timedelta(minutes=30)
 
 
 def _created_at_utc(value) -> Optional[datetime]:
@@ -2475,15 +2482,75 @@ def _created_at_utc(value) -> Optional[datetime]:
     return created if created.tzinfo else created.replace(tzinfo=ZoneInfo("UTC"))
 
 
-def send_seller_reminder(part_request_id: str, pending_group_ids: List[str], store_name: str) -> int:
+def check_widen_cooldown(part_request_data: Dict[str, Any], now: Optional[datetime] = None) -> None:
+    """Enforce the shared 30-minute widen wait (`max(createdAt, last_widened_at)`)."""
+    current = now or datetime.now(ZoneInfo("UTC"))
+    created = _created_at_utc(part_request_data.get("createdAt"))
+    last_widened = _created_at_utc(part_request_data.get("last_widened_at"))
+    anchor = max([t for t in (created, last_widened) if t is not None], default=None)
+    if anchor is None:
+        return
+    elapsed = current - anchor
+    if elapsed < WIDEN_AFTER:
+        remaining = WIDEN_AFTER - elapsed
+        remaining_seconds = max(1, int(remaining.total_seconds()))
+        remaining_minutes = max(1, (remaining_seconds + 59) // 60)
+        available_at = (anchor + WIDEN_AFTER).isoformat()
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "widen_cooldown",
+                "remaining_seconds": remaining_seconds,
+                "available_at": available_at,
+                "message": f"Podrás sumar tiendas de tu red en {remaining_minutes} min.",
+            },
+        )
+
+
+def send_seller_reminder(
+    part_request_id: str,
+    pending_group_ids: List[str],
+    store_name: str,
+    caller_group_id: Optional[str] = None,
+) -> int:
     from app.services import notification_fanout
 
     part_request_data = partRequestRepository.find_one_by_id(part_request_id)
     if not part_request_data:
         raise HTTPException(status_code=404, detail="Part request not found")
 
-    # Stores get 15 minutes to answer a new request and an hour after each reminder before the buyer can nudge
-    # them (the monitor shows the wait).
+    if caller_group_id is not None:
+        creator_group = str(part_request_data.get("creatorGroup") or "")
+        commissioner_group = str(part_request_data.get("commissioner_group") or "")
+        allowed_groups = {g for g in (creator_group, commissioner_group) if g}
+        if str(caller_group_id) not in allowed_groups:
+            raise HTTPException(
+                status_code=403,
+                detail="Solo el comprador o su comisionista pueden enviar recordatorios en esta solicitud.",
+            )
+        req_status = part_request_data.get("status")
+        req_status_val = req_status.value if hasattr(req_status, "value") else str(req_status or "")
+        if (
+            part_request_data.get("isActive") is False
+            or part_request_data.get("removed")
+            or (req_status_val and req_status_val != PartRequestStatus.CREATED.value)
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Ya no se pueden enviar recordatorios en esta pieza.",
+            )
+        subscribed = {
+            str(g)
+            for g in (part_request_data.get("subscribedSellers") or [])
+            + (part_request_data.get("subscribedFollowers") or [])
+            if g
+        }
+        pending_group_ids = [str(g) for g in pending_group_ids if str(g) in subscribed]
+        if not pending_group_ids:
+            return 0
+
+    # Stores get 15 minutes to answer a new request and an hour after each reminder before the buyer or commissioner
+    # can nudge them (the monitor shows the wait).
     now = datetime.now(ZoneInfo("UTC"))
     created = _created_at_utc(part_request_data.get("createdAt"))
     if created and now - created < FIRST_REMINDER_AFTER:

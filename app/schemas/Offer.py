@@ -60,6 +60,7 @@ class Offer(BaseModel):
     call_center_that_posted_offer: Optional[GroupSchema] = Field(None, description="call center that created the offer")
     request_info: Optional[Dict[str, Any]] = Field(None)
     commissioner_price: Optional[float] = Field(None)
+    discarded_by_commissioner: Optional[bool] = Field(default=None)
     createdByFollower: Optional[bool] = Field(False, exclude=True)
     creatorIsFavoriteAtSomeList: Optional[bool] = Field(False, exclude=True)
     creatorIsInSomeList: Optional[bool] = Field(False, exclude=True)
