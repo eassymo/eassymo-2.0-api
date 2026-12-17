@@ -1429,5 +1429,122 @@
   "status": "active",
   "notes": "Solo super admin",
   "sort_order": 73
+ },
+ {
+  "code": "SCC.R.2",
+  "name": "Actividad",
+  "description": "Resumen de actividad de la tienda por vista y periodo",
+  "pov": "ambos",
+  "route": "/actividad",
+  "sample": null,
+  "element": "Página completa",
+  "steps": null,
+  "grants": [
+   "reports.view",
+   "reports.view_all",
+   "reports.view_amounts",
+   "reports.view_commissioner",
+   "reports.view_callcenter"
+  ],
+  "status": "active",
+  "notes": null,
+  "sort_order": 74
+ },
+ {
+  "code": "SCC.R.2.H",
+  "name": "Actividad: Historial",
+  "description": "Historial completo de cotizaciones, pedidos, mostrador, comisión y call center",
+  "pov": "ambos",
+  "route": "/actividad?tab=historial",
+  "sample": null,
+  "element": "Lista de historial",
+  "steps": "Abrir pestaña Historial",
+  "grants": [
+   "reports.view",
+   "reports.view_all"
+  ],
+  "status": "active",
+  "notes": null,
+  "sort_order": 75
+ },
+ {
+  "code": "SCC.R.2.M",
+  "name": "Actividad: Mercado",
+  "description": "Comparación anónima con tiendas de la zona por tipo de pieza, velocidad y cierre",
+  "pov": "ambos",
+  "route": "/actividad?tab=mercado",
+  "sample": null,
+  "element": "Comparación con mercado",
+  "steps": "Abrir pestaña Mercado",
+  "grants": [
+   "reports.view",
+   "reports.view_market"
+  ],
+  "status": "active",
+  "notes": "Mínimo 5 tiendas por fila",
+  "sort_order": 76
+ },
+ {
+  "code": "SCC.R.2.D",
+  "name": "Actividad: Detalle de registro",
+  "description": "Hoja con comparación de ofertas y línea de tiempo en vivo de un registro",
+  "pov": "ambos",
+  "route": "/actividad?tab=historial",
+  "sample": "registro",
+  "element": "Hoja de detalle",
+  "steps": "Tocar un registro de Historial",
+  "grants": [
+   "reports.view",
+   "prices.view"
+  ],
+  "status": "active",
+  "notes": null,
+  "sort_order": 77
+ },
+ {
+  "code": "SCC.R.2.S",
+  "name": "Actividad: Buscar en historial",
+  "description": "Búsqueda sin límite de tiempo por pieza, auto, tienda o folio",
+  "pov": "ambos",
+  "route": "/actividad",
+  "sample": null,
+  "element": "Hoja de búsqueda",
+  "steps": "Tocar el ícono de buscar en Actividad",
+  "grants": [
+   "reports.view"
+  ],
+  "status": "active",
+  "notes": null,
+  "sort_order": 78
+ },
+ {
+  "code": "SCC.R.2.N",
+  "name": "Menú: Actividad",
+  "description": "Opción del menú lateral que abre Actividad",
+  "pov": "ambos",
+  "route": "/dashboard-v3",
+  "sample": null,
+  "element": "Opción 'Actividad' del menú",
+  "steps": "Abrir menú lateral",
+  "grants": [
+   "reports.view"
+  ],
+  "status": "active",
+  "notes": null,
+  "sort_order": 79
+ },
+ {
+  "code": "E.A.10",
+  "name": "Super Admin: Actividad",
+  "description": "Configuración global, tiendas piloto y ejecuciones del proyector de Actividad",
+  "pov": "eassymo",
+  "route": "/super-admin/actividad",
+  "sample": null,
+  "element": "Página completa",
+  "steps": null,
+  "grants": [],
+  "status": "active",
+  "notes": "Solo super admin",
+  "sort_order": 80
  }
 ]

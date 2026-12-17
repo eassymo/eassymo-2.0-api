@@ -14,8 +14,32 @@ def _catalog():
 
 def test_all_keys_match_catalog_json():
     catalog = _catalog()
-    assert len(catalog) == 60
+    assert len(catalog) == 65
     assert ALL_KEYS == frozenset(g["key"] for g in catalog)
+
+
+def test_actividad_grants_in_catalog():
+    by_key = {g["key"]: g for g in _catalog()}
+    rv = by_key["reports.view"]
+    assert rv["name"] == "Ver actividad"
+    assert rv["description"] == "Abrir Actividad (resumen, historial y búsqueda)"
+    assert rv["frame_ref"] == "SCC.R.2"
+
+    expected_new = {
+        "reports.view_all": None,
+        "reports.view_amounts": None,
+        "reports.view_market": "SCC.R.2.M",
+        "reports.view_commissioner": None,
+        "reports.view_callcenter": None,
+    }
+    for key, frame_ref in expected_new.items():
+        entry = by_key[key]
+        assert entry["area"] == "Precios y reportes"
+        assert entry["type"] == "visibility"
+        assert entry["pov"] == "ambos"
+        assert entry["implemented"] is True
+        assert entry["active"] is True
+        assert entry["frame_ref"] == frame_ref
 
 
 def test_upsert_missing_inserts_only_new_keys():

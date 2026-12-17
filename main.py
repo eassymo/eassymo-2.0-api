@@ -46,6 +46,8 @@ from app.routers import WhatsappUsageRouter as whatsappUsageRouter
 from app.routers import AdminWhatsappUsageRouter as adminWhatsappUsageRouter
 from app.routers import SellerReachRouter as sellerReachRouter
 from app.routers import AdminSellerReachRouter as adminSellerReachRouter
+from app.routers import ActivityRouter as activityRouter
+from app.routers import AdminActivityRouter as adminActivityRouter
 from app.routers import MeRouter as meRouter
 
 
@@ -293,4 +295,6 @@ app.include_router(relationshipRouter.relationshipRouter)
 app.include_router(mostradorFolioRouter.mostradorRouter)
 app.include_router(pushRouter.pushRouter)
 app.include_router(notificationRouter.notificationRouter)
+app.include_router(activityRouter.activityRouter)
+app.include_router(adminActivityRouter.adminActivityRouter)
 app.include_router(meRouter.meRouter)

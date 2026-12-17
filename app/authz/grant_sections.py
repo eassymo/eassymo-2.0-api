@@ -60,7 +60,29 @@ GRANT_SECTIONS: Dict[str, List[Section]] = {
         _app("Mi cuenta: Mi tienda (/profile/my-store)"),
     ],
     g.TEAM_VIEW: [_app("Mi cuenta: Mi equipo (/my-team)")],
-    g.REPORTS_VIEW: [_app("Mi cuenta: Transacciones (/user-configuration/transactions)")],
+    g.REPORTS_VIEW: [
+        _app("Menú: Actividad (/actividad)"),
+        _app("Mi cuenta: Actividad (/actividad)"),
+        _api("GET /actividad/status, /actividad/resumen, /actividad/historial, /actividad/records/{id}"),
+    ],
+    g.REPORTS_VIEW_ALL: [
+        _api("GET /actividad/equipo y alcance de toda la tienda en /actividad/*"),
+    ],
+    g.REPORTS_VIEW_AMOUNTS: [
+        _api("Totales de dinero en /actividad/resumen, /actividad/historial, /actividad/red, /actividad/tiendas"),
+    ],
+    g.REPORTS_VIEW_MARKET: [
+        _api("GET /actividad/mercado y vista previa de mercado en /actividad/resumen"),
+    ],
+    g.REPORTS_VIEW_COMMISSIONER: [
+        _api("Vista comision en /actividad/* y GET /actividad/red"),
+    ],
+    g.REPORTS_VIEW_CALLCENTER: [
+        _api("Vista callcenter en /actividad/* y GET /actividad/tiendas, /actividad/equipo"),
+    ],
+    g.PRICES_VIEW: [
+        _api("Precios unitarios y comparación de precios en /actividad/historial y /actividad/records/{id}"),
+    ],
     g.RELATIONSHIPS_MANAGE: [_app("Mi cuenta: Tus relaciones (/relaciones)")],
     g.NETWORK_VIEW: [_app("Mi cuenta: Mi red (/profile/my-lists)")],
     g.WHATSAPP_POS_INTAKE: [_app("Mi cuenta: WhatsApp para POS (/user-configuration/whatsapp-pos)")],

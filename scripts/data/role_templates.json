@@ -52,6 +52,11 @@
    "whatsapp.pos_intake",
    "prices.view",
    "reports.view",
+   "reports.view_all",
+   "reports.view_amounts",
+   "reports.view_market",
+   "reports.view_commissioner",
+   "reports.view_callcenter",
    "reviews.submit",
    "reviews.dispute"
   ]
@@ -102,6 +107,8 @@
    "whatsapp.create_draft",
    "whatsapp.pos_intake",
    "prices.view",
+   "reports.view",
+   "reports.view_callcenter",
    "reviews.submit"
   ]
  },
@@ -242,6 +249,11 @@
    "chat.private",
    "prices.view",
    "reports.view",
+   "reports.view_all",
+   "reports.view_amounts",
+   "reports.view_market",
+   "reports.view_commissioner",
+   "reports.view_callcenter",
    "reviews.submit",
    "reviews.dispute"
   ]
@@ -277,6 +289,11 @@
    "chat.private",
    "prices.view",
    "reports.view",
+   "reports.view_all",
+   "reports.view_amounts",
+   "reports.view_market",
+   "reports.view_commissioner",
+   "reports.view_callcenter",
    "reviews.submit",
    "reviews.dispute"
   ]
@@ -347,6 +364,7 @@
    "chat.public",
    "chat.private",
    "prices.view",
+   "reports.view",
    "reviews.submit"
   ]
  },
@@ -386,6 +404,11 @@
    "chat.private",
    "prices.view",
    "reports.view",
+   "reports.view_all",
+   "reports.view_amounts",
+   "reports.view_market",
+   "reports.view_commissioner",
+   "reports.view_callcenter",
    "reviews.submit"
   ]
  },
@@ -462,6 +485,7 @@
    "whatsapp.pos_intake",
    "prices.view",
    "reports.view",
+   "reports.view_all",
    "reviews.submit",
    "reviews.dispute"
   ]
@@ -516,6 +540,7 @@
    "whatsapp.pos_intake",
    "prices.view",
    "reports.view",
+   "reports.view_all",
    "reviews.submit",
    "reviews.dispute"
   ]
