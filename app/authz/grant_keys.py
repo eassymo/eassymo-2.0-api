@@ -54,6 +54,11 @@ WHATSAPP_VIEW_USAGE = "whatsapp.view_usage"
 WHATSAPP_REQUEST_CREDITS = "whatsapp.request_credits"
 PRICES_VIEW = "prices.view"
 REPORTS_VIEW = "reports.view"
+REPORTS_VIEW_ALL = "reports.view_all"
+REPORTS_VIEW_AMOUNTS = "reports.view_amounts"
+REPORTS_VIEW_MARKET = "reports.view_market"
+REPORTS_VIEW_COMMISSIONER = "reports.view_commissioner"
+REPORTS_VIEW_CALLCENTER = "reports.view_callcenter"
 REVIEWS_SUBMIT = "reviews.submit"
 REVIEWS_DISPUTE = "reviews.dispute"
 EASSYMO_SYNONYMS = "eassymo.synonyms"
@@ -116,6 +121,11 @@ ALL_KEYS: frozenset[str] = frozenset({
     WHATSAPP_REQUEST_CREDITS,
     PRICES_VIEW,
     REPORTS_VIEW,
+    REPORTS_VIEW_ALL,
+    REPORTS_VIEW_AMOUNTS,
+    REPORTS_VIEW_MARKET,
+    REPORTS_VIEW_COMMISSIONER,
+    REPORTS_VIEW_CALLCENTER,
     REVIEWS_SUBMIT,
     REVIEWS_DISPUTE,
     EASSYMO_SYNONYMS,

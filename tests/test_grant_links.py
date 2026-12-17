@@ -28,6 +28,13 @@ TESTED_API_KEYS = {
     g.WHATSAPP_VIEW_USAGE,
     g.WHATSAPP_REQUEST_CREDITS,
     g.OFFERS_VIEW_INCOMING,
+    g.REPORTS_VIEW,
+    g.REPORTS_VIEW_ALL,
+    g.REPORTS_VIEW_AMOUNTS,
+    g.REPORTS_VIEW_MARKET,
+    g.REPORTS_VIEW_COMMISSIONER,
+    g.REPORTS_VIEW_CALLCENTER,
+    g.PRICES_VIEW,
 }
 
 
@@ -290,3 +297,212 @@ def test_change_status_restriction_cannot_be_dodged_by_header():
     with patch.object(OrderRouter, "_order_seller_group", return_value=seller), \
          patch.object(authz, "effective_grants", side_effect=lambda uid, gid, r=None: grants_by_group.get(gid, frozenset())):
         assert OrderRouter._is_delivery_restricted_caller(req, {"uid": "driver"}, "order-1") is True
+
+
+# ── actividad grants (reports.* + prices.view) ──────────────────────────────
+
+def _build_actividad_app(uid="member-1", group_id=GID):
+    from fastapi import FastAPI, Request
+    from app.routers import ActivityRouter
+
+    app = FastAPI()
+
+    @app.middleware("http")
+    async def inject(request: Request, call_next):
+        request.state.user = {"uid": uid}
+        request.state.groupSelected = group_id
+        return await call_next(request)
+
+    app.include_router(ActivityRouter.activityRouter)
+    return app
+
+
+def _actividad_patches(grants, *, actor_uid="member-1", is_commissioner=True, is_callcenter=True):
+    from contextlib import ExitStack
+    from datetime import datetime, timezone
+    from app.dependencies import activity_scope as scope_mod
+    from app.schemas.Activity import ActivitySettings
+    from app.services.activity import read_service as rs_mod
+
+    now = datetime(2026, 12, 16, 12, 0, tzinfo=timezone.utc)
+    rec_sell = {
+        "_id": "sell:req1:" + GID,
+        "side": "sell",
+        "group_id": GID,
+        "counterpart_group_id": str(ObjectId()),
+        "counterpart_name": "Taller Test",
+        "source": "marketplace",
+        "request_id": "req1",
+        "outcome": "lost_price",
+        "part": {"name": "Balatas", "categoria_id": 1, "categoria_name": "Frenos", "quantity": 1},
+        "vehicle": {"maker": "Nissan", "model": "Versa", "year": "2020"},
+        "your_unit_price": 800.0,
+        "has_price": True,
+        "winning_unit_price": 650.0,
+        "winning_brand": "Bosch",
+        "winning_delivery": "hoy",
+        "other_prices": [650.0, 720.0, 900.0],
+        "other_offers_count": 3,
+        "quotes_count": 4,
+        "your_rank": 3,
+        "amount": 800.0,
+        "actor_uid": actor_uid,
+        "actor_name": "Agente",
+        "delivery": {"failures": 0},
+        "created_at": now,
+        "updated_at": now,
+    }
+    rec_cc = {
+        "_id": "cc:off1",
+        "side": "callcenter",
+        "group_id": GID,
+        "counterpart_group_id": None,
+        "counterpart_name": "",
+        "store_group_id": str(ObjectId()),
+        "store_name": "Refacciones Sur",
+        "source": "marketplace",
+        "offer_id": "off1",
+        "outcome": "sold",
+        "part": {"name": "Filtro", "categoria_id": 2, "categoria_name": "Motor", "quantity": 1},
+        "vehicle": {"maker": "VW", "model": "Jetta", "year": "2019"},
+        "your_unit_price": 300.0,
+        "has_price": True,
+        "amount": 300.0,
+        "actor_uid": actor_uid,
+        "actor_name": "Agente",
+        "delivery": {"failures": 0},
+        "created_at": now,
+        "updated_at": now,
+    }
+
+    stack = ExitStack()
+    group_doc = {
+        "_id": GID,
+        "name": "Mi Tienda",
+        "owner": "owner-uid",
+        "type": 1,
+        "is_commissioner": is_commissioner,
+        "is_callcenter": is_callcenter,
+        "users": ["owner-uid", "member-1"],
+    }
+    settings = ActivitySettings(enabled=True, market_enabled=True)
+
+    stack.enter_context(_grants(*grants))
+    stack.enter_context(patch.object(scope_mod.group_repo, "find_by_id", return_value=group_doc))
+    stack.enter_context(patch.object(scope_mod.group_auth, "user_belongs_to_group", return_value=True))
+    stack.enter_context(patch.object(scope_mod.group_auth, "is_group_owner", return_value=False))
+    stack.enter_context(patch.object(scope_mod.user_repo, "find_one", return_value={"uid": "owner-uid", "name": "Ramón", "lastName": "Valle"}))
+    stack.enter_context(patch.object(scope_mod.activity_repo, "resolve_effective_settings", return_value=settings))
+    stack.enter_context(patch.object(scope_mod.activity_repo, "has_any_records", return_value=True))
+
+    def _find_records(flt, **kwargs):
+        side = flt.get("side")
+        if not side and "$and" in flt:
+            for c in flt["$and"]:
+                if "side" in c:
+                    side = c["side"]
+        src = [rec_cc] if side == "callcenter" else [rec_sell]
+        actor_filter = flt.get("actor_uid")
+        if not actor_filter and "$and" in flt:
+            for c in flt["$and"]:
+                if "actor_uid" in c:
+                    actor_filter = c["actor_uid"]
+        if actor_filter:
+            src = [r for r in src if r.get("actor_uid") == actor_filter]
+        return src
+
+    stack.enter_context(patch.object(rs_mod.repo, "get_read_db", return_value=None))
+    stack.enter_context(patch.object(rs_mod.repo, "get_last_projected_at", return_value=now))
+    stack.enter_context(patch.object(rs_mod.repo, "has_any_records", return_value=True))
+    stack.enter_context(patch.object(rs_mod.repo, "find_records", side_effect=_find_records))
+    stack.enter_context(patch.object(rs_mod.repo, "count_records", side_effect=lambda flt, **kw: len(_find_records(flt))))
+    stack.enter_context(patch.object(rs_mod.repo, "find_record_by_id", side_effect=lambda rid: rec_cc if rid == rec_cc["_id"] else rec_sell))
+    stack.enter_context(patch.object(rs_mod.repo, "get_market_doc", return_value={
+        "_id": f"{GID}:sell:30", "group_id": GID, "side": "sell", "days": 30,
+        "status": "ok", "zone_stores_count": 6, "radius_km": 15, "by_categoria": [], "computed_at": now,
+    }))
+    return stack
+
+
+@pytest.mark.parametrize("granted,status", [(True, 200), (False, 403)])
+def test_reports_view_controls_actividad_access(granted, status):
+    from tests.asgi_client import AsgiClient
+
+    client = AsgiClient(_build_actividad_app())
+    grants = [g.REPORTS_VIEW] if granted else [g.OFFERS_CREATE]
+    with _actividad_patches(grants):
+        res = client.get("/actividad/status")
+    assert res.status_code == status
+
+
+@pytest.mark.parametrize("granted,status", [(True, 200), (False, 403)])
+def test_reports_view_market_controls_mercado_route(granted, status):
+    from tests.asgi_client import AsgiClient
+
+    client = AsgiClient(_build_actividad_app())
+    grants = [g.REPORTS_VIEW] + ([g.REPORTS_VIEW_MARKET] if granted else [])
+    with _actividad_patches(grants):
+        res = client.get("/actividad/mercado?vista=venta&days=30")
+    assert res.status_code == status
+
+
+@pytest.mark.parametrize("granted,status", [(True, 200), (False, 403)])
+def test_reports_view_commissioner_controls_red_route(granted, status):
+    from tests.asgi_client import AsgiClient
+
+    client = AsgiClient(_build_actividad_app())
+    grants = [g.REPORTS_VIEW] + ([g.REPORTS_VIEW_COMMISSIONER] if granted else [])
+    with _actividad_patches(grants):
+        res = client.get("/actividad/red?vista=comision&kind=talleres&days=30")
+    assert res.status_code == status
+
+
+@pytest.mark.parametrize("granted,status", [(True, 200), (False, 403)])
+def test_reports_view_callcenter_controls_tiendas_route(granted, status):
+    from tests.asgi_client import AsgiClient
+
+    client = AsgiClient(_build_actividad_app())
+    grants = [g.REPORTS_VIEW] + ([g.REPORTS_VIEW_CALLCENTER] if granted else [])
+    with _actividad_patches(grants):
+        res = client.get("/actividad/tiendas?vista=callcenter&days=30")
+    assert res.status_code == status
+
+
+@pytest.mark.parametrize("granted,status", [(True, 200), (False, 403)])
+def test_reports_view_all_controls_equipo_and_other_actor_records(granted, status):
+    from tests.asgi_client import AsgiClient
+
+    client = AsgiClient(_build_actividad_app(uid="member-1"))
+    grants = [g.REPORTS_VIEW, g.REPORTS_VIEW_CALLCENTER] + ([g.REPORTS_VIEW_ALL] if granted else [])
+    with _actividad_patches(grants, actor_uid="other-member"):
+        equipo_res = client.get("/actividad/equipo?vista=callcenter&days=30")
+        detail_res = client.get(f"/actividad/records/sell:req1:{GID}?vista=venta")
+    assert equipo_res.status_code == status
+    assert detail_res.status_code == (200 if granted else 404)
+
+
+@pytest.mark.parametrize("granted", [True, False])
+def test_reports_view_amounts_controls_money_totals(granted):
+    from tests.asgi_client import AsgiClient
+
+    client = AsgiClient(_build_actividad_app())
+    grants = [g.REPORTS_VIEW, g.REPORTS_VIEW_ALL] + ([g.REPORTS_VIEW_AMOUNTS] if granted else [])
+    with _actividad_patches(grants):
+        res = client.get("/actividad/resumen?vista=venta&days=30")
+    assert res.status_code == 200
+    body = res.json()["body"]
+    assert (body["amounts"] is not None) is granted
+
+
+@pytest.mark.parametrize("granted", [True, False])
+def test_prices_view_controls_unit_prices_in_actividad(granted):
+    from tests.asgi_client import AsgiClient
+
+    client = AsgiClient(_build_actividad_app())
+    grants = [g.REPORTS_VIEW, g.REPORTS_VIEW_ALL] + ([g.PRICES_VIEW] if granted else [])
+    with _actividad_patches(grants):
+        res = client.get(f"/actividad/records/sell:req1:{GID}?vista=venta")
+    assert res.status_code == 200
+    body = res.json()["body"]
+    assert ("your_unit_price" in body["record"]) is granted
+    assert (body["comparison"] is not None) is granted

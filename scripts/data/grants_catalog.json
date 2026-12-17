@@ -613,12 +613,12 @@
  },
  {
   "key": "reports.view",
-  "name": "Ver reportes",
-  "description": "Ver transacciones, métricas y reputación",
+  "name": "Ver actividad",
+  "description": "Abrir Actividad (resumen, historial y búsqueda)",
   "area": "Precios y reportes",
   "pov": "ambos",
   "type": "visibility",
-  "frame_ref": null,
+  "frame_ref": "SCC.R.2",
   "implemented": true,
   "active": true,
   "sort_order": 51
@@ -718,5 +718,65 @@
   "implemented": true,
   "active": true,
   "sort_order": 59
+ },
+ {
+  "key": "reports.view_all",
+  "name": "Ver actividad de toda la tienda",
+  "description": "Ver toda la actividad de la tienda y quién actuó en cada registro",
+  "area": "Precios y reportes",
+  "pov": "ambos",
+  "type": "visibility",
+  "frame_ref": null,
+  "implemented": true,
+  "active": true,
+  "sort_order": 60
+ },
+ {
+  "key": "reports.view_amounts",
+  "name": "Ver montos en actividad",
+  "description": "Ver montos vendidos, gastados, ahorros y comisiones en actividad",
+  "area": "Precios y reportes",
+  "pov": "ambos",
+  "type": "visibility",
+  "frame_ref": null,
+  "implemented": true,
+  "active": true,
+  "sort_order": 61
+ },
+ {
+  "key": "reports.view_market",
+  "name": "Ver comparación con el mercado",
+  "description": "Ver comparación anónima de precios, tiempos y cierre contra tu zona",
+  "area": "Precios y reportes",
+  "pov": "ambos",
+  "type": "visibility",
+  "frame_ref": "SCC.R.2.M",
+  "implemented": true,
+  "active": true,
+  "sort_order": 62
+ },
+ {
+  "key": "reports.view_commissioner",
+  "name": "Ver actividad de comisionista",
+  "description": "Abrir la vista Comisionando cuando el grupo es comisionista",
+  "area": "Precios y reportes",
+  "pov": "ambos",
+  "type": "visibility",
+  "frame_ref": null,
+  "implemented": true,
+  "active": true,
+  "sort_order": 63
+ },
+ {
+  "key": "reports.view_callcenter",
+  "name": "Ver actividad de call center",
+  "description": "Abrir la vista Call center cuando el grupo es call center",
+  "area": "Precios y reportes",
+  "pov": "ambos",
+  "type": "visibility",
+  "frame_ref": null,
+  "implemented": true,
+  "active": true,
+  "sort_order": 64
  }
 ]
