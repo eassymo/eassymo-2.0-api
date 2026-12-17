@@ -1,5 +1,6 @@
 import logging
 from bson import ObjectId
+from bson.errors import InvalidId
 from app.repositories import OfferRepository as offerRepository
 from app.repositories import GroupRepository as groupRepository
 from app.repositories import PartRequestRepository as partRequestRepository
@@ -41,6 +42,121 @@ def _group_acts_as_callcenter(group: GroupSchema) -> bool:
     if group.is_callcenter:
         return True
     return len(callCenterConnectionRepository.find({"callcenter_id": group.id})) > 0
+
+
+def _selected_group_id(request: Optional[Request]) -> Optional[str]:
+    if request is None:
+        return None
+    state = getattr(request, "state", None)
+    state_dict = getattr(state, "_state", None) if state is not None else None
+    raw = getattr(state, "groupSelected", None) if state is not None else None
+    if not raw and isinstance(state_dict, dict):
+        raw = state_dict.get("groupSelected") or state_dict.get("groupselected")
+    if not raw:
+        headers = getattr(request, "headers", None)
+        if headers is not None and hasattr(headers, "get"):
+            raw = (
+                headers.get("groupselected")
+                or headers.get("groupSelected")
+                or headers.get("GroupSelected")
+            )
+    if raw is None:
+        return None
+    cleaned = str(raw).strip()
+    return cleaned or None
+
+
+def _safe_find_group(group_id: str) -> Optional[dict]:
+    try:
+        return groupRepository.find_by_id(group_id)
+    except (InvalidId, ValueError, TypeError):
+        return None
+
+
+def _request_caller_uid(request: Optional[Request]) -> Optional[str]:
+    if request is None:
+        return None
+    state = getattr(request, "state", None)
+    state_dict = getattr(state, "_state", None) if state is not None else None
+    user_info = getattr(state, "user", None)
+    if user_info is None and isinstance(state_dict, dict):
+        user_info = state_dict.get("user")
+    uid = user_info.get("uid") if isinstance(user_info, dict) else None
+    cleaned = str(uid).strip() if uid else ""
+    return cleaned or None
+
+
+def _group_doc_acts_as_callcenter(group_doc: Optional[dict], group_id: Optional[str] = None) -> bool:
+    if isinstance(group_doc, dict) and group_doc.get("is_callcenter") is True:
+        return True
+    gid = str(group_id or (group_doc.get("_id") if isinstance(group_doc, dict) else "") or "").strip()
+    if not gid:
+        return False
+    return len(callCenterConnectionRepository.find({"callcenter_id": gid})) > 0
+
+
+def _is_caller_acting_as_owning_seller_store(request: Optional[Request], offer_group_id: str) -> bool:
+    if request is None:
+        return False
+    from app.dependencies import group_auth
+
+    selected_gid = _selected_group_id(request)
+    selected_is_cc = False
+    if selected_gid:
+        sel_group_doc = _safe_find_group(selected_gid)
+        selected_is_cc = _group_doc_acts_as_callcenter(sel_group_doc, selected_gid)
+
+    if group_auth.is_super_admin_request(request):
+        return not selected_is_cc
+
+    if not offer_group_id:
+        return False
+    caller_uid = _request_caller_uid(request)
+    if not caller_uid:
+        return False
+    if selected_is_cc:
+        return False
+    if selected_gid and selected_gid != offer_group_id:
+        return False
+    return bool(group_auth.user_belongs_to_group(caller_uid, offer_group_id))
+
+
+def _is_rejected_callcenter_offer(offer_dict: dict) -> bool:
+    return (
+        _status_value(offer_dict.get("status")) == OfferStatus.rejected.value
+        and bool(offer_dict.get("call_center_that_posted_offer"))
+    )
+
+
+def redact_buyer_callcenter_fields(offer_dict: dict) -> dict:
+    """Strip internal call-center attribution fields from buyer-facing offer payloads."""
+    if isinstance(offer_dict, dict):
+        offer_dict.pop("call_center_that_posted_offer", None)
+        offer_dict.pop("call_center_user_that_posted_offer", None)
+    return offer_dict
+
+
+def _assert_seller_store_offer_action(request: Optional[Request], offer: Offer) -> None:
+    """Enforce that only the owning seller store (or super_admin) approves/discards/restores an offer."""
+    if request is None:
+        return
+    from app.dependencies import group_auth
+
+    if group_auth.is_super_admin_request(request):
+        return
+    caller_uid = group_auth.require_authenticated_uid(request)
+    offer_group_id = str(getattr(offer, "group_id", "") or "").strip()
+    selected_gid = _selected_group_id(request)
+    if selected_gid and selected_gid != offer_group_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Solo la tienda vendedora puede aprobar, descartar o restaurar esta oferta.",
+        )
+    if not offer_group_id or not group_auth.user_belongs_to_group(caller_uid, offer_group_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Solo la tienda vendedora puede aprobar, descartar o restaurar esta oferta.",
+        )
 
 
 def _extract_callcenter_id(payload: Offer) -> Optional[str]:
@@ -227,14 +343,48 @@ def find(filters: Offer):
             status_code=500, detail=f'Error while fetching offer Error: {e}')
 
 
-def find_by_request_id_and_group(request: Request, part_request_id: str, group_id: str):
+def find_by_request_id_and_group(
+    request: Request,
+    part_request_id: str,
+    group_id: str,
+    *,
+    enforce_auth: Optional[bool] = None,
+):
     try:
+        from app.dependencies import associate_auth, group_auth
+
+        should_enforce_auth = (
+            enforce_auth if enforce_auth is not None else isinstance(request, Request)
+        )
+
+        part_request_id = associate_auth.validate_object_id(part_request_id, "part_request_id")
+        if group_id is not None:
+            cleaned_gid = str(group_id).strip()
+            group_id = (
+                associate_auth.validate_object_id(cleaned_gid, "group_id")
+                if cleaned_gid
+                else None
+            )
 
         group_ids = []
 
-        user_info = request.state._state.get('user')
+        logged_in_user = _request_caller_uid(request)
+        selected_gid = _selected_group_id(request)
+        if selected_gid:
+            selected_gid = associate_auth.validate_object_id(selected_gid, "GroupSelected")
 
-        logged_in_user = user_info.get("uid")
+        is_super_admin = group_auth.is_super_admin_request(request)
+        if should_enforce_auth and not is_super_admin:
+            if not logged_in_user:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="User not authenticated",
+                )
+            if selected_gid and not group_auth.user_belongs_to_group(logged_in_user, selected_gid):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No perteneces al grupo seleccionado.",
+                )
 
         part_request_data = list(
             partRequestRepository.find_by_id(part_request_id))
@@ -245,9 +395,54 @@ def find_by_request_id_and_group(request: Request, part_request_id: str, group_i
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="Part Request not found")
 
+        caller_cc_id: Optional[str] = None
+        if selected_gid and (group_id is None or str(selected_gid) != str(group_id)):
+            sel_group_info = _safe_find_group(selected_gid)
+            if sel_group_info is not None:
+                sel_group = GroupSchema(**sel_group_info)
+                if _group_acts_as_callcenter(sel_group):
+                    caller_cc_id = str(selected_gid)
+                    if (
+                        group_id is not None
+                        and str(group_id) != caller_cc_id
+                        and str(group_id) != str(part_request.creatorGroup)
+                    ):
+                        if not is_super_admin:
+                            if not associate_auth.assert_callcenter_manages_store(
+                                caller_cc_id, str(group_id)
+                            ):
+                                raise HTTPException(
+                                    status_code=status.HTTP_403_FORBIDDEN,
+                                    detail="Tu call center no está vinculado con esta tienda.",
+                                )
+
+        if should_enforce_auth and not is_super_admin and caller_cc_id is None:
+            creator_gid = str(part_request.creatorGroup or "").strip()
+            comm_gid = str(part_request.commissioner_group or "").strip()
+
+            def _is_buyer_caller() -> bool:
+                return (
+                    (bool(creator_gid) and group_auth.user_belongs_to_group(logged_in_user, creator_gid))
+                    or (bool(comm_gid) and group_auth.user_belongs_to_group(logged_in_user, comm_gid))
+                    or (bool(part_request.creatorUser) and str(part_request.creatorUser) == str(logged_in_user))
+                )
+
+            if group_id is not None and str(group_id) != creator_gid:
+                if not group_auth.user_belongs_to_group(logged_in_user, str(group_id)) and not _is_buyer_caller():
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="No tienes acceso a las ofertas de esta tienda.",
+                    )
+            else:
+                if not _is_buyer_caller():
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="No tienes acceso a las ofertas de esta solicitud.",
+                    )
+
         followers = []
 
-        group: GroupSchema
+        group: Optional[GroupSchema] = None
 
         if group_id != None:
             group_info = groupRepository.find_by_id(group_id)
@@ -266,18 +461,30 @@ def find_by_request_id_and_group(request: Request, part_request_id: str, group_i
         if group_id == part_request.creatorGroup:
             group_ids = []
 
-        acts_as_callcenter = _group_acts_as_callcenter(group)
+        acts_as_callcenter = _group_acts_as_callcenter(group) if group is not None else False
+        if (
+            caller_cc_id is None
+            and group is not None
+            and acts_as_callcenter
+        ):
+            caller_cc_id = str(group.id)
 
-        found_offers_dicts = list(offerRepository.find_by_request_id_and_group(
-            part_request_id, group_ids, acts_as_callcenter))
+        if caller_cc_id:
+            found_offers_dicts = list(offerRepository.find_by_request_id_and_group(
+                part_request_id, group_ids, True, callcenter_id=caller_cc_id))
+        else:
+            found_offers_dicts = list(offerRepository.find_by_request_id_and_group(
+                part_request_id, group_ids, acts_as_callcenter))
 
         has_commissioner = bool(
             part_request.commissioner_group and str(part_request.commissioner_group).strip()
         )
+        is_buyer_view = not group_ids and not caller_cc_id
 
-        if not group_ids:
-            # The buyer can't pick an offer the store withdrew (No_Inventory) or an unsent draft (Pending_Changes);
-            # unapproved call-center Pending_Approval also stays hidden unless commissioner_group owns the flow.
+        if is_buyer_view:
+            # The buyer can't pick an offer the store withdrew (No_Inventory), an unsent draft (Pending_Changes),
+            # a seller-discarded call-center proposal (Rejected), or an unapproved call-center Pending_Approval
+            # (unless commissioner_group owns the flow).
             hidden_from_buyer = {OfferStatus.no_inventory.value, OfferStatus.pending_changes.value}
             if not has_commissioner:
                 hidden_from_buyer.add(OfferStatus.pending_approval.value)
@@ -285,6 +492,7 @@ def find_by_request_id_and_group(request: Request, part_request_id: str, group_i
                 o
                 for o in found_offers_dicts
                 if _status_value(o.get("status")) not in hidden_from_buyer
+                and not _is_rejected_callcenter_offer(o)
             ]
 
         if len(found_offers_dicts) == 0:
@@ -295,9 +503,11 @@ def find_by_request_id_and_group(request: Request, part_request_id: str, group_i
             {**Offer(**offer_data).toJson(), "before_change": bool(offer_data.get("before_change"))}
             for offer_data in found_offers_dicts]
 
-        if not group_ids and has_commissioner:
+        if is_buyer_view:
             for offer in found_offers:
-                _redact_buyer_commissioner_offer_dict(offer)
+                redact_buyer_callcenter_fields(offer)
+                if has_commissioner:
+                    _redact_buyer_commissioner_offer_dict(offer)
 
         follower_group_ids = {
             str(follower.get('_id')) for follower in followers if follower.get('_id')
@@ -329,7 +539,9 @@ def find_by_request_id_and_group(request: Request, part_request_id: str, group_i
 
         return found_offers
 
-    except HTTPException as e:
+    except HTTPException:
+        raise
+    except Exception as e:
         raise HTTPException(
             status_code=500, detail=f'Error while getting specific offer {e}')
 
@@ -556,7 +768,13 @@ def find_request_offers_by_groups(request_id: str):
 
     for seller in seller_dict:
         raw_offers = offers_by_group.get(str(seller["seller_id"]), [])
-        offers = [o for o in raw_offers if _status_value(o.get("status")) != OfferStatus.pending_changes.value]
+        offers = [
+            redact_buyer_callcenter_fields(dict(o))
+            for o in raw_offers
+            if _status_value(o.get("status")) != OfferStatus.pending_changes.value
+            and not _is_rejected_callcenter_offer(o)
+            and (has_commissioner or _status_value(o.get("status")) != OfferStatus.pending_approval.value)
+        ]
         is_ordered_seller = bool(active_order) and str(seller["seller_id"]) == ordered_group
 
         # Offers the store withdrew (No_Inventory, e.g. it canceled the order) don't count; on commissioner requests
@@ -660,7 +878,21 @@ def edit_offer(offer_uid: str, payload: Offer, request: Optional[Request] = None
                 if isinstance(existing_doc, dict)
                 else None
             )
-            if existing_cc and not _extract_callcenter_id(payload):
+            existing_cc_user = (
+                existing_doc.get("call_center_user_that_posted_offer")
+                if isinstance(existing_doc, dict)
+                else None
+            )
+            offer_group_id = str(
+                (existing_doc.get("group_id") if isinstance(existing_doc, dict) else None)
+                or getattr(payload, "group_id", "")
+                or ""
+            ).strip()
+            acting_as_owning_seller = bool(
+                existing_cc and _is_caller_acting_as_owning_seller_store(request, offer_group_id)
+            )
+
+            if existing_cc:
                 if isinstance(existing_cc, dict):
                     try:
                         payload.call_center_that_posted_offer = GroupSchema(**existing_cc)
@@ -668,17 +900,19 @@ def edit_offer(offer_uid: str, payload: Offer, request: Optional[Request] = None
                         payload.call_center_that_posted_offer = existing_cc
                 else:
                     payload.call_center_that_posted_offer = existing_cc
+            if existing_cc_user and not getattr(payload, "call_center_user_that_posted_offer", None):
+                payload.call_center_user_that_posted_offer = existing_cc_user
 
             cc_id = _extract_callcenter_id(payload)
             if not cc_id:
-                group_selected = request.headers.get("groupSelected") or request.headers.get("groupselected")
-                if group_selected and str(group_selected) != str(payload.group_id or ""):
-                    sel_group = groupRepository.find_by_id(str(group_selected))
-                    if isinstance(sel_group, dict) and sel_group.get("is_callcenter"):
+                group_selected = _selected_group_id(request)
+                if group_selected and str(group_selected) != str(payload.group_id or "").strip():
+                    sel_group = _safe_find_group(str(group_selected))
+                    if isinstance(sel_group, dict) and _group_doc_acts_as_callcenter(sel_group, str(group_selected)):
                         payload.call_center_that_posted_offer = GroupSchema(**sel_group)
                         cc_id = str(group_selected)
 
-            if cc_id:
+            if cc_id and not acting_as_owning_seller:
                 part_request_data = (
                     partRequestRepository.find_one_by_id(payload.request_id)
                     if getattr(payload, "request_id", None)
@@ -781,7 +1015,13 @@ def _selected_offer_response(offer: Offer, order_doc: dict) -> dict:
     return offer_json
 
 
-def change_offer_status(request_id: str, offer_id: str, status: str, user_token: str):
+def change_offer_status(
+    request_id: str,
+    offer_id: str,
+    status: str,
+    user_token: str,
+    request: Optional[Request] = None,
+):
     try:
         part_request: PartRequest = _get_part_request_data(request_id)
         if part_request is None:
@@ -794,13 +1034,48 @@ def change_offer_status(request_id: str, offer_id: str, status: str, user_token:
         if isinstance(offer_req_id, str) and offer_req_id and str(offer_req_id) != str(request_id):
             raise HTTPException(status_code=400, detail="La oferta no pertenece a esta solicitud.")
         previous_status = offer.status
-        offer_status = OfferStatus[status.lower()]
+        try:
+            offer_status = OfferStatus[status.lower()]
+        except (KeyError, AttributeError):
+            raise HTTPException(status_code=400, detail=f"Estado de oferta inválido: {status}")
         order_id: str = ""
         match offer_status:
             case offer_status.created:
+                if request is not None:
+                    _assert_seller_store_offer_action(request, offer)
+                if previous_status == OfferStatus.selected:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Esta oferta ya fue seleccionada.",
+                    )
+                if previous_status == OfferStatus.rejected:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="No se puede enviar una oferta descartada directamente. Restáurala primero.",
+                    )
                 offer.update_status(OfferStatus.created)
+            case offer_status.rejected:
+                _assert_seller_store_offer_action(request, offer)
+                if previous_status == OfferStatus.selected:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="No se puede descartar una oferta ya seleccionada.",
+                    )
+                offer.update_status(OfferStatus.rejected)
             case offer_status.pending_approval:
-                if offer.status == OfferStatus.workshop_approval_pending:
+                if previous_status == OfferStatus.rejected:
+                    _assert_seller_store_offer_action(request, offer)
+                    if not getattr(offer, "call_center_that_posted_offer", None):
+                        raise HTTPException(
+                            status_code=409,
+                            detail="Solo se pueden restaurar propuestas de call center.",
+                        )
+                    if part_request.status == PartRequestStatus.OFFER_SELECTED:
+                        raise HTTPException(
+                            status_code=409,
+                            detail="La solicitud ya tiene una oferta seleccionada.",
+                        )
+                elif offer.status == OfferStatus.workshop_approval_pending:
                     __create_workshop_approved_for_commissioner_notification(
                         part_request.commissioner_group,
                         part_request,
@@ -1043,11 +1318,13 @@ def _serialize_offer_doc(doc: dict, role: str) -> dict:
             "vehicleInformation": pr.get("vehicleInformation"),
             "createdAt": str(pr.get("createdAt", "")),
         }
-    if role == "buyer" and (
-        doc.get("_has_commissioner")
-        or bool(isinstance(pr, dict) and str(pr.get("commissioner_group") or "").strip())
-    ):
-        _redact_buyer_commissioner_offer_dict(serialized)
+    if role == "buyer":
+        redact_buyer_callcenter_fields(serialized)
+        if (
+            doc.get("_has_commissioner")
+            or bool(isinstance(pr, dict) and str(pr.get("commissioner_group") or "").strip())
+        ):
+            _redact_buyer_commissioner_offer_dict(serialized)
     if doc.get("group_info"):
         gi = doc["group_info"]
         serialized["group_info"] = {
@@ -1120,10 +1397,11 @@ def find_by_group(
             rid = str(doc.get("request_id") or "")
             has_comm = rid in comm_req_ids
             if (
-                not status
-                and not has_comm
+                not has_comm
                 and _status_value(doc.get("status")) == OfferStatus.pending_approval.value
             ):
+                continue
+            if _is_rejected_callcenter_offer(doc):
                 continue
             buyer_docs.append({**doc, "_role": "buyer", "_has_commissioner": has_comm})
 

@@ -739,6 +739,7 @@ class TestCallCenterFeedHardening:
                 "price": 1250.0,
                 "createdAt": datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc),
                 "updatedAt": datetime(2026, 12, 14, 10, 0, tzinfo=timezone.utc),
+                "call_center_that_posted_offer": {"_id": CC_1},
             },
             {
                 "_id": ObjectId(),
@@ -749,6 +750,7 @@ class TestCallCenterFeedHardening:
                 "price": 980.5,
                 "createdAt": datetime(2026, 12, 14, 11, 0, tzinfo=timezone.utc),
                 "updatedAt": datetime(2026, 12, 14, 12, 0, tzinfo=timezone.utc),
+                "call_center_that_posted_offer": {"_id": CC_1},
             },
         ]
 

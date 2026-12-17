@@ -33,8 +33,9 @@ def find_by_id(request: Request, part_request_id: str = Query(None, title="part_
                group_id: str = Query(None, title="group_id",
                                      description="The id of the group")):
     try:
-        response = offerService.find_by_request_id_and_group(request,
-            part_request_id, group_id)
+        response = offerService.find_by_request_id_and_group(
+            request, part_request_id, group_id, enforce_auth=True
+        )
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return error_json_response(e)
@@ -172,7 +173,12 @@ def change_offer_status(request: Request, payload=Body(...)):
             user_token = authorization.replace("Bearer ", "")
 
         response = offerService.change_offer_status(
-            request_id=payload["request_id"], offer_id=payload["offer_id"], status=payload["status"], user_token=user_token)
+            request_id=payload["request_id"],
+            offer_id=payload["offer_id"],
+            status=payload["status"],
+            user_token=user_token,
+            request=request,
+        )
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return error_json_response(e)

@@ -20,6 +20,18 @@ def insert(payload: RequestStatusByGroup) -> RequestStatusByGroup:
         raise PyMongoError(f"Error while inserting request status by group: {str(e)}")
 
 
+def find_by_id(id: str) -> RequestStatusByGroup | None:
+    try:
+        if not ObjectId.is_valid(str(id)):
+            return None
+        found_doc = db.find_one({"_id": ObjectId(str(id))})
+        if found_doc is not None:
+            return RequestStatusByGroup(**found_doc)
+        return None
+    except PyMongoError as e:
+        raise PyMongoError(f"Error while finding request status by id={id}: {str(e)}")
+
+
 def find_by_group_and_request_id(group_id: str, request_id: str) -> RequestStatusByGroup | None:
     try:
         found_doc = db.find_one({"group_id": group_id, "request_id": request_id})
