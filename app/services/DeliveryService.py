@@ -464,9 +464,9 @@ def confirm_pickup(
 ) -> dict:
     """
     The assigned rider (guest link or account) confirms physical collection:
-    WAITING_FOR_COLLECTION → DISPATCHED. With the store's code the pickup is verified; without it a
-    photo of the parcel is the escape hatch (recorded as rider_unverified and flagged to the store).
-    Orders assigned before codes existed keep the old rider-only tap.
+    WAITING_FOR_COLLECTION → DISPATCHED. Orders with a pickup code require the
+    store's 4-digit code; orders assigned before codes existed keep the old
+    rider-only tap.
     """
     from app.services import PickupCodeService, notification_fanout
 
@@ -491,20 +491,29 @@ def confirm_pickup(
     verified_via: Optional[str] = None
 
     if PickupCodeService.has_code(oid_str):
-        if code:
-            result = PickupCodeService.verify_code(oid_str, code)
-            if result.status == "wrong":
-                raise PickupCodeError(422, "wrong_pickup_code", "Código incorrecto", tries_left=result.tries_left)
-            if result.status == "locked":
-                raise PickupCodeError(423, "pickup_code_locked", "Demasiados intentos",
-                                      retry_at=result.retry_at.isoformat() if result.retry_at else None)
-            if result.status == "exhausted":
-                raise PickupCodeError(423, "pickup_code_exhausted", "El código ya no sirve; confirma con una foto")
-            verified_via = "code"
-        elif photos:
-            verified_via = "rider_unverified"
-        else:
-            raise HTTPException(status_code=400, detail="Escribe el código de la tienda o agrega una foto del paquete.")
+        if not code:
+            raise HTTPException(
+                status_code=400,
+                detail="Escribe el código de 4 dígitos de la tienda.",
+            )
+        result = PickupCodeService.verify_code(oid_str, code)
+        if result.status == "wrong":
+            raise PickupCodeError(422, "wrong_pickup_code", "Código incorrecto", tries_left=result.tries_left)
+        if result.status == "locked":
+            raise PickupCodeError(423, "pickup_code_locked", "Demasiados intentos",
+                                  retry_at=result.retry_at.isoformat() if result.retry_at else None)
+        if result.status == "exhausted":
+            raise PickupCodeError(
+                423,
+                "pickup_code_exhausted",
+                "Este código ya no sirve. Pide ayuda a la tienda o reporta un problema.",
+            )
+        if result.status != "ok":
+            raise HTTPException(
+                status_code=409,
+                detail="Esta orden ya no está esperando recogida.",
+            )
+        verified_via = "code"
 
     now = datetime.now(ZoneInfo('UTC'))
     order.change_status(OrderStatus.DISPATCHED.name)

@@ -1,5 +1,5 @@
-"""The rider (account or guest) confirms pickup by typing the store's code; without a code a photo
-is the escape hatch (flagged to the store). Orders created before codes existed keep the old tap."""
+"""The rider (account or guest) confirms pickup by typing the store's 4-digit code; orders with a
+pickup code reject photo-only confirmation. Orders created before codes existed keep the old tap."""
 from datetime import datetime
 from unittest.mock import patch
 
@@ -99,24 +99,41 @@ def test_locked_after_five_tries(env):
     assert "retry_at" in exc.value.extra
 
 
-def test_locked_still_allows_the_photo_escape_hatch(env):
+def test_locked_code_rejects_photo_without_code(env):
     code = _with_code(env)
     bad = "0001" if code != "0001" else "0002"
     for _ in range(5):
         with pytest.raises(svc.PickupCodeError):
             svc.confirm_pickup(str(OID), guest_token=TOKEN, code=bad)
-    result = svc.confirm_pickup(str(OID), guest_token=TOKEN, photo_urls=["pickup.jpg"])
-    assert result["status"] == "DISPATCHED"
+    with pytest.raises(HTTPException) as exc:
+        svc.confirm_pickup(str(OID), guest_token=TOKEN, photo_urls=["pickup.jpg"])
+    assert exc.value.status_code == 400
+    assert env.store["doc"]["status"] == "WAITING_FOR_COLLECTION"
+    env.fan["fanout_order_status_change"].assert_not_called()
+    env.fan["fanout_delivery_handed_off"].assert_not_called()
 
 
-def test_photo_without_code_flags_rider_unverified_and_alerts_the_store(env):
+def test_photo_without_code_is_rejected_with_400(env):
     _with_code(env)
-    svc.confirm_pickup(str(OID), guest_token=TOKEN, photo_urls=["pickup.jpg"], notes="Atendían a otro cliente")
-    assert env.saved["picked_up_via"] == "rider_unverified"
-    assert env.saved["pickup_pictures_seller"] == ["pickup.jpg"]
-    assert env.saved["pickup_notes_seller"] == "Atendían a otro cliente"
-    assert env.fan["fanout_delivery_handed_off"].call_args.kwargs["unverified"] is True
-    env.fan["fanout_order_status_change"].assert_called_once()
+    with pytest.raises(HTTPException) as exc:
+        svc.confirm_pickup(str(OID), guest_token=TOKEN, photo_urls=["pickup.jpg"], notes="Atendían a otro cliente")
+    assert exc.value.status_code == 400
+    assert exc.value.detail == "Escribe el código de 4 dígitos de la tienda."
+    assert env.store["doc"]["status"] == "WAITING_FOR_COLLECTION"
+    env.fan["fanout_order_status_change"].assert_not_called()
+    env.fan["fanout_delivery_handed_off"].assert_not_called()
+
+
+def test_exhausted_code_returns_423_without_photo_bypass(env):
+    _with_code(env)
+    exhausted = PickupCodeService.VerifyResult(status="exhausted")
+    with patch.object(PickupCodeService, "verify_code", return_value=exhausted):
+        with pytest.raises(svc.PickupCodeError) as exc:
+            svc.confirm_pickup(str(OID), guest_token=TOKEN, code="1234")
+    assert exc.value.status_code == 423
+    assert exc.value.code == "pickup_code_exhausted"
+    assert exc.value.detail == "Este código ya no sirve. Pide ayuda a la tienda o reporta un problema."
+    assert env.store["doc"]["status"] == "WAITING_FOR_COLLECTION"
 
 
 def test_no_code_and_no_photo_is_400(env):
@@ -205,12 +222,24 @@ def test_route_without_any_credentials_is_401(api):
 
 def test_route_old_client_field_names_still_work(api):
     client, env = api
+    code = _with_code(env)
+    res = client.post("/delivery/confirm-pickup", headers={"X-Guest-Token": TOKEN},
+                      json={"order_id": str(OID), "code": code, "delivery_pictures_seller": ["old.jpg"], "delivery_notes_seller": "nota"})
+    assert res.status_code == 200
+    assert env.saved["pickup_pictures_seller"] == ["old.jpg"]
+    assert env.saved["pickup_notes_seller"] == "nota"
+    assert env.saved["picked_up_via"] == "code"
+
+
+def test_route_photo_without_code_is_rejected_with_400(api):
+    client, env = api
     _with_code(env)
     res = client.post("/delivery/confirm-pickup", headers={"X-Guest-Token": TOKEN},
                       json={"order_id": str(OID), "delivery_pictures_seller": ["old.jpg"], "delivery_notes_seller": "nota"})
-    assert res.status_code == 200
-    assert env.saved["pickup_pictures_seller"] == ["old.jpg"]
-    assert env.saved["picked_up_via"] == "rider_unverified"
+    assert res.status_code == 400
+    assert env.store["doc"]["status"] == "WAITING_FOR_COLLECTION"
+    env.fan["fanout_order_status_change"].assert_not_called()
+    env.fan["fanout_delivery_handed_off"].assert_not_called()
 
 
 def test_route_account_rider_confirms_with_the_code(api):
@@ -231,6 +260,17 @@ def test_pickup_confirmation_after_a_cancel_is_a_409_and_keeps_the_code(env):
     assert err.value.status_code == 409
     assert err.value.detail == "Esta orden ya fue cancelada."
     assert env.repo.find(str(OID)) is not None
+    env.fan["fanout_order_status_change"].assert_not_called()
+
+
+def test_concurrent_code_deletion_between_has_code_and_verify_returns_409(env):
+    _with_code(env)
+    with patch.object(PickupCodeService, "verify_code", return_value=PickupCodeService.VerifyResult("none")):
+        with pytest.raises(HTTPException) as err:
+            svc.confirm_pickup(str(OID), guest_token=TOKEN, code="1234")
+    assert err.value.status_code == 409
+    assert err.value.detail == "Esta orden ya no está esperando recogida."
+    assert env.store["doc"]["status"] == "WAITING_FOR_COLLECTION"
     env.fan["fanout_order_status_change"].assert_not_called()
 
 
