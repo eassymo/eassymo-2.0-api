@@ -2940,3 +2940,108 @@ def test_resend_match_refuses_a_draft_already_shown_to_the_customer():
         assert service._find_resend_match_folio(
             from_number="+5217779313704", proposal=MagicMock(), group_id="g1", creator_uid="uid-1"
         ) is None
+
+
+@patch("app.services.WhatsappIntakeProcessorService.session_repo")
+@patch("app.services.WhatsappIntakeProcessorService.inbound_repo")
+@patch("app.services.WhatsappIntakeProcessorService.WhatsappService")
+@patch("app.services.WhatsappIntakeProcessorService.LlmExtractionService")
+@patch("app.services.WhatsappIntakeProcessorService.WhatsappSellerIdentityService")
+def test_store_selection_attaches_store_even_if_confirmation_send_fails(
+    mock_identity_cls, mock_llm_cls, mock_whatsapp_cls, mock_inbound_repo, mock_session_repo
+):
+    """A Meta send error on the confirmation must not strand the buffered burst."""
+    from app.services.WhatsappIntakeProcessorService import WhatsappIntakeProcessorService
+
+    buffered = _collecting_session(
+        messages=[{"message_sid": "SM0", "body": "Beetle 2014, sensor map"}],
+        group_id="",
+        group_name="",
+    )
+    attached = {**buffered, "group_id": "g1", "group_name": "Tienda A"}
+    mock_inbound_repo.find_by_message_sid.return_value = None
+    mock_session_repo.get_by_phone.return_value = buffered
+    mock_session_repo.ensure_collecting_session.return_value = attached
+    mock_session_repo.try_acquire_flush.return_value = None
+    mock_identity_cls.return_value.resolve.return_value = MagicMock(
+        status="resolved",
+        group_id="g1",
+        group_name="Tienda A",
+        creator_uid="uid-1",
+        just_selected=True,
+        message=None,
+    )
+    send = mock_whatsapp_cls.return_value.send_text_message
+    send.side_effect = [HTTPException(status_code=500, detail="reset"), {}, {}]
+
+    service = WhatsappIntakeProcessorService()
+    service.extract_enabled = True
+    service.process_inbound(
+        {
+            "mongo_id": "in-sel",
+            "message_sid": "SM-sel",
+            "from_number": "+5217779313704",
+            "body": "1",
+        }
+    )
+
+    mock_session_repo.ensure_collecting_session.assert_called_once_with(
+        "+5217779313704", group_id="g1", creator_uid="uid-1", group_name="Tienda A"
+    )
+    mock_session_repo.try_acquire_flush.assert_called_once()
+
+
+@patch("app.services.WhatsappIntakeProcessorService.session_repo")
+@patch("app.services.WhatsappIntakeProcessorService.inbound_repo")
+@patch("app.services.WhatsappIntakeProcessorService.WhatsappService")
+@patch("app.services.WhatsappIntakeProcessorService.LlmExtractionService")
+@patch("app.services.WhatsappIntakeProcessorService.WhatsappSellerIdentityService")
+def test_content_adopts_store_for_session_stranded_without_one(
+    mock_identity_cls, mock_llm_cls, mock_whatsapp_cls, mock_inbound_repo, mock_session_repo
+):
+    """A collecting session left with no store heals on the next resolved message."""
+    from app.services.WhatsappIntakeProcessorService import WhatsappIntakeProcessorService
+
+    stranded = _collecting_session(
+        messages=[{"message_sid": "SM0", "body": "Beetle 2014, sensor map"}],
+        group_id="",
+        group_name="",
+    )
+    stranded["started_at"] = datetime.now(timezone.utc) - timedelta(hours=1)
+    attached = {**stranded, "group_id": "g1", "group_name": "Tienda A"}
+    appended = {
+        **attached,
+        "messages": stranded["messages"]
+        + [{"message_sid": "SM1", "body": "Jetta 2012 filtro de aire"}],
+    }
+    mock_inbound_repo.find_by_message_sid.return_value = None
+    mock_session_repo.get_by_phone.return_value = stranded
+    mock_session_repo.ensure_collecting_session.return_value = attached
+    mock_session_repo.append_message.return_value = (appended, False, False)
+    mock_session_repo.try_acquire_flush.return_value = None
+    mock_identity_cls.return_value.resolve.return_value = MagicMock(
+        status="resolved",
+        group_id="g1",
+        group_name="Tienda A",
+        creator_uid="uid-1",
+        just_selected=False,
+        message=None,
+    )
+
+    service = WhatsappIntakeProcessorService()
+    service.extract_enabled = True
+    service.process_inbound(
+        {
+            "mongo_id": "in-2",
+            "message_sid": "SM1",
+            "from_number": "+5217779313704",
+            "body": "Jetta 2012 filtro de aire",
+        }
+    )
+
+    mock_session_repo.ensure_collecting_session.assert_called_once_with(
+        "+5217779313704", group_id="g1", creator_uid="uid-1", group_name="Tienda A"
+    )
+    mock_session_repo.try_acquire_flush.assert_called_once()
+    sent = [c.args[1] for c in mock_whatsapp_cls.return_value.send_text_message.call_args_list]
+    assert "Procesando tu solicitud…" in sent
