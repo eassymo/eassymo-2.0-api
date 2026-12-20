@@ -818,6 +818,13 @@ class WhatsappIntakeProcessorService:
                 },
             )
 
+    def _send_text_best_effort(self, from_number: str, body: str) -> None:
+        """Send a courtesy reply; a Meta error is logged, never fatal to intake."""
+        try:
+            self.whatsapp_service.send_text_message(from_number, body)
+        except HTTPException as exc:
+            logger.error("WhatsApp reply to %s failed: %s", from_number, exc.detail)
+
     def _send_bot_message(
         self,
         from_number: str,
@@ -3176,12 +3183,23 @@ class WhatsappIntakeProcessorService:
         group_name: str,
     ) -> Optional[Dict[str, Any]]:
         session = session_repo.get_by_phone(from_number)
+        stranded_without_store = bool(
+            group_id
+            and session
+            and session.get("status") == STATUS_COLLECTING
+            and not session.get("group_id")
+        )
         is_new_burst = (
             not session
             or session.get("status") != STATUS_COLLECTING
             or not session.get("messages")
+            or stranded_without_store
         )
-        if not session or session.get("status") != STATUS_COLLECTING:
+        if (
+            not session
+            or session.get("status") != STATUS_COLLECTING
+            or stranded_without_store
+        ):
             session = self._ensure_collect_session(
                 from_number,
                 group_id=group_id,
@@ -3292,7 +3310,16 @@ class WhatsappIntakeProcessorService:
                 and session.get("status") == STATUS_COLLECTING
                 and session.get("messages")
             )
-            self.whatsapp_service.send_text_message(
+            if has_buffered:
+                # Attach the store before any send: a failed send must not
+                # leave the burst stranded in a store-less session.
+                session = self._ensure_collect_session(
+                    from_number,
+                    group_id=identity.group_id,
+                    creator_uid=identity.creator_uid,
+                    group_name=store_name,
+                )
+            self._send_text_best_effort(
                 from_number,
                 _store_confirmation_message(store_name),
             )
@@ -3301,12 +3328,6 @@ class WhatsappIntakeProcessorService:
                     from_number,
                     _processing_ack_message(),
                     kind="bot_ack",
-                )
-                session = self._ensure_collect_session(
-                    from_number,
-                    group_id=identity.group_id,
-                    creator_uid=identity.creator_uid,
-                    group_name=store_name,
                 )
                 generation = int(session.get("generation") or 0)
                 self._attempt_flush(from_number, generation)
