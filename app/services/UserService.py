@@ -61,62 +61,70 @@ def find_user(uid: str):
         )
 
 
-def find_users(filters: Dict[str, Any]):
+def find_users(filters: Dict[str, Any], limit: int = 20, redact_phone: bool = False):
     try:
-        search_filters = {}
-        if (filters["search_argument"] != None):
-            search_filters = {
-                "$text": {
-                    "$search": filters["search_argument"],
-                    "$caseSensitive": False
-                }
+        search_argument = (filters.get("search_argument") or "").strip()
+        if not search_argument:
+            return []
+
+        search_filters = {
+            "$text": {
+                "$search": search_argument,
+                "$caseSensitive": False
             }
+        }
 
-            users_found = list(userRepository.find(search_filters))
+        users_found = list(userRepository.find(search_filters, limit=limit))[:limit]
 
-            if len(users_found) > 0:
-                formatted_users = []
-                for user_info in users_found:
-                    user = UserSchema(**user_info)
-                    formatted_users.append(user.toJson())
-                return formatted_users
+        if len(users_found) > 0:
+            formatted_users = []
+            for user_info in users_found:
+                formatted = UserSchema(**user_info).toJson()
+                if redact_phone:
+                    formatted.pop("phone", None)
+                    formatted.pop("phoneExtention", None)
+                    formatted.pop("location", None)
+                    formatted.pop("groups", None)
+                formatted_users.append(formatted)
+            return formatted_users
 
         return []
-    except (PyMongoError, HTTPException) as e:
+    except HTTPException:
+        raise
+    except PyMongoError as e:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                             detail=f'Error while fetching users {str(e)}')
 
 
-def update_user(uid: str, user: UserSchema):
+def update_user(uid: str, user: UserSchema, is_super_admin: bool = False):
     try:
-        found_user = list(userRepository.find_by_uid(uid))
-
-        if (user == None):
+        if user is None:
             return {"message": "No user was found with that uid"}
 
-        if (len(found_user) == 0):
+        found_user = list(userRepository.find_by_uid(uid))
+        if len(found_user) == 0:
             return {"message": "No users found"}
 
-        user_to_be_updated = found_user[0]
+        updates: Dict[str, Any] = {}
+        if user.name is not None:
+            updates["name"] = user.name
+        if user.email is not None and user.email != "":
+            updates["email"] = user.email
+        if user.phone is not None:
+            updates["phone"] = user.phone
+        if user.phoneExtention is not None:
+            updates["phoneExtention"] = user.phoneExtention
+        if user.location is not None:
+            updates["location"] = user.location
 
-        user_to_be_updated["name"] = user.name if user.name is not None else user_to_be_updated.get(
-            "name", None)
-        user_to_be_updated["email"] = user.email if user.email is not None and user.email != "" else user_to_be_updated.get(
-            "email", None)
-        user_to_be_updated["phone"] = user.phone if user.phone is not None else user_to_be_updated.get(
-            "phone", None)
-        user_to_be_updated["phoneExtention"] = user.phoneExtention if user.phoneExtention is not None else user_to_be_updated.get(
-            "phoneExtention", None)
-        user_to_be_updated["location"] = user.location if user.location is not None else user_to_be_updated.get(
-            "location", None)
+        if is_super_admin and user.roles is not None:
+            updates["roles"] = [role.value for role in user.roles]
 
-        if user.roles is not None:
-            user_to_be_updated["roles"] = [role.value for role in user.roles]
-        else:
-            user_to_be_updated["roles"] = user_to_be_updated.get("roles", None)
+        if updates:
+            userRepository.update_user(uid, updates)
 
-        userRepository.update_user(uid, user_to_be_updated)
-        return {"message": "ok", "body": user_to_be_updated}
+        refreshed = list(userRepository.find_by_uid(uid))
+        return {"message": "ok", "body": refreshed[0] if refreshed else found_user[0]}
     except PyMongoError as error:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

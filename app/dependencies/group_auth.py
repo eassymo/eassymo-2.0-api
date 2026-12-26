@@ -257,3 +257,72 @@ def require_group_membership_from_header(request: Request) -> str:
 
 def require_authenticated_uid(request: Request) -> str:
     return _caller_uid(request)
+
+
+def optional_verified_claims(request: Request) -> Optional[dict]:
+    """Return verified Firebase claims from `request.state.user` or by verifying
+    `Authorization: Bearer <token>` directly on routes that bypass `auth_middleware`.
+    Returns `None` when no `Authorization` header is sent; raises `401` when a
+    header is sent with invalid format or an invalid/expired Firebase token.
+    """
+    state = getattr(request, "state", None)
+    user = getattr(state, "user", None) if state is not None else None
+    if isinstance(user, dict) and user.get("uid"):
+        return user
+
+    headers = getattr(request, "headers", None)
+    authorization = headers.get("Authorization") if headers is not None else None
+    if not authorization:
+        return None
+    if not authorization.startswith("Bearer "):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authorization header missing or invalid",
+        )
+    token = authorization[len("Bearer "):].strip()
+    if not token:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authorization header missing or invalid",
+        )
+    try:
+        from app.utils import firebase_admin
+
+        decoded = firebase_admin.verify_firebase_token(token)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Firebase token",
+        ) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.error("Direct Bearer token verification failed: %s", exc)
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication failed",
+        ) from exc
+
+    if not isinstance(decoded, dict) or not decoded.get("uid"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Firebase token",
+        )
+    if state is not None:
+        state.user = decoded
+    return decoded
+
+
+def optional_verified_uid(request: Request) -> Optional[str]:
+    claims = optional_verified_claims(request)
+    return str(claims["uid"]) if claims and claims.get("uid") else None
+
+
+def require_verified_bearer_uid(request: Request) -> str:
+    uid = optional_verified_uid(request)
+    if not uid:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not authenticated",
+        )
+    return uid

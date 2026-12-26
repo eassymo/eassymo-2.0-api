@@ -1172,16 +1172,67 @@ def store_switch_target(folio_id: str, caller_uid: str) -> Optional[dict]:
     return {"_id": group_id, "name": group.get("name"), "type": group.get("type")}
 
 
-def get_redirect_info(folio_id: str) -> dict:
-    """Public: minimal routing fields for a folio (no pieces/pricing/customer)."""
-    doc = folioRepository.find_by_id(folio_id)
-    if not doc:
-        raise HTTPException(status_code=404, detail="Folio not found")
+def _canonical_phone_for_match(phone: Optional[str]) -> str:
+    """Canonical E.164 phone for strict equality checks (handles MX +521 legacy prefix)."""
+    if not isinstance(phone, str):
+        return ""
+    raw = phone.strip()
+    if not raw:
+        return ""
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if not digits:
+        return ""
+    if len(digits) == 13 and digits.startswith("521"):
+        return f"+52{digits[3:]}"
+    return _normalize_phone_e164(raw)
 
-    share_token = doc.get("share_token")
-    if not share_token:
-        share_token = uuid4().hex
-        folioRepository.edit(folio_id, {"share_token": share_token, "updated_at": _now()})
+
+def _caller_belongs_to_group(uid: str, group_id: Optional[str]) -> bool:
+    from app.dependencies.group_auth import user_belongs_to_group
+
+    gid = str(group_id or "").strip()
+    if not uid or not gid or not ObjectId.is_valid(gid):
+        return False
+    try:
+        return bool(user_belongs_to_group(uid, gid))
+    except (InvalidId, ValueError, TypeError):
+        return False
+
+
+def _is_entitled_for_redirect_share_token(doc: dict, claims: Optional[dict]) -> bool:
+    if not isinstance(claims, dict):
+        return False
+    if claims.get("super_admin") is True:
+        return True
+    uid = str(claims.get("uid") or "").strip()
+    if not uid:
+        return False
+
+    if _caller_belongs_to_group(uid, doc.get("origin_group_id")):
+        return True
+
+    customer = doc.get("customer") or {}
+    if isinstance(customer, dict):
+        customer_uid = str(customer.get("user_uid") or "").strip()
+        if customer.get("type") != "guest" and customer_uid and customer_uid == uid:
+            return True
+        if _caller_belongs_to_group(uid, customer.get("group_id")):
+            return True
+        caller_phone = _canonical_phone_for_match(claims.get("phone_number"))
+        customer_phone = _canonical_phone_for_match(customer.get("phone"))
+        if caller_phone and customer_phone and caller_phone == customer_phone:
+            return True
+
+    return False
+
+
+def _redirect_info_payload(folio_id: str, doc: dict, *, include_share_token: bool) -> dict:
+    share_token: Optional[str] = None
+    if include_share_token:
+        share_token = doc.get("share_token")
+        if not share_token:
+            share_token = uuid4().hex
+            folioRepository.edit(folio_id, {"share_token": share_token, "updated_at": _now()})
 
     status = doc.get("status")
     if hasattr(status, "value"):
@@ -1193,6 +1244,67 @@ def get_redirect_info(folio_id: str) -> dict:
         "status": status,
         "folio_code": doc.get("folio_code"),
     }
+
+
+def get_redirect_info(folio_id: str, *, include_share_token: bool = True) -> dict:
+    """Minimal routing fields for a folio (no pieces/pricing/customer)."""
+    doc = folioRepository.find_by_id(folio_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Folio not found")
+    return _redirect_info_payload(folio_id, doc, include_share_token=include_share_token)
+
+
+def get_redirect_info_for_claims(folio_id: str, claims: Optional[dict]) -> dict:
+    """Public redirect-info: return/mint share_token ONLY when verified claims prove entitlement."""
+    if not folio_id or not ObjectId.is_valid(str(folio_id)):
+        raise HTTPException(status_code=400, detail="folio_id inválido.")
+    doc = folioRepository.find_by_id(folio_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Folio not found")
+    entitled = _is_entitled_for_redirect_share_token(doc, claims)
+    return _redirect_info_payload(folio_id, doc, include_share_token=entitled)
+
+
+def assert_folio_claimable_by_caller(
+    folio_id: str,
+    caller_uid: str,
+    *,
+    claims: Optional[dict] = None,
+    group_id: Optional[str] = None,
+) -> dict:
+    """Validate folio_id, caller entitlement (403), and non-guest ownership conflict (409)."""
+    if not folio_id or not ObjectId.is_valid(str(folio_id)):
+        raise HTTPException(status_code=400, detail="folio_id inválido.")
+    doc = folioRepository.find_by_id(folio_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Folio not found")
+
+    effective_claims = claims if isinstance(claims, dict) else {"uid": str(caller_uid)}
+    if not _is_entitled_for_redirect_share_token(doc, effective_claims):
+        raise HTTPException(status_code=403, detail="No tienes acceso a este folio.")
+
+    is_super_admin = effective_claims.get("super_admin") is True
+    in_origin_group = _caller_belongs_to_group(caller_uid, doc.get("origin_group_id"))
+    if not (is_super_admin or in_origin_group):
+        customer = doc.get("customer") or {}
+        is_guest_customer = isinstance(customer, dict) and customer.get("type") == "guest"
+        existing_uid = (
+            "" if is_guest_customer else str((customer.get("user_uid") if isinstance(customer, dict) else "") or "").strip()
+        )
+        existing_group_id = str((customer.get("group_id") if isinstance(customer, dict) else "") or "").strip()
+        has_part_requests = bool(doc.get("part_request_ids"))
+        if existing_uid or existing_group_id or has_part_requests:
+            is_owner_uid = bool(existing_uid and existing_uid == str(caller_uid))
+            in_customer_group = bool(
+                existing_group_id
+                and (
+                    (group_id and str(existing_group_id) == str(group_id))
+                    or _caller_belongs_to_group(caller_uid, existing_group_id)
+                )
+            )
+            if not (is_owner_uid or in_customer_group):
+                raise HTTPException(status_code=409, detail="Este folio ya fue reclamado.")
+    return doc
 
 
 def claim_owner(
@@ -2027,13 +2139,14 @@ def finish_claim(
     if not doc:
         raise HTTPException(status_code=404, detail="Folio not found")
 
+    _require_not_claimed_by_other(doc, uid, group_id, allow_guest_reassign=True)
+
     from app.repositories import UserRepository as userRepository
     user_doc = userRepository.find_one({"uid": uid}) or {}
     name = user_doc.get("name")
     phone = user_doc.get("phone")
 
     if account_kind == "buyer":
-        _require_not_claimed_by_other(doc, uid, group_id, allow_guest_reassign=True)
         return _link_folio_to_customer(folio_id, doc, uid, name, phone, group_id)
 
     notifications = _migrate_guest_notifications(folio_id, uid, group_id)
@@ -2574,15 +2687,24 @@ def _require_not_claimed_by_other(
     if not _is_claimed(doc):
         return
     customer = doc.get("customer") or {}
-    if allow_guest_reassign and customer.get("type") == "guest":
+    is_guest = isinstance(customer, dict) and customer.get("type") == "guest"
+    if (
+        allow_guest_reassign
+        and is_guest
+        and not customer.get("group_id")
+        and not doc.get("part_request_ids")
+    ):
         return
-    existing_uid = customer.get("user_uid")
-    existing_group_id = customer.get("group_id")
+    existing_uid = None if is_guest else (customer.get("user_uid") if isinstance(customer, dict) else None)
+    existing_group_id = customer.get("group_id") if isinstance(customer, dict) else None
     if existing_uid and str(existing_uid) == str(uid):
         return
-    if group_id and existing_group_id and str(existing_group_id) == str(group_id):
+    if existing_group_id and (
+        (group_id and str(existing_group_id) == str(group_id))
+        or _caller_belongs_to_group(str(uid), str(existing_group_id))
+    ):
         return
-    raise HTTPException(status_code=409, detail="El folio ya tiene dueño")
+    raise HTTPException(status_code=409, detail="Este folio ya fue reclamado.")
 
 
 def _is_assigned_to_buyer(doc: dict) -> bool:

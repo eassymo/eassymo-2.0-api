@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Body, Depends, status, Request, Header, UploadFile, Form, Query
+from bson import ObjectId
+from fastapi import APIRouter, Body, Depends, HTTPException, status, Request, Header, UploadFile, Form, Query
 from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
 from sqlalchemy.orm import Session
@@ -14,8 +15,10 @@ from app.services.VehiculoPartesService import search_partes_paginator
 from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_response
 from app.dependencies.group_auth import (
     assert_group_membership,
+    optional_verified_claims,
     require_authenticated_uid,
     require_group_membership_from_header,
+    require_verified_bearer_uid,
 )
 from app.utils.firebase_admin import verify_firebase_token
 import logging
@@ -27,6 +30,46 @@ logger = logging.getLogger(__name__)
 
 def _err_status(e: Exception) -> int:
     return e.status_code if hasattr(e, "status_code") else status.HTTP_500_INTERNAL_SERVER_ERROR
+
+
+def _require_valid_folio_id(folio_id: str) -> None:
+    if not folio_id or not ObjectId.is_valid(str(folio_id)):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="folio_id inválido.")
+
+
+def _verify_claim_caller_claims(request: Request, data: dict) -> tuple[str, dict]:
+    claims = optional_verified_claims(request)
+    if not isinstance(claims, dict) or not claims.get("uid"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not authenticated",
+        )
+    caller_uid = str(claims["uid"])
+    claimed_uid = data.get("uid")
+    if claimed_uid is not None:
+        claimed_uid_str = str(claimed_uid).strip()
+        if claimed_uid_str and claimed_uid_str != caller_uid:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Token uid must match claimed uid",
+            )
+    return caller_uid, claims
+
+
+def _verify_claim_caller_uid(request: Request, data: dict) -> str:
+    caller_uid, _ = _verify_claim_caller_claims(request, data)
+    return caller_uid
+
+
+def _verify_finish_claim_group(caller_uid: str, data: dict) -> str:
+    group_id = str(data.get("group_id") or "").strip()
+    if not group_id or not ObjectId.is_valid(group_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="group_id inválido.",
+        )
+    assert_group_membership(caller_uid, group_id)
+    return group_id
 
 
 def _signed_in_uid(request: Request) -> Optional[str]:
@@ -120,9 +163,11 @@ def list_my_folios(request: Request):
     "/public/redirect-info/{folio_id}",
     description="Public: minimal routing fields for a folio (share link resolution)",
 )
-def redirect_info(folio_id: str):
+def redirect_info(folio_id: str, request: Request):
     try:
-        response = folioService.get_redirect_info(folio_id)
+        _require_valid_folio_id(folio_id)
+        claims = optional_verified_claims(request)
+        response = folioService.get_redirect_info_for_claims(folio_id, claims)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
@@ -365,13 +410,11 @@ def public_claim_guest(share_token: str, request: Request, data: dict = Body(...
 @mostradorRouter.post("/public/{share_token}/claim-account", description="Guest: provision an Eassymo account via share token")
 def public_claim_account(share_token: str, request: Request, data: dict = Body(...)):
     try:
+        caller_uid = _verify_claim_caller_uid(request, data)
         folio_id = folioService.folio_id_for_customer_change(share_token)
-        uid = data.get("uid")
-        if not uid and hasattr(request.state, "user"):
-            uid = (request.state.user or {}).get("uid")
         response = folioService.claim_account(
             folio_id,
-            uid=uid,
+            uid=caller_uid,
             name=data.get("name"),
             phone=data.get("phone"),
             group_name=data.get("group_name"),
@@ -387,13 +430,11 @@ def public_claim_account(share_token: str, request: Request, data: dict = Body(.
 @mostradorRouter.post("/public/{share_token}/create-taller-account", description="Guest: create seller shop account without folio reassignment")
 def public_create_taller_account(share_token: str, request: Request, data: dict = Body(...)):
     try:
+        caller_uid = _verify_claim_caller_uid(request, data)
         folio_id = folioService.folio_id_for_customer_change(share_token)
-        uid = data.get("uid")
-        if not uid and hasattr(request.state, "user"):
-            uid = (request.state.user or {}).get("uid")
         response = folioService.create_taller_account(
             folio_id,
-            uid=uid,
+            uid=caller_uid,
             name=data.get("name"),
             phone=data.get("phone"),
             group_name=data.get("group_name"),
@@ -409,14 +450,13 @@ def public_create_taller_account(share_token: str, request: Request, data: dict 
 @mostradorRouter.post("/public/{share_token}/finish-claim", description="Guest: finish folio claim after shop-creator-v3 group creation")
 def public_finish_claim(share_token: str, request: Request, data: dict = Body(...)):
     try:
+        caller_uid = _verify_claim_caller_uid(request, data)
+        group_id = _verify_finish_claim_group(caller_uid, data)
         folio_id = folioService.folio_id_for_customer_change(share_token)
-        uid = data.get("uid")
-        if not uid and hasattr(request.state, "user"):
-            uid = (request.state.user or {}).get("uid")
         response = folioService.finish_claim(
             folio_id,
-            uid=uid,
-            group_id=data.get("group_id"),
+            uid=caller_uid,
+            group_id=group_id,
             account_kind=data.get("account_kind", "buyer"),
         )
         return JSONResponse(
@@ -861,12 +901,11 @@ def confirm_pickup(order_id: str, data: dict = Body(...)):
 @mostradorRouter.post("/{folio_id}/claim-account", description="Provision an Eassymo taller account for the customer")
 def claim_account(folio_id: str, request: Request, data: dict = Body(...)):
     try:
-        uid = data.get("uid")
-        if not uid and hasattr(request.state, "user"):
-            uid = (request.state.user or {}).get("uid")
+        caller_uid, claims = _verify_claim_caller_claims(request, data)
+        folioService.assert_folio_claimable_by_caller(folio_id, caller_uid, claims=claims)
         response = folioService.claim_account(
             folio_id,
-            uid=uid,
+            uid=caller_uid,
             name=data.get("name"),
             phone=data.get("phone"),
             group_name=data.get("group_name"),
@@ -879,12 +918,11 @@ def claim_account(folio_id: str, request: Request, data: dict = Body(...)):
 @mostradorRouter.post("/{folio_id}/create-taller-account", description="Create seller shop account without folio reassignment")
 def create_taller_account(folio_id: str, request: Request, data: dict = Body(...)):
     try:
-        uid = data.get("uid")
-        if not uid and hasattr(request.state, "user"):
-            uid = (request.state.user or {}).get("uid")
+        caller_uid, claims = _verify_claim_caller_claims(request, data)
+        folioService.assert_folio_claimable_by_caller(folio_id, caller_uid, claims=claims)
         response = folioService.create_taller_account(
             folio_id,
-            uid=uid,
+            uid=caller_uid,
             name=data.get("name"),
             phone=data.get("phone"),
             group_name=data.get("group_name"),
@@ -897,13 +935,19 @@ def create_taller_account(folio_id: str, request: Request, data: dict = Body(...
 @mostradorRouter.post("/{folio_id}/finish-claim", description="Finish folio claim after shop-creator-v3 group creation")
 def finish_claim(folio_id: str, request: Request, data: dict = Body(...)):
     try:
-        uid = data.get("uid")
-        if not uid and hasattr(request.state, "user"):
-            uid = (request.state.user or {}).get("uid")
+        caller_uid, claims = _verify_claim_caller_claims(request, data)
+        _require_valid_folio_id(folio_id)
+        group_id = _verify_finish_claim_group(caller_uid, data)
+        folioService.assert_folio_claimable_by_caller(
+            folio_id,
+            caller_uid,
+            claims=claims,
+            group_id=group_id,
+        )
         response = folioService.finish_claim(
             folio_id,
-            uid=uid,
-            group_id=data.get("group_id"),
+            uid=caller_uid,
+            group_id=group_id,
             account_kind=data.get("account_kind", "buyer"),
         )
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))

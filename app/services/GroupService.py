@@ -1,3 +1,4 @@
+from app.dependencies.group_auth import require_authenticated_uid
 from app.repositories import GroupRepository as groupRepository
 from app.repositories import CensusRepository as censusRepository
 from app.repositories import UserRepository as userRepository
@@ -280,7 +281,8 @@ def find_users_by_groups_ids(groups_ids: List[str]):
         user_string_ids = set()
         for group_id in groups_ids:
             users_from_group = groupRepository.find_users_by_group_id(group_id)
-            user_string_ids.update(users_from_group["users"])
+            if users_from_group and users_from_group.get("users"):
+                user_string_ids.update(users_from_group["users"])
 
         return list(user_string_ids)
     except PyMongoError as err:
@@ -339,45 +341,6 @@ def edit_group_by_id(user_uid: str, id: str, payload: EditGroupDto):
             status_code=500, detail=f'Error while editing group {err}')
 
 
-def add_employee_to_group(group_id: str, employee_uid: str) -> str | None:
-    try:
-        group_ifo = groupRepository.find_by_id(group_id)
-        employee_info = list(userRepository.find_by_uid(employee_uid))
-
-        employee_groups = []
-
-        if len(employee_info) > 0:
-            employee_data = employee_info[0]
-            employee_groups = [str(group["_id"])
-                               for group in employee_data["groups"]]
-            employee_data["groups"] = employee_groups
-            employee_info[0] = employee_data
-
-        if group_ifo != None and len(employee_info) > 0:
-            employee = UserSchema(**employee_info[0])
-            group = GroupSchema(**group_ifo)
-            group.add_user_to_group(employee.uid)
-            employee.add_group_to_user(group_id)
-
-            employee_data = employee.toJson()
-            employee_data.pop("_id")
-
-            group_data = group.toJson()
-            group_data.pop("_id")
-            print(group_data)
-            modified_users = userRepository.update_user(
-                employee.uid, employee_data).modified_count
-            modified_groups = groupRepository.edit_group(group.id, group_data)
-
-            return {
-                "user": employee_data if modified_users > 0 else None,
-                "group": group if modified_groups != None else None
-            }
-    except PyMongoError as err:
-        raise HTTPException(
-            status_code=500, detail=f'Error while adding employee to group {err}')
-
-
 def find_users_by_group_id(group_id: str) -> List[Dict[str, Any]]:
     """
     Retrieves all users that belong to a specific group.
@@ -430,46 +393,82 @@ def find_users_by_group_id(group_id: str) -> List[Dict[str, Any]]:
 
 def transfer_ownership(request: Request, group_id: str, new_owner: str):
     try:
-        user = request.state._state.get('user')
+        caller_uid = require_authenticated_uid(request)
+        if not group_id or not ObjectId.is_valid(group_id):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid group_id",
+            )
+        if not new_owner or not str(new_owner).strip():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="new_owner is required",
+            )
 
         group_info = groupRepository.find_by_id(group_id)
-        if group_info != None:
-            group = GroupSchema(**group_info)
-            user = _find_user(new_owner)
+        if group_info is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Group with ID {group_id} not found",
+            )
 
-            user.add_group_to_user(group.id)
+        group = GroupSchema(**group_info)
+        if str(group.owner or "") != str(caller_uid):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the owner can change the ownership of the group",
+            )
 
-            if group.owner == user["uid"]:
-                group.owner = new_owner
-                group.add_user_to_group(new_owner)
+        target_doc = _find_user_doc(str(new_owner).strip())
+        if target_doc is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Target user not found",
+            )
+        target_uid = str(target_doc.get("uid") or "").strip()
+        if not target_uid:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Target user has no uid",
+            )
 
-                group_payload = group.toJson()
+        group.owner = target_uid
+        group.users = list(group.users or [])
+        group.add_user_to_group(target_uid)
 
-                group_payload.pop("_id")
-                edited_group = groupRepository.edit_group(
-                    group.id, group_payload)
+        group_payload = group.toJson()
+        group_payload.pop("_id", None)
+        edited_group = groupRepository.edit_group(group.id, group_payload)
+        if edited_group is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Group not found",
+            )
+        userRepository.add_user_group(target_uid, str(group.id))
 
-                return GroupSchema(**edited_group).toJson()
-            else:
-                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
-                                    detail="Only the owner can change the ownership of the group")
-        print(user)
-
-    except (HTTPException, PyMongoError) as e:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
-                            detail=f'Error while transfering ownership of group {e}')
-
-
-def _find_user(uid: str) -> UserSchema | None:
-    try:
-        user_info = userRepository.find_one({"uid": uid})
-        if user_info != None:
-            user = UserSchema(**user_info)
-            return user
-        return None
-    except (HTTPException, PyMongoError) as e:
+        return GroupSchema(**edited_group).toJson()
+    except HTTPException:
+        raise
+    except PyMongoError as e:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail='Error while getting user ')
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Error while transfering ownership of group {e}",
+        )
+
+
+def _find_user_doc(identifier: str) -> Optional[Dict[str, Any]]:
+    try:
+        user_info = userRepository.find_one({"uid": identifier})
+        if user_info is None and ObjectId.is_valid(identifier):
+            user_info = userRepository.find_one({"_id": ObjectId(identifier)})
+        return user_info
+    except HTTPException:
+        raise
+    except PyMongoError:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Error while getting user",
+        )
 
 
 def find_bulk(group_ids: List[str]) -> List[Dict[str, Any]]:

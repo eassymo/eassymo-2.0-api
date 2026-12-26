@@ -6,8 +6,13 @@ from app.utils import TypeUtilities as typeUtilities
 from app.services import UserService as userService
 from app.services.WhatsappIntakeVerificationService import WhatsappIntakeVerificationService
 from typing import Optional
-from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_response
-from app.dependencies.group_auth import require_authenticated_uid, require_group_membership_from_header
+from app.utils.ResponseUtils import error_json_response, get_successful_response, get_unsuccessful_response
+from app.dependencies.group_auth import (
+    is_super_admin_request,
+    require_authenticated_uid,
+    require_group_membership_from_header,
+)
+from app.repositories import GroupRepository as groupRepository
 from fastapi.encoders import jsonable_encoder
 
 
@@ -62,27 +67,74 @@ def create(request: Request, user: UserSchema = Body(...)):
     response = typeUtilities.parse_json(userService.create_user(user))
     return JSONResponse(status_code=status.HTTP_201_CREATED, content=response)
 
+MIN_USER_SEARCH_LENGTH = 3
+MAX_USER_SEARCH_RESULTS = 20
+
+
+def _caller_owns_any_group(caller_uid: str) -> bool:
+    result = groupRepository.find({"owner": caller_uid}, {"_id": 1})
+    if hasattr(result, "limit"):
+        result = result.limit(1)
+    return len(list(result)) > 0
+
+
 @userRouter.get("", response_description="users found", tags=["Users"])
 @userRouter.get("/", include_in_schema=False)
-def find(search_argument: Optional[str] = Query(None, title="search_argument")):
+def list_users(request: Request, search_argument: Optional[str] = Query(None, title="search_argument")):
     try:
+        caller_uid = require_authenticated_uid(request)
+        super_admin = is_super_admin_request(request)
+        trimmed_search = (search_argument or "").strip()
+
+        if not super_admin:
+            if not _caller_owns_any_group(caller_uid):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Only group owners can search users",
+                )
+            if len(trimmed_search) < MIN_USER_SEARCH_LENGTH:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"search_argument must be at least {MIN_USER_SEARCH_LENGTH} characters",
+                )
+
         filters = {}
-        if search_argument != None:
-            filters["search_argument"] = search_argument
-        response = userService.find_users(filters)
+        if trimmed_search:
+            filters["search_argument"] = trimmed_search
+        response = userService.find_users(
+            filters,
+            limit=MAX_USER_SEARCH_RESULTS,
+            redact_phone=not super_admin,
+        )
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
-    except (HTTPException) as e:
-        return JSONResponse(status_code=e.status_code if hasattr(e, 'status_code') else status.HTTP_500_INTERNAL_SERVER_ERROR, content=get_unsuccessful_response(e))
+    except HTTPException as e:
+        return error_json_response(e)
 
 
 @userRouter.get("/{uid}", response_description="User information endpoint", response_model=UserSchema, tags=["Users"])
-def find(uid: str):
+def get_user(request: Request, uid: str):
+    caller_uid = require_authenticated_uid(request)
+    if str(caller_uid) != str(uid) and not is_super_admin_request(request):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot access another user's profile",
+        )
     response = typeUtilities.parse_json(userService.find_user(uid))
     return JSONResponse(status_code=status.HTTP_200_OK, content=response)
 
+
 @userRouter.put("/{uid}", response_description="Edit user", response_model=UserSchema, tags=["Users", "Edit"])
-def update(uid: str, user:UserSchema = Body()):
-    response = typeUtilities.parse_json(userService.update_user(uid, user))
+def update(request: Request, uid: str, user: UserSchema = Body()):
+    caller_uid = require_authenticated_uid(request)
+    super_admin = is_super_admin_request(request)
+    if str(caller_uid) != str(uid) and not super_admin:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cannot update another user's profile",
+        )
+    response = typeUtilities.parse_json(
+        userService.update_user(uid, user, is_super_admin=super_admin)
+    )
     return JSONResponse(status_code=status.HTTP_200_OK, content=response)
 
 
