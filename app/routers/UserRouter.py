@@ -1,5 +1,6 @@
 from fastapi.responses import JSONResponse
-from fastapi import APIRouter, Body, Request, status, Query, HTTPException
+from fastapi import APIRouter, Body, Depends, Request, status, Query, HTTPException
+from app.middleware.rate_limit import rate_limit_dependency
 from pydantic import BaseModel
 from app.schemas.Users import UserSchema
 from app.utils import TypeUtilities as typeUtilities
@@ -35,7 +36,11 @@ def whatsapp_intake_status(request: Request):
     return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(result))
 
 
-@userRouter.post("/me/whatsapp-intake/start", tags=["Users"])
+@userRouter.post(
+    "/me/whatsapp-intake/start",
+    tags=["Users"],
+    dependencies=[Depends(rate_limit_dependency("whatsapp_intake_start", limit=10, window_seconds=60, scope="uid"))],
+)
 def whatsapp_intake_start(request: Request, payload: WhatsappIntakeStartRequest = Body(...)):
     uid = require_authenticated_uid(request)
     group_id = require_group_membership_from_header(request)
@@ -78,8 +83,17 @@ def _caller_owns_any_group(caller_uid: str) -> bool:
     return len(list(result)) > 0
 
 
-@userRouter.get("", response_description="users found", tags=["Users"])
-@userRouter.get("/", include_in_schema=False)
+@userRouter.get(
+    "",
+    response_description="users found",
+    tags=["Users"],
+    dependencies=[Depends(rate_limit_dependency("users_list", limit=30, window_seconds=60, scope="uid"))],
+)
+@userRouter.get(
+    "/",
+    include_in_schema=False,
+    dependencies=[Depends(rate_limit_dependency("users_list", limit=30, window_seconds=60, scope="uid"))],
+)
 def list_users(request: Request, search_argument: Optional[str] = Query(None, title="search_argument")):
     try:
         caller_uid = require_authenticated_uid(request)

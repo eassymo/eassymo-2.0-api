@@ -22,6 +22,11 @@ from app.dependencies.group_auth import (
     require_group_membership_from_header,
     validate_oid,
 )
+from app.middleware.rate_limit import (
+    assert_max_upload_files,
+    rate_limit_dependency,
+    verify_turnstile_if_enabled,
+)
 from app.utils.firebase_admin import verify_firebase_token
 import logging
 from typing import Annotated, List, Optional
@@ -136,7 +141,11 @@ def list_orphan_folios(request: Request, groupselected: str = Header(None)):
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
-@mostradorRouter.get("/by-folio/{folio_code}", description="Import resolver: load a folio/cart/request by code")
+@mostradorRouter.get(
+    "/by-folio/{folio_code}",
+    description="Import resolver: load a folio/cart/request by code",
+    dependencies=[Depends(rate_limit_dependency("mostrador_by_folio", limit=20, window_seconds=60, scope="uid"))],
+)
 def get_by_folio(folio_code: str, request: Request):
     try:
         response = folioService.resolve_import_for_request(folio_code, request)
@@ -145,7 +154,11 @@ def get_by_folio(folio_code: str, request: Request):
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
-@mostradorRouter.get("/public/my-folios", description="Guest: list folios tied to Firebase-verified phone")
+@mostradorRouter.get(
+    "/public/my-folios",
+    description="Guest: list folios tied to Firebase-verified phone",
+    dependencies=[Depends(rate_limit_dependency("mostrador_public_my_folios", limit=30, window_seconds=60, scope="ip"))],
+)
 def list_my_folios(request: Request):
     try:
         authorization = request.headers.get("Authorization")
@@ -173,6 +186,7 @@ def list_my_folios(request: Request):
 @mostradorRouter.get(
     "/public/redirect-info/{folio_id}",
     description="Public: minimal routing fields for a folio (share link resolution)",
+    dependencies=[Depends(rate_limit_dependency("mostrador_public_redirect_info", limit=60, window_seconds=60, scope="token_or_ip"))],
 )
 def redirect_info(folio_id: str, request: Request):
     try:
@@ -184,7 +198,11 @@ def redirect_info(folio_id: str, request: Request):
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
-@mostradorRouter.get("/public/{share_token}", description="Public/customer folio view by share token")
+@mostradorRouter.get(
+    "/public/{share_token}",
+    description="Public/customer folio view by share token",
+    dependencies=[Depends(rate_limit_dependency("mostrador_public_view", limit=60, window_seconds=60, scope="token_or_ip"))],
+)
 def get_public(share_token: str):
     try:
         # Open questions stay visible on the draft. Hiding the link here made
@@ -210,7 +228,11 @@ def get_seller_share(share_token: str, request: Request):
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
-@mostradorRouter.get("/tube/{tube_token}", description="Temp-shop restricted tube view by tube token")
+@mostradorRouter.get(
+    "/tube/{tube_token}",
+    description="Temp-shop restricted tube view by tube token",
+    dependencies=[Depends(rate_limit_dependency("mostrador_tube_view", limit=60, window_seconds=60, scope="token_or_ip"))],
+)
 def get_tube(tube_token: str):
     try:
         response = folioService.get_tube(tube_token)
@@ -221,7 +243,14 @@ def get_tube(tube_token: str):
 
 # ---- Public (share_token) scoped mutations: usable by a guest customer (no account) ----
 
-@mostradorRouter.post("/public/{share_token}/order", description="Guest: order a piece via share token")
+@mostradorRouter.post(
+    "/public/{share_token}/order",
+    description="Guest: order a piece via share token",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_public_order", limit=30, window_seconds=60, scope="token_or_ip")),
+        Depends(verify_turnstile_if_enabled),
+    ],
+)
 def public_order(share_token: str, data: dict = Body(...)):
     try:
         folio_id = folioService.folio_id_for_customer_change(share_token)
@@ -242,7 +271,14 @@ def public_order(share_token: str, data: dict = Body(...)):
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
-@mostradorRouter.delete("/public/{share_token}/order/{piece_id}", description="Guest: remove a piece order via share token")
+@mostradorRouter.delete(
+    "/public/{share_token}/order/{piece_id}",
+    description="Guest: remove a piece order via share token",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_public_unorder", limit=30, window_seconds=60, scope="token_or_ip")),
+        Depends(verify_turnstile_if_enabled),
+    ],
+)
 def public_unorder(share_token: str, piece_id: str):
     try:
         folio_id = folioService.folio_id_for_customer_change(share_token)
@@ -258,6 +294,7 @@ def public_unorder(share_token: str, piece_id: str):
 @mostradorRouter.post(
     "/public/{share_token}/search-parts",
     description="Guest: catalog part search (same intelligence as POS, gated by valid share token)",
+    dependencies=[Depends(rate_limit_dependency("mostrador_public_search_parts", limit=60, window_seconds=60, scope="token_or_ip"))],
 )
 def public_search_parts(
     share_token: str,
@@ -287,6 +324,7 @@ def public_search_parts(
 @mostradorRouter.get(
     "/public/{share_token}/brands",
     description="Guest: brand autocomplete (same catalog as seller offer capture, gated by valid share token)",
+    dependencies=[Depends(rate_limit_dependency("mostrador_public_brands", limit=60, window_seconds=60, scope="token_or_ip"))],
 )
 def public_search_brands(share_token: str, search_param: Optional[str] = None):
     try:
@@ -303,6 +341,7 @@ def public_search_brands(share_token: str, search_param: Optional[str] = None):
 @mostradorRouter.get(
     "/public/{share_token}/guarantees",
     description="Guest: guarantee autocomplete (same catalog as seller offer capture, gated by valid share token)",
+    dependencies=[Depends(rate_limit_dependency("mostrador_public_guarantees", limit=60, window_seconds=60, scope="token_or_ip"))],
 )
 def public_search_guarantees(share_token: str, search_param: Optional[str] = None):
     try:
@@ -316,7 +355,14 @@ def public_search_guarantees(share_token: str, search_param: Optional[str] = Non
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
-@mostradorRouter.post("/public/{share_token}/pieces", description="Guest: add a new piece to the folio")
+@mostradorRouter.post(
+    "/public/{share_token}/pieces",
+    description="Guest: add a new piece to the folio",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_public_add_piece", limit=30, window_seconds=60, scope="token_or_ip")),
+        Depends(verify_turnstile_if_enabled),
+    ],
+)
 def public_add_piece(share_token: str, data: dict = Body(...)):
     try:
         folio_id = folioService.folio_id_for_customer_change(share_token)
@@ -329,7 +375,14 @@ def public_add_piece(share_token: str, data: dict = Body(...)):
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
-@mostradorRouter.delete("/public/{share_token}/pieces/{piece_id}", description="Guest: remove a piece they added")
+@mostradorRouter.delete(
+    "/public/{share_token}/pieces/{piece_id}",
+    description="Guest: remove a piece they added",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_public_remove_piece", limit=30, window_seconds=60, scope="token_or_ip")),
+        Depends(verify_turnstile_if_enabled),
+    ],
+)
 def public_remove_piece(share_token: str, piece_id: str):
     try:
         folio_id = folioService.folio_id_for_customer_change(share_token)
@@ -345,6 +398,10 @@ def public_remove_piece(share_token: str, piece_id: str):
 @mostradorRouter.post(
     "/public/{share_token}/pieces/{piece_id}/options",
     description="Guest: manually capture options for a piece",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_public_piece_options", limit=30, window_seconds=60, scope="token_or_ip")),
+        Depends(verify_turnstile_if_enabled),
+    ],
 )
 def public_submit_piece_options(share_token: str, piece_id: str, data: dict = Body(...)):
     try:
@@ -364,7 +421,14 @@ def public_submit_piece_options(share_token: str, piece_id: str, data: dict = Bo
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
-@mostradorRouter.post("/public/{share_token}/confirm", description="Guest: confirm ordered pieces via share token")
+@mostradorRouter.post(
+    "/public/{share_token}/confirm",
+    description="Guest: confirm ordered pieces via share token",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_public_confirm", limit=30, window_seconds=60, scope="token_or_ip")),
+        Depends(verify_turnstile_if_enabled),
+    ],
+)
 def public_confirm(share_token: str):
     try:
         folio_id = folioService.folio_id_for_customer_change(share_token)
@@ -377,7 +441,14 @@ def public_confirm(share_token: str):
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
-@mostradorRouter.post("/public/{share_token}/invite-shop", description="Guest: fan out folio to another shop via share token")
+@mostradorRouter.post(
+    "/public/{share_token}/invite-shop",
+    description="Guest: fan out folio to another shop via share token",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_public_invite_shop", limit=30, window_seconds=60, scope="token_or_ip")),
+        Depends(verify_turnstile_if_enabled),
+    ],
+)
 def public_invite_shop(share_token: str, request: Request, data: dict = Body(...)):
     try:
         folio_id = folioService.folio_id_for_customer_change(share_token)
@@ -401,6 +472,10 @@ def public_invite_shop(share_token: str, request: Request, data: dict = Body(...
 @mostradorRouter.post(
     "/public/{share_token}/claim-guest",
     description="Guest: claim an unclaimed folio for this device (no account)",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_public_claim_guest", limit=30, window_seconds=60, scope="token_or_ip")),
+        Depends(verify_turnstile_if_enabled),
+    ],
 )
 def public_claim_guest(share_token: str, request: Request, data: dict = Body(...)):
     try:
@@ -418,7 +493,13 @@ def public_claim_guest(share_token: str, request: Request, data: dict = Body(...
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
-@mostradorRouter.post("/public/{share_token}/claim-account", description="Guest: provision an Eassymo account via share token")
+@mostradorRouter.post(
+    "/public/{share_token}/claim-account",
+    description="Guest: provision an Eassymo account via share token",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_public_claim_account", limit=30, window_seconds=60, scope="ip")),
+    ],
+)
 def public_claim_account(share_token: str, request: Request, data: dict = Body(...)):
     try:
         caller_uid = _verify_claim_caller_uid(request, data)
@@ -438,7 +519,13 @@ def public_claim_account(share_token: str, request: Request, data: dict = Body(.
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
-@mostradorRouter.post("/public/{share_token}/create-taller-account", description="Guest: create seller shop account without folio reassignment")
+@mostradorRouter.post(
+    "/public/{share_token}/create-taller-account",
+    description="Guest: create seller shop account without folio reassignment",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_public_create_taller_account", limit=30, window_seconds=60, scope="ip")),
+    ],
+)
 def public_create_taller_account(share_token: str, request: Request, data: dict = Body(...)):
     try:
         caller_uid = _verify_claim_caller_uid(request, data)
@@ -458,7 +545,13 @@ def public_create_taller_account(share_token: str, request: Request, data: dict 
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
 
 
-@mostradorRouter.post("/public/{share_token}/finish-claim", description="Guest: finish folio claim after shop-creator-v3 group creation")
+@mostradorRouter.post(
+    "/public/{share_token}/finish-claim",
+    description="Guest: finish folio claim after shop-creator-v3 group creation",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_public_finish_claim", limit=30, window_seconds=60, scope="ip")),
+    ],
+)
 def public_finish_claim(share_token: str, request: Request, data: dict = Body(...)):
     try:
         caller_uid = _verify_claim_caller_uid(request, data)
@@ -480,7 +573,14 @@ def public_finish_claim(share_token: str, request: Request, data: dict = Body(..
 
 # ---- Tube (tube_token) scoped mutations: temp shop quoting / buyer-proxy capture ----
 
-@mostradorRouter.post("/tube/{tube_token}/options", description="Temp shop: submit options for a piece via tube token")
+@mostradorRouter.post(
+    "/tube/{tube_token}/options",
+    description="Temp shop: submit options for a piece via tube token",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_tube_options", limit=30, window_seconds=60, scope="token_or_ip")),
+        Depends(verify_turnstile_if_enabled),
+    ],
+)
 def tube_options(tube_token: str, data: dict = Body(...)):
     try:
         folio_id, shop, _ = folioService.folio_and_shop_by_tube_token(tube_token)
@@ -500,6 +600,7 @@ def tube_options(tube_token: str, data: dict = Body(...)):
 @mostradorRouter.get(
     "/tube/{tube_token}/brands",
     description="Temp shop: brand autocomplete (gated by valid tube token)",
+    dependencies=[Depends(rate_limit_dependency("mostrador_tube_brands", limit=60, window_seconds=60, scope="token_or_ip"))],
 )
 def tube_search_brands(tube_token: str, search_param: Optional[str] = None):
     try:
@@ -516,6 +617,7 @@ def tube_search_brands(tube_token: str, search_param: Optional[str] = None):
 @mostradorRouter.get(
     "/tube/{tube_token}/guarantees",
     description="Temp shop: guarantee autocomplete (gated by valid tube token)",
+    dependencies=[Depends(rate_limit_dependency("mostrador_tube_guarantees", limit=60, window_seconds=60, scope="token_or_ip"))],
 )
 def tube_search_guarantees(tube_token: str, search_param: Optional[str] = None):
     try:
@@ -532,6 +634,10 @@ def tube_search_guarantees(tube_token: str, search_param: Optional[str] = None):
 @mostradorRouter.post(
     "/tube/{tube_token}/photos",
     description="Temp shop: upload option photos (gated by valid tube token)",
+    dependencies=[
+        Depends(rate_limit_dependency("mostrador_tube_photos", limit=20, window_seconds=60, scope="token_or_ip")),
+        Depends(verify_turnstile_if_enabled),
+    ],
 )
 def tube_upload_photos(
     tube_token: str,
@@ -539,6 +645,7 @@ def tube_upload_photos(
 ):
     try:
         folioService.require_tube_token(tube_token)
+        assert_max_upload_files(files)
         response = uploadPictureService.upload_tube_photos(files, tube_token)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:

@@ -1,5 +1,6 @@
 from fastapi.responses import JSONResponse
-from fastapi import APIRouter, Body, Request, status, HTTPException
+from fastapi import APIRouter, Body, Depends, Request, status, HTTPException
+from app.middleware.rate_limit import rate_limit_dependency
 from app.dependencies.group_auth import validate_oid
 from app.repositories import TeamMemberInviteRepository as teamMemberInviteRepository
 from app.schemas.TeamMemberInvite import TeamMemberInvite, TeamMemberInviteStatus
@@ -34,8 +35,16 @@ def _assert_invite_role_still_assignable(invite_id: str) -> None:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="El rol de la invitación ya no está disponible")
 
 
-@teamMemberInviteRouter.post("", tags=["Team Member Invite"])
-@teamMemberInviteRouter.post("/", include_in_schema=False)
+@teamMemberInviteRouter.post(
+    "",
+    tags=["Team Member Invite"],
+    dependencies=[Depends(rate_limit_dependency("team_member_invite_create", limit=10, window_seconds=60, scope="uid"))],
+)
+@teamMemberInviteRouter.post(
+    "/",
+    include_in_schema=False,
+    dependencies=[Depends(rate_limit_dependency("team_member_invite_create", limit=10, window_seconds=60, scope="uid"))],
+)
 def insert(request: Request, payload: TeamMemberInvite = Body()):
     try:
         _assert_can_invite(request, payload)

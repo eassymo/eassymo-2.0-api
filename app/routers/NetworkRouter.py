@@ -1,5 +1,6 @@
 from fastapi.responses import JSONResponse
-from fastapi import APIRouter, Body, HTTPException, Request, status, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, status, Query
+from app.middleware.rate_limit import rate_limit_dependency
 from app.dependencies.group_auth import (
     assert_any_group_membership,
     assert_read_any_group_access,
@@ -20,7 +21,12 @@ from fastapi.encoders import jsonable_encoder
 networkRouter = APIRouter(prefix="/network")
 
 
-@networkRouter.post("/send-invite", response_description="response that we get from the meta api when we send an invite", tags=["invite"])
+@networkRouter.post(
+    "/send-invite",
+    response_description="response that we get from the meta api when we send an invite",
+    tags=["invite"],
+    dependencies=[Depends(rate_limit_dependency("network_send_invite", limit=10, window_seconds=60, scope="uid"))],
+)
 def send_invite(
     request: Request,
     inviteId: Optional[str] = Query(None, title="inviteId", description="invite id used for re sending the invite"),

@@ -95,9 +95,9 @@ def test_upload_writes_thumbnail_with_real_boto3_client(monkeypatch):
     puts = []
     client.meta.events.register("before-parameter-build.s3.PutObject", lambda params, **_: puts.append(dict(params)))
     with Stubber(client) as stubber:
-        stubber.add_response("put_object", {}, {"Bucket": "bucket", "Key": ANY, "Body": ANY})
+        stubber.add_response("put_object", {}, {"Bucket": "bucket", "Key": ANY, "Body": ANY, "ChecksumAlgorithm": ANY})
         stubber.add_response("put_object", {}, {
-            "Bucket": "bucket", "Key": ANY, "Body": ANY, "ContentType": "image/jpeg"})
+            "Bucket": "bucket", "Key": ANY, "Body": ANY, "ContentType": "image/jpeg", "ChecksumAlgorithm": ANY})
         url = svc.upload_user_photos([_upload_file(_png(2000, 1000))], "u1")["body"][0]
         stubber.assert_no_pending_responses()
     original, thumb = puts

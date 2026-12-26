@@ -21,6 +21,7 @@ from app.dependencies.group_auth import (
     validate_oid,
 )
 from app.dependencies.group_scope import check_group_scope
+from app.middleware.rate_limit import rate_limit_dependency
 from app.services import RouteService, authz
 
 partRequestRouter = APIRouter(prefix="/partRequest")
@@ -380,7 +381,11 @@ def find_vehicle_requests_with_offers(
         return error_json_response(e)
 
 
-@partRequestRouter.get("/{part_request_id}/buyer-route", response_description="Driving route from the selected store to the buyer")
+@partRequestRouter.get(
+    "/{part_request_id}/buyer-route",
+    response_description="Driving route from the selected store to the buyer",
+    dependencies=[Depends(rate_limit_dependency("part_request_buyer_route", limit=30, window_seconds=60, scope="uid"))],
+)
 def buyer_route(request: Request, part_request_id: str):
     try:
         uid = authz.caller_uid(request)
@@ -612,7 +617,11 @@ def remove_part_request(
         return error_json_response(e)
 
 
-@partRequestRouter.post("/{part_request_id}/send-reminder", tags=["PartRequest"])
+@partRequestRouter.post(
+    "/{part_request_id}/send-reminder",
+    tags=["PartRequest"],
+    dependencies=[Depends(rate_limit_dependency("part_request_send_reminder", limit=10, window_seconds=60, scope="uid"))],
+)
 def send_seller_reminder(request: Request, part_request_id: str, payload=Body(...)):
     try:
         part_request_id = validate_object_id(part_request_id, "part_request_id")

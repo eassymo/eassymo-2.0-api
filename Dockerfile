@@ -28,12 +28,12 @@ ENV PATH="/opt/venv/bin:$PATH" \
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libpq-dev \
     ca-certificates \
-    && rm -rf /var/lib/apt/lists/* \
-    && python -c "import urllib.request; urllib.request.urlretrieve('https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem', '/app/global-bundle.pem')"
+    && rm -rf /var/lib/apt/lists/*
 
 COPY . .
 
-RUN chmod +x scripts/start.sh \
+RUN test -s /app/global-bundle.pem \
+    && chmod +x scripts/start.sh \
     && useradd -m -u 1000 appuser \
     && chown -R appuser:appuser /app
 

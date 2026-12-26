@@ -16,6 +16,7 @@ from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_re
 from typing import Any, Dict, Literal, Optional
 from pydantic import BaseModel, Field
 from app.authz import grant_keys as grant_keys
+from app.middleware.rate_limit import rate_limit_dependency
 from app.schemas.Order import BuyerCancelReason, CancelReason
 
 # Role value for delivery persons (DEALER_SHOP)
@@ -85,7 +86,12 @@ def find(
         return error_json_response(e)
 
 
-@orderRouter.post("/assign-delivery", description="Assigns a delivery person and advances order to DISPATCHED", tags=["Orders"])
+@orderRouter.post(
+    "/assign-delivery",
+    description="Assigns a delivery person and advances order to DISPATCHED",
+    tags=["Orders"],
+    dependencies=[Depends(rate_limit_dependency("order_assign_delivery", limit=10, window_seconds=60, scope="uid"))],
+)
 def assign_delivery(request: Request, data: dict = Body(...)):
     try:
         requesting_uid = require_authenticated_uid(request)
@@ -122,7 +128,12 @@ def assign_delivery(request: Request, data: dict = Body(...)):
         return JSONResponse(status_code=status_code, content=get_unsuccessful_response(e))
 
 
-@orderRouter.post("/change-status", description="Changes the status of the order", tags=["Orders"])
+@orderRouter.post(
+    "/change-status",
+    description="Changes the status of the order",
+    tags=["Orders"],
+    dependencies=[Depends(rate_limit_dependency("order_change_status", limit=30, window_seconds=60, scope="uid"))],
+)
 def change_order_status(request: Request, data: dict = Body(...)):
     try:
         new_status = data.get("new_status")

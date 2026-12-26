@@ -149,6 +149,7 @@ async def healthcheck():
 @app.exception_handler(HTTPException)
 async def http_exception_handler(_request: Request, exc: HTTPException):
     if exc.status_code >= 500:
+        merged_headers = {**(exc.headers or {}), **_SECURITY_HEADERS}
         if _IS_PROD:
             logger.error(
                 "Masked 5xx HTTPException (%s): %s",
@@ -159,16 +160,17 @@ async def http_exception_handler(_request: Request, exc: HTTPException):
             return JSONResponse(
                 status_code=exc.status_code,
                 content={"detail": "Internal server error"},
-                headers=_SECURITY_HEADERS,
+                headers=merged_headers,
             )
         return JSONResponse(
             status_code=exc.status_code,
             content={"detail": exc.detail},
-            headers=_SECURITY_HEADERS,
+            headers=merged_headers,
         )
     return JSONResponse(
         status_code=exc.status_code,
         content={"detail": exc.detail},
+        headers=exc.headers,
     )
 
 
