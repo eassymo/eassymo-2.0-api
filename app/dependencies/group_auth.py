@@ -17,9 +17,9 @@ logger = logging.getLogger(__name__)
 def _read_scope_enforcing() -> bool:
     raw = (os.getenv("AUTHZ_READ_SCOPE_MODE") or "").strip()
     if not raw:
-        raw = (os.getenv("GROUP_SCOPE_MODE") or "log_only").strip()
+        raw = (os.getenv("GROUP_SCOPE_MODE") or "enforce").strip()
     mode = raw.lower()
-    return mode == "enforce"
+    return mode not in ("log", "log_only")
 
 
 def _log_read_scope_denied(request: Request, caller_uid: str, detail: str, **extra) -> None:
@@ -120,7 +120,7 @@ def assert_group_membership(caller_uid: str, group_id: str) -> None:
 
 
 def assert_read_group_access(request: Request, group_id: Optional[str]) -> None:
-    """Ensure caller belongs to `group_id` (or is super_admin). Supports AUTHZ_READ_SCOPE_MODE=log_only|enforce (default log_only)."""
+    """Ensure caller belongs to `group_id` (or is super_admin). Supports AUTHZ_READ_SCOPE_MODE=enforce|log_only (default enforce)."""
     if is_super_admin_request(request):
         return
     user = getattr(getattr(request, "state", None), "user", None)
@@ -316,6 +316,45 @@ def optional_verified_claims(request: Request) -> Optional[dict]:
 def optional_verified_uid(request: Request) -> Optional[str]:
     claims = optional_verified_claims(request)
     return str(claims["uid"]) if claims and claims.get("uid") else None
+
+
+def validate_oid(value: Optional[str], field_name: str = "id") -> str:
+    from bson import ObjectId
+
+    raw = str(value).strip() if value is not None else ""
+    if not raw or not ObjectId.is_valid(raw):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"{field_name} inválido.",
+        )
+    return raw
+
+
+def assert_any_group_membership(
+    request: Request,
+    group_ids: Iterable[Optional[str]],
+    allowed_uids: Iterable[Optional[str]] = (),
+    detail: str = "No tienes permiso para modificar este recurso.",
+) -> str:
+    """Always-enforcing write guard (ignores AUTHZ_READ_SCOPE_MODE / GROUP_SCOPE_MODE).
+
+    Returns caller_uid if caller is super_admin, matches any `allowed_uids`, or belongs
+    to at least one group in `group_ids`. Raises 401 if unauthenticated, 403 otherwise.
+    """
+    caller_uid = _caller_uid(request)
+    if is_super_admin_request(request):
+        return caller_uid
+    uid_set = {str(u).strip() for u in allowed_uids if u and str(u).strip()}
+    if caller_uid in uid_set:
+        return caller_uid
+    gids = [str(g).strip() for g in group_ids if g and str(g).strip()]
+    for gid in dict.fromkeys(gids):
+        if _safe_user_belongs_to_group(caller_uid, gid):
+            return caller_uid
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=detail,
+    )
 
 
 def require_verified_bearer_uid(request: Request) -> str:

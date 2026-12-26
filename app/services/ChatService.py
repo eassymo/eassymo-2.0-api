@@ -68,7 +68,10 @@ def _group_can_access_part_request_doc(part_request: dict, group_id: str) -> boo
 
 def _assert_chat_entity_access(entity_id: str, entity_type: str, group_id: str) -> None:
     if entity_type == "request":
-        part_request = partRequestRepository.find_one_by_id(entity_id)
+        clean_id = str(entity_id or "").strip()
+        if not clean_id or not ObjectId.is_valid(clean_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="entity_id inválido.")
+        part_request = partRequestRepository.find_one_by_id(clean_id)
         if not part_request:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Part request not found")
         if not _group_can_access_part_request_doc(part_request, group_id):
@@ -76,10 +79,10 @@ def _assert_chat_entity_access(entity_id: str, entity_type: str, group_id: str) 
         return
 
     if entity_type == "order":
-        try:
-            order_oid = ObjectId(entity_id)
-        except Exception as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid order id") from exc
+        clean_id = str(entity_id or "").strip()
+        if not clean_id or not ObjectId.is_valid(clean_id):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="entity_id inválido.")
+        order_oid = ObjectId(clean_id)
 
         orders = list(orderRepository.find_by_id(order_oid))
         if not orders:
@@ -97,6 +100,48 @@ def _assert_chat_entity_access(entity_id: str, entity_type: str, group_id: str) 
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Group cannot access this chat")
 
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid chat type")
+
+
+def _filter_accessible_entity_ids(ids: List[str], entity_type: str, group_id: str) -> List[str]:
+    clean_gid = str(group_id or "").strip()
+    if not clean_gid or not ids:
+        return []
+    oids: List[ObjectId] = []
+    seen = set()
+    for raw in ids:
+        s = str(raw).strip() if raw is not None else ""
+        if s and s not in seen and ObjectId.is_valid(s):
+            seen.add(s)
+            oids.append(ObjectId(s))
+    if not oids:
+        return []
+    allowed: List[str] = []
+    if entity_type == "request":
+        docs = partRequestRepository.find(
+            {"_id": {"$in": oids}},
+            {"creatorGroup": 1, "subscribedSellers": 1, "subscribedFollowers": 1},
+        )
+        for doc in docs or []:
+            if _group_can_access_part_request_doc(doc, clean_gid):
+                allowed.append(str(doc["_id"]))
+    elif entity_type == "order":
+        docs = orderRepository.aggregate([
+            {"$match": {"_id": {"$in": oids}}},
+            {
+                "$project": {
+                    "part_request.creatorGroup": 1,
+                    "part_request.subscribedSellers": 1,
+                    "part_request.subscribedFollowers": 1,
+                    "offer.group_id": 1,
+                }
+            },
+        ])
+        for doc in docs or []:
+            part_request = doc.get("part_request") or {}
+            offer_group = (doc.get("offer") or {}).get("group_id")
+            if _group_can_access_part_request_doc(part_request, clean_gid) or clean_gid == str(offer_group or ""):
+                allowed.append(str(doc["_id"]))
+    return allowed
 
 
 def grant_realtime_access(
@@ -286,7 +331,13 @@ def find_by_request_or_order_id(
             status_code=500, detail=f'Error while finding chat {err}')
 
 
-def to_be_read_v2(ids: List[str], group_id: str, user_uid: str, type = 'request') -> dict:
+def to_be_read_v2(
+    ids: List[str],
+    group_id: str,
+    user_uid: str,
+    type = 'request',
+    skip_authz: bool = False,
+) -> dict:
     """Unread counts per request/order id; source of truth is usersThatRead, not isRead."""
     try:
         result = {id: 0 for id in ids}
@@ -298,31 +349,49 @@ def to_be_read_v2(ids: List[str], group_id: str, user_uid: str, type = 'request'
         user_group_key = _user_group_read_key(user_uid, group_id)
 
         if type in ('request', 'order'):
+            query_ids = ids if skip_authz else _filter_accessible_entity_ids(ids, type, str(group_id))
+            if not query_ids:
+                return result
             counts = chatRepository.unread_by_chat(
-                ids, id_field, user_group_key, _legacy_none_group_read_key(group_id))
+                query_ids, id_field, user_group_key, _legacy_none_group_read_key(group_id))
             for entity_id, unread in counts:
                 if entity_id in result:
                     result[entity_id] = unread
         return result
+    except HTTPException:
+        raise
     except PyMongoError as err:
         raise HTTPException(
             status_code=500, detail=f'Error while finding chat to be read messages {err}')
 
 
-def read_messages(id: str, user_uid: str, type: str, group_selected: str):
+def read_messages(
+    id: str,
+    user_uid: str,
+    type: str,
+    group_selected: str,
+    skip_authz: bool = False,
+):
     try:
-        filters = {}
+        if type not in ("request", "order"):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid chat type")
 
-        if type == "request":
-            filters = {"requestId": id}
-        else:
-            filters = {"orderId": id}
+        if not skip_authz:
+            _assert_chat_entity_access(str(id or ""), type, str(group_selected or ""))
+
+        filters = {"requestId": id} if type == "request" else {"orderId": id}
 
         chats_found = list(chatRepository.find(filters))
         if not chats_found:
             return True
 
         chat = Chat(**chats_found[0])
+
+        if not skip_authz:
+            if chat.requestId:
+                _assert_chat_entity_access(str(chat.requestId), "request", str(group_selected or ""))
+            elif chat.orderId:
+                _assert_chat_entity_access(str(chat.orderId), "order", str(group_selected or ""))
 
         resolved_group_id = group_selected or chat.groupId
         user_group_key = _user_group_read_key(user_uid, resolved_group_id)
@@ -338,17 +407,39 @@ def read_messages(id: str, user_uid: str, type: str, group_selected: str):
         realtime_bus.signal_chat_unread([user_uid])
 
         return True
+    except HTTPException:
+        raise
     except PyMongoError as err:
         raise HTTPException(
             status_code=500, detail=f'Error while reading messages {err}')
 
 
-def add_message(message: Message, user_uid: str, group_id: str):
+def add_message(
+    message: Message,
+    user_uid: str,
+    group_id: str,
+    skip_authz: bool = False,
+):
     try:
-        chat_id = ObjectId(message.chatId)
+        if not message.chatId or not ObjectId.is_valid(str(message.chatId).strip()):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="chatId inválido.")
+        chat_id = ObjectId(str(message.chatId).strip())
 
         chat_data = chatRepository.find_by_id(chat_id)
+        if not chat_data:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Chat no encontrado.")
         chat = Chat(**chat_data)
+
+        if not skip_authz:
+            if chat.requestId:
+                _assert_chat_entity_access(str(chat.requestId), "request", str(group_id or ""))
+            elif chat.orderId:
+                _assert_chat_entity_access(str(chat.orderId), "order", str(group_id or ""))
+            elif str(chat.groupId or "").strip() != str(group_id or "").strip():
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Group cannot access this chat",
+                )
 
         user_group_key = _user_group_read_key(user_uid, group_id)
         message.usersThatRead = {user_group_key: True}
@@ -365,6 +456,8 @@ def add_message(message: Message, user_uid: str, group_id: str):
         _publish_message_event(chat, chat_id, message)
 
         return True
+    except HTTPException:
+        raise
     except PyMongoError as err:
         raise HTTPException(
             status_code=500, detail=f'Error while inserting chat {err}')

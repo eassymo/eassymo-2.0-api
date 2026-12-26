@@ -47,9 +47,14 @@ def _req(uid="user-a", super_admin=False, path="/test", headers=None):
 
 
 class TestReadScopeRolloutAndHeaderValidation:
-    def test_defaults_to_log_only_and_logs_warning_without_raising(self, monkeypatch, caplog):
+    def test_defaults_to_enforce_and_explicit_log_only_logs_without_raising(self, monkeypatch, caplog):
         monkeypatch.delenv("AUTHZ_READ_SCOPE_MODE", raising=False)
         monkeypatch.delenv("GROUP_SCOPE_MODE", raising=False)
+        with patch.object(group_auth, "user_belongs_to_group", return_value=False):
+            with pytest.raises(HTTPException) as exc:
+                group_auth.assert_read_group_access(_req(uid="u-1", path="/order"), "foreign-group")
+            assert exc.value.status_code == 403
+        monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "log_only")
         caplog.set_level(logging.WARNING)
         with patch.object(group_auth, "user_belongs_to_group", return_value=False):
             group_auth.assert_read_group_access(_req(uid="u-1", path="/order"), "foreign-group")
@@ -126,7 +131,8 @@ class TestOrderAndUserRolesIDORViaAsgi:
 
     def test_change_delivery_time_denies_non_seller(self, monkeypatch):
         monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "enforce")
-        sample_order = {"_id": "ord-1", "offer": {"group_id": "seller-g"}, "offer_group": {"_id": "seller-g"}}
+        oid = "65f1a2b3c4d5e6f7a8b9c077"
+        sample_order = {"_id": oid, "offer": {"group_id": "seller-g"}, "offer_group": {"_id": "seller-g"}}
         app = _build_app(OrderRouter.orderRouter, user_state={"uid": "outsider", "super_admin": False})
         with (
             patch.object(OrderRouter.OrderService, "find_by_id", return_value=sample_order),
@@ -135,7 +141,7 @@ class TestOrderAndUserRolesIDORViaAsgi:
         ):
             res = AsgiClient(app).post(
                 "/order/change-delivery-time",
-                json={"order_id": "ord-1", "new_delivery_time": "2026-12-13T18:00:00Z", "is_delayed": True},
+                json={"order_id": oid, "new_delivery_time": "2026-12-13T18:00:00Z", "is_delayed": True},
             )
             assert res.status_code == 403
             mut.assert_not_called()
@@ -413,8 +419,9 @@ class TestWaveFSecurityAndSqlRanking:
 
     def test_order_get_by_query_id_unwraps_orders_sales_and_enforces_roles(self, monkeypatch):
         monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "enforce")
+        oid = "65f1a2b3c4d5e6f7a8b9c077"
         order_doc = {
-            "_id": "ord-1",
+            "_id": oid,
             "creator_user": "buyer-uid-1",
             "delivery_assignment": {"user_id": "rider-uid-1"},
             "offer": {"group_id": "65f1a2b3c4d5e6f7a8b9c099"},
@@ -425,25 +432,25 @@ class TestWaveFSecurityAndSqlRanking:
         attacker = AsgiClient(_build_app(OrderRouter.orderRouter, {"uid": "attacker-1"}))
         with patch.object(group_auth, "user_belongs_to_group", return_value=False), \
              patch.object(OrderRouter.OrderService, "find", return_value=wrapped_response):
-            assert attacker.get("/order?id=ord-1").status_code == 403
+            assert attacker.get(f"/order?id={oid}").status_code == 403
 
         # Authorized buyer via GET /order?id=... succeeds (no false 403 on wrapper dict)
         buyer = AsgiClient(_build_app(OrderRouter.orderRouter, {"uid": "buyer-uid-1"}))
         with patch.object(group_auth, "user_belongs_to_group", return_value=False), \
              patch.object(OrderRouter.OrderService, "find", return_value=wrapped_response), \
              patch.object(OrderRouter.OrderService, "find_by_id", return_value=order_doc):
-            assert buyer.get("/order?id=ord-1").status_code == 200
-            assert buyer.get("/order/ord-1").status_code == 200
+            assert buyer.get(f"/order?id={oid}").status_code == 200
+            assert buyer.get(f"/order/{oid}").status_code == 200
             # Buyer (creator_user) is NOT seller or rider -> forbidden from changing delivery time
-            assert buyer.post("/order/change-delivery-time", json={"order_id": "ord-1", "new_delivery_time": "2026-12-14T12:00:00Z", "is_delayed": False}).status_code == 403
+            assert buyer.post("/order/change-delivery-time", json={"order_id": oid, "new_delivery_time": "2026-12-14T12:00:00Z", "is_delayed": False}).status_code == 403
 
         # Assigned rider via delivery_assignment.user_id allowed on GET /order/{id} and change-delivery-time
         rider = AsgiClient(_build_app(OrderRouter.orderRouter, {"uid": "rider-uid-1"}))
         with patch.object(group_auth, "user_belongs_to_group", return_value=False), \
              patch.object(OrderRouter.OrderService, "find_by_id", return_value=order_doc), \
              patch.object(OrderRouter.OrderService, "change_delivery_time", return_value={"ok": True}):
-            assert rider.get("/order/ord-1").status_code == 200
-            assert rider.post("/order/change-delivery-time", json={"order_id": "ord-1", "new_delivery_time": "2026-12-14T12:00:00Z", "is_delayed": False}).status_code == 200
+            assert rider.get(f"/order/{oid}").status_code == 200
+            assert rider.post("/order/change-delivery-time", json={"order_id": oid, "new_delivery_time": "2026-12-14T12:00:00Z", "is_delayed": False}).status_code == 200
 
     def test_mostrador_malformed_and_valid_groupselected_and_unauthenticated(self):
         gid = "65f1a2b3c4d5e6f7a8b9c011"

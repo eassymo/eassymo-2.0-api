@@ -7,7 +7,13 @@ from app.services.ConversationService import FILTERS as CONVERSATION_FILTERS
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 from fastapi.encoders import jsonable_encoder
-from app.dependencies.group_auth import assert_group_membership, require_authenticated_uid
+from app.dependencies.group_auth import (
+    assert_any_group_membership,
+    assert_group_membership,
+    is_super_admin_request,
+    require_authenticated_uid,
+    require_group_membership_from_header,
+)
 from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_response, error_json_response
 
 chatRouter = APIRouter(prefix="/chat")
@@ -53,8 +59,24 @@ def unread_summary(request: Request, groupselected: str = Header(None)):
 
 @chatRouter.post("", response_description="", tags=["Chat"])
 @chatRouter.post("/", include_in_schema=False)
-def insert(chat: Chat = Body(...)):
+def insert(request: Request, chat: Chat = Body(...)):
     try:
+        require_authenticated_uid(request)
+        if not is_super_admin_request(request):
+            assert_any_group_membership(
+                request,
+                [chat.groupId],
+                detail="No tienes permiso para crear chats en esta tienda.",
+            )
+            if not chat.requestId and not chat.orderId:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="requestId o orderId es requerido.",
+                )
+            if chat.requestId:
+                chatService._assert_chat_entity_access(str(chat.requestId), "request", str(chat.groupId))
+            if chat.orderId:
+                chatService._assert_chat_entity_access(str(chat.orderId), "order", str(chat.groupId))
         response = chatService.insert(chat)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
     except Exception as e:
@@ -65,8 +87,14 @@ def insert(chat: Chat = Body(...)):
 def send_message(request: Request, message: Message = Body(...), groupselected: str = Header(None)):
     try:
         caller_uid = require_authenticated_uid(request)
-        assert_group_membership(caller_uid, str(groupselected))
-        response = chatService.add_message(message, caller_uid, groupselected)
+        if not is_super_admin_request(request):
+            assert_group_membership(caller_uid, str(groupselected))
+        response = chatService.add_message(
+            message,
+            caller_uid,
+            groupselected,
+            skip_authz=is_super_admin_request(request),
+        )
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
     except Exception as e:
         return error_json_response(e)
@@ -123,18 +151,34 @@ def find_by_request_or_order_id(
 
 
 @chatRouter.post('/to-be-read', response_description="Object with id of request and pending messages", tags=["Chat"])
-def to_be_read(request:Request, body=Body(...), groupselected: str = Header(None)):
+def to_be_read(request: Request, body=Body(...), groupselected: str = Header(None)):
     try:
+        caller_uid = require_authenticated_uid(request)
+        if is_super_admin_request(request):
+            effective_group = groupselected or getattr(request.state, "groupSelected", None)
+        else:
+            effective_group = require_group_membership_from_header(request)
+            if groupselected and str(groupselected).strip() and str(groupselected).strip() != effective_group:
+                assert_any_group_membership(
+                    request,
+                    [str(groupselected).strip()],
+                    detail="No tienes acceso a esta tienda.",
+                )
+                effective_group = str(groupselected).strip()
+
         ids = body.get("request_ids")
-
-        user_info = request.state._state.get('user')
-
         type = body.get('type')
 
         if ids is None or len(ids) == 0:
             return JSONResponse(status_code=status.HTTP_404_NOT_FOUND, content=get_unsuccessful_response("Ids cannot be empty"))
 
-        response = chatService.to_be_read_v2(ids, groupselected, user_info.get('uid'), type)
+        response = chatService.to_be_read_v2(
+            ids,
+            effective_group,
+            caller_uid,
+            type,
+            skip_authz=is_super_admin_request(request),
+        )
 
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
     except Exception as e:
@@ -145,8 +189,15 @@ def to_be_read(request:Request, body=Body(...), groupselected: str = Header(None
 def read_messages(request: Request, id: str = Query(None, title="order or request id"), user_uid: str = Query(None, title="user_uid"), type: str = Query(None, title="type"), groupselected: str = Header(None)):
     try:
         caller_uid = require_authenticated_uid(request)
-        assert_group_membership(caller_uid, str(groupselected))
-        response = chatService.read_messages(id, caller_uid, type, groupselected)
+        if not is_super_admin_request(request):
+            assert_group_membership(caller_uid, str(groupselected))
+        response = chatService.read_messages(
+            id,
+            caller_uid,
+            type,
+            groupselected,
+            skip_authz=is_super_admin_request(request),
+        )
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
     except Exception as e:
         return error_json_response(e)

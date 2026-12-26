@@ -396,7 +396,8 @@ def test_member_of_both_stores_acting_as_seller_sees_only_that_store():
     (None, None),  # anonymous
     (None, STORE),
 ])
-def test_caller_without_a_store_of_its_own_sees_no_offers(uid, group):
+def test_caller_without_a_store_of_its_own_sees_no_offers(uid, group, monkeypatch):
+    monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "log_only")
     body, _ = _live_part_with_offers(uid=uid, group=group, last_change=CHANGE)
     assert body["offers"] == []
     assert "by" not in body["last_change"]
@@ -435,7 +436,8 @@ STORED_DATES = dict(
     ("s1", OTHER_STORE),  # a store it doesn't belong to
     (None, None),  # anonymous
 ])
-def test_unenriched_read_of_a_stored_doc_with_dates_is_200(uid, group):
+def test_unenriched_read_of_a_stored_doc_with_dates_is_200(uid, group, monkeypatch):
+    monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "log_only")
     body = _get_by_id(uid=uid, group=group, last_change=CHANGE, **STORED_DATES)
     assert body["last_reminder_at"] == "2026-11-27T12:00:00.000Z"
     assert body["last_widened_at"] == "2026-11-27T12:30:00.000Z"
@@ -476,7 +478,8 @@ def test_seller_sees_its_own_cancellation_but_not_another_stores():
 
 
 @pytest.mark.parametrize("uid, group", [(None, None), (None, STORE), ("s1", OTHER_STORE), ("u1", None)])
-def test_caller_without_a_store_of_its_own_sees_no_store_entries(uid, group):
+def test_caller_without_a_store_of_its_own_sees_no_store_entries(uid, group, monkeypatch):
+    monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "log_only")
     body = _sellers_view(uid=uid, group=group, last_cancellation={**STORED_DATES["last_cancellation"],
                                                                   "store_group_id": STORE})
     assert body["subscribedSellers"] == []

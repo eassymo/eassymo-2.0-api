@@ -184,12 +184,16 @@ def test_pickup_without_notes_keeps_existing_ones(order_on_open_folio):
 
 
 def test_router_forwards_pickup_notes(monkeypatch):
+    from types import SimpleNamespace
     from app.routers import MostradorFolioRouter as router
 
     seen = {}
+    req = SimpleNamespace(state=SimpleNamespace(user={"uid": "seller-1"}))
+    monkeypatch.setattr(router.folioService, "assert_order_pickup_access", lambda *a, **k: {})
     monkeypatch.setattr(router.folioService, "confirm_pickup", lambda *a, **k: seen.update(k) or {})
     router.confirm_pickup(
         OID,
+        req,
         {"delivery_customer_signature_url": "s", "delivery_received_by_name": "Ana", "delivery_pictures_seller": ["p"], "delivery_notes_seller": "Con factura"},
     )
     assert seen["notes"] == "Con factura"

@@ -159,16 +159,68 @@ def _assert_seller_store_offer_action(request: Optional[Request], offer: Offer) 
         )
 
 
-def _extract_callcenter_id(payload: Offer) -> Optional[str]:
-    cc_info = getattr(payload, "call_center_that_posted_offer", None)
-    if not cc_info:
+def _extract_group_ref_id(group_ref) -> Optional[str]:
+    if not group_ref:
         return None
-    if isinstance(cc_info, dict):
-        raw = cc_info.get("_id") or cc_info.get("id")
+    if isinstance(group_ref, dict):
+        raw = group_ref.get("_id") or group_ref.get("id")
+    elif isinstance(group_ref, str):
+        raw = group_ref
     else:
-        raw = getattr(cc_info, "id", None) or getattr(cc_info, "_id", None)
+        raw = getattr(group_ref, "id", None) or getattr(group_ref, "_id", None)
     raw_s = str(raw).strip() if raw else ""
     return raw_s or None
+
+
+def _extract_callcenter_id(payload: Offer) -> Optional[str]:
+    return _extract_group_ref_id(getattr(payload, "call_center_that_posted_offer", None))
+
+
+def _assert_offer_write_access(
+    request: Optional[Request],
+    offer_group_id: str,
+    part_request: Optional[object],
+    cc_candidates: List[Optional[str]],
+    detail: str,
+) -> Optional[str]:
+    """Always-enforcing write guard for offer create/edit.
+
+    Allows super_admin, members of `offer_group_id`, members of a call center
+    actively managing `offer_group_id`, or members of `part_request.commissioner_group`.
+    """
+    if request is None:
+        return None
+    from app.dependencies import associate_auth, group_auth
+
+    if group_auth.is_super_admin_request(request):
+        return _request_caller_uid(request)
+    caller_uid = _request_caller_uid(request)
+    if not caller_uid:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not authenticated",
+        )
+
+    gid = str(offer_group_id or "").strip()
+    if gid and group_auth._safe_user_belongs_to_group(caller_uid, gid):
+        return caller_uid
+
+    if isinstance(part_request, dict):
+        comm_gid = str(part_request.get("commissioner_group") or "").strip()
+    else:
+        comm_gid = str(getattr(part_request, "commissioner_group", "") or "").strip()
+    if comm_gid and group_auth._safe_user_belongs_to_group(caller_uid, comm_gid):
+        return caller_uid
+
+    if gid:
+        for raw_cc in cc_candidates:
+            cc_id = str(raw_cc or "").strip()
+            if not cc_id or cc_id == gid:
+                continue
+            if group_auth._safe_user_belongs_to_group(caller_uid, cc_id) and associate_auth.assert_callcenter_manages_store(cc_id, gid):
+                return caller_uid
+
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
 
 
 def _enforce_callcenter_offer_rules(
@@ -203,6 +255,19 @@ def _enforce_callcenter_offer_rules(
 
 def insert(payload: Offer, user_token: str, request: Optional[Request] = None):
     try:
+        from app.dependencies import group_auth
+
+        is_super_admin = False
+        caller_uid: Optional[str] = None
+        if request is not None:
+            is_super_admin = group_auth.is_super_admin_request(request)
+            caller_uid = _request_caller_uid(request)
+            if not is_super_admin and not caller_uid:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="User not authenticated",
+                )
+
         if payload.offer_group_uid == None:
             offer_group_uid = str(uuid4())
             payload.offer_group_uid = offer_group_uid
@@ -224,6 +289,9 @@ def insert(payload: Offer, user_token: str, request: Optional[Request] = None):
             else:
                 raise ValueError(f"Invalid offer type: {type(payload.status)}")
 
+        if payload.request_id is not None and str(payload.request_id).strip():
+            payload.request_id = group_auth.validate_oid(str(payload.request_id).strip(), "request_id")
+
         part_request_data = partRequestRepository.find_one_by_id(
             payload.request_id)
 
@@ -231,6 +299,78 @@ def insert(payload: Offer, user_token: str, request: Optional[Request] = None):
 
         if part_request_data != None:
             part_request = PartRequest(**part_request_data)
+
+        if request is not None and not is_super_admin:
+            offer_gid = str(payload.group_id or "").strip()
+            selected_gid = _selected_group_id(request)
+            cc_candidates = [_extract_callcenter_id(payload), selected_gid]
+            verified_uid = _assert_offer_write_access(
+                request,
+                offer_gid,
+                part_request,
+                cc_candidates,
+                detail="No tienes permiso para crear ofertas para esta tienda.",
+            )
+            if verified_uid:
+                payload.user_uid = verified_uid
+
+            is_member_of_offer_group = bool(
+                verified_uid and offer_gid and group_auth._safe_user_belongs_to_group(verified_uid, offer_gid)
+            )
+            if not is_member_of_offer_group and part_request is not None:
+                comm_gid = str(getattr(part_request, "commissioner_group", "") or "").strip()
+                is_comm_caller = bool(
+                    verified_uid and comm_gid and group_auth._safe_user_belongs_to_group(verified_uid, comm_gid)
+                )
+                if is_comm_caller:
+                    allowed_sellers = {
+                        str(sid).strip()
+                        for sid in [
+                            *(part_request.subscribedSellers or []),
+                            *(part_request.subscribedFollowers or []),
+                            *(part_request.commissioner_added_sellers or []),
+                        ]
+                        if sid and str(sid).strip()
+                    }
+                    if offer_gid not in allowed_sellers:
+                        from app.dependencies import associate_auth
+
+                        acting_via_linked_cc = any(
+                            cc_id
+                            and cc_id != offer_gid
+                            and group_auth._safe_user_belongs_to_group(verified_uid, cc_id)
+                            and associate_auth.assert_callcenter_manages_store(cc_id, offer_gid)
+                            for cc_id in (str(c or "").strip() for c in cc_candidates)
+                        )
+                        if not acting_via_linked_cc:
+                            raise HTTPException(
+                                status_code=status.HTTP_403_FORBIDDEN,
+                                detail="La tienda no pertenece a esta solicitud.",
+                            )
+
+        if request is not None and not _extract_callcenter_id(payload):
+            from app.dependencies import associate_auth
+
+            offer_gid = str(payload.group_id or "").strip()
+            selected_gid = _selected_group_id(request)
+            is_member_of_offer_group = bool(
+                caller_uid and offer_gid and group_auth._safe_user_belongs_to_group(caller_uid, offer_gid)
+            )
+            if (
+                selected_gid
+                and offer_gid
+                and selected_gid != offer_gid
+                and not is_member_of_offer_group
+            ):
+                sel_group = _safe_find_group(selected_gid)
+                if (
+                    _group_doc_acts_as_callcenter(sel_group, selected_gid)
+                    and associate_auth.assert_callcenter_manages_store(selected_gid, offer_gid)
+                ):
+                    if isinstance(sel_group, dict):
+                        payload.call_center_that_posted_offer = GroupSchema(**sel_group)
+                    else:
+                        payload.call_center_that_posted_offer = GroupSchema(_id=selected_gid)
 
         _enforce_callcenter_offer_rules(payload, part_request, request=request)
 
@@ -629,9 +769,10 @@ def find_specific(car_models: str, group_ids: str):
         }
 
     if group_ids != None:
+        group_id_list = [g.strip() for g in group_ids.split(",") if g.strip()]
         filters = {
             **filters,
-            "group_id": {"$in": part_request_ids}
+            "group_id": {"$in": group_id_list}
         }
 
     offer_list = list(offerRepository.find(filters))
@@ -861,18 +1002,49 @@ def find_request_offers_by_groups(request_id: str):
 
 def edit_offer(offer_uid: str, payload: Offer, request: Optional[Request] = None):
     try:
+        from app.dependencies import group_auth
+
+        offer_uid = group_auth.validate_oid(offer_uid, "offer_uid")
         user_token: Optional[str] = None
         part_request_data: Optional[dict] = None
         if request is not None:
+            is_super_admin = group_auth.is_super_admin_request(request)
+            caller_uid = _request_caller_uid(request)
+            if not is_super_admin and not caller_uid:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="User not authenticated",
+                )
+
             authorization = request.headers.get("Authorization")
             if authorization and authorization.startswith("Bearer "):
                 user_token = authorization.replace("Bearer ", "")
 
-            existing_doc = None
-            try:
-                existing_doc = offerRepository.find_offer_by_id(offer_uid)
-            except Exception:
-                existing_doc = None
+            existing_doc = offerRepository.find_offer_by_id(offer_uid)
+            if existing_doc is None:
+                raise HTTPException(status_code=404, detail="Esta opción ya no existe.")
+
+            existing_gid = str(existing_doc.get("group_id") or "").strip()
+            existing_req_id = str(existing_doc.get("request_id") or "").strip()
+            payload_gid = str(getattr(payload, "group_id", "") or "").strip()
+            payload_req_id = str(getattr(payload, "request_id", "") or "").strip()
+
+            if not is_super_admin:
+                if existing_gid and payload_gid and payload_gid != existing_gid:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="No puedes cambiar la tienda de una oferta existente.",
+                    )
+                if existing_req_id and payload_req_id and payload_req_id != existing_req_id:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="No puedes cambiar la solicitud de una oferta existente.",
+                    )
+
+            lookup_req_id = existing_req_id or payload_req_id
+            if lookup_req_id and ObjectId.is_valid(lookup_req_id):
+                part_request_data = partRequestRepository.find_one_by_id(lookup_req_id)
+
             existing_cc = (
                 existing_doc.get("call_center_that_posted_offer")
                 if isinstance(existing_doc, dict)
@@ -883,11 +1055,25 @@ def edit_offer(offer_uid: str, payload: Offer, request: Optional[Request] = None
                 if isinstance(existing_doc, dict)
                 else None
             )
-            offer_group_id = str(
-                (existing_doc.get("group_id") if isinstance(existing_doc, dict) else None)
-                or getattr(payload, "group_id", "")
-                or ""
-            ).strip()
+            offer_group_id = existing_gid or payload_gid
+            cc_candidates = [
+                _extract_group_ref_id(existing_cc),
+                _extract_callcenter_id(payload),
+                _selected_group_id(request),
+            ]
+            _assert_offer_write_access(
+                request,
+                offer_group_id,
+                part_request_data,
+                cc_candidates,
+                detail="No tienes permiso para editar esta oferta.",
+            )
+            if not is_super_admin:
+                if existing_gid:
+                    payload.group_id = existing_gid
+                if existing_req_id:
+                    payload.request_id = existing_req_id
+
             acting_as_owning_seller = bool(
                 existing_cc and _is_caller_acting_as_owning_seller_store(request, offer_group_id)
             )
@@ -912,12 +1098,22 @@ def edit_offer(offer_uid: str, payload: Offer, request: Optional[Request] = None
                         payload.call_center_that_posted_offer = GroupSchema(**sel_group)
                         cc_id = str(group_selected)
 
-            if cc_id and not acting_as_owning_seller:
-                part_request_data = (
-                    partRequestRepository.find_one_by_id(payload.request_id)
-                    if getattr(payload, "request_id", None)
-                    else None
-                )
+            comm_gid = (
+                str(part_request_data.get("commissioner_group") or "").strip()
+                if isinstance(part_request_data, dict)
+                else ""
+            )
+            acting_as_commissioner = bool(
+                not is_super_admin
+                and caller_uid
+                and comm_gid
+                and group_auth._safe_user_belongs_to_group(caller_uid, comm_gid)
+                and (not cc_id or not group_auth._safe_user_belongs_to_group(caller_uid, cc_id))
+            )
+
+            if cc_id and not acting_as_owning_seller and not acting_as_commissioner:
+                if part_request_data is None and getattr(payload, "request_id", None):
+                    part_request_data = partRequestRepository.find_one_by_id(payload.request_id)
                 _enforce_callcenter_offer_rules(payload, part_request_data, request=request)
 
         req_id_raw = getattr(payload, "request_id", None)
@@ -980,11 +1176,16 @@ def edit_offer(offer_uid: str, payload: Offer, request: Optional[Request] = None
 
 def find_offer_by_id(offer_uid: str):
     try:
+        from app.dependencies import group_auth
+
+        offer_uid = group_auth.validate_oid(offer_uid, "offer_uid")
         offer = offerRepository.find_offer_by_id(offer_uid)
-        if offer is not None:
-            offer = Offer(**offer)
-        offer_json = offer.toJson()
-        return offer_json
+        if offer is None:
+            raise HTTPException(status_code=404, detail="Oferta no encontrada.")
+        offer = Offer(**offer)
+        return offer.toJson()
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f'Error while fetching offer {e}')
@@ -1076,14 +1277,43 @@ def change_offer_status(
                             detail="La solicitud ya tiene una oferta seleccionada.",
                         )
                 elif offer.status == OfferStatus.workshop_approval_pending:
+                    if request is not None:
+                        from app.dependencies import group_auth
+
+                        group_auth.assert_any_group_membership(
+                            request,
+                            [part_request.creatorGroup, part_request.commissioner_group],
+                            detail="Solo la tienda compradora o su comisionista puede aprobar esta oferta.",
+                        )
                     __create_workshop_approved_for_commissioner_notification(
                         part_request.commissioner_group,
                         part_request,
                         offer,
                         user_token
                     )
+                elif request is not None:
+                    _assert_offer_write_access(
+                        request,
+                        str(getattr(offer, "group_id", "") or "").strip(),
+                        part_request,
+                        [_extract_callcenter_id(offer), _selected_group_id(request)],
+                        detail="No tienes permiso para cambiar el estado de esta oferta.",
+                    )
+                if previous_status == OfferStatus.selected:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="No se puede revertir una oferta ya seleccionada.",
+                    )
                 offer.update_status(OfferStatus.pending_approval)
             case offer_status.selected:
+                if request is not None:
+                    from app.dependencies import group_auth
+
+                    group_auth.assert_any_group_membership(
+                        request,
+                        [part_request.creatorGroup, part_request.commissioner_group],
+                        detail="Solo la tienda compradora o su comisionista puede aceptar esta oferta.",
+                    )
                 if _status_value(previous_status) == OfferStatus.pending_changes.value:
                     raise HTTPException(status_code=409, detail="Esta oferta aún es un borrador sin enviar.")
                 req_comm = getattr(part_request, "commissioner_group", None)
@@ -1156,6 +1386,9 @@ def change_offer_status(
                         "updatedAt": part_request.updatedAt,
                     },
                 )
+            case _:
+                if request is not None:
+                    _assert_seller_store_offer_action(request, offer)
 
         offer_json = offer.toJson()
         offer_json.pop('_id')

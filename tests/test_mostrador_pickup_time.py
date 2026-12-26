@@ -76,9 +76,16 @@ def test_pickup_time_without_offset_is_rejected(saved, value):
 
 
 def test_router_forwards_pickup_at(monkeypatch):
+    from types import SimpleNamespace
     from app.routers import MostradorFolioRouter as router
 
     seen = {}
+    req = SimpleNamespace(state=SimpleNamespace(user={"uid": "seller-1"}))
+    monkeypatch.setattr(router.folioService, "assert_folio_access", lambda *a, **k: {})
     monkeypatch.setattr(router.folioService, "order_piece", lambda *a, **k: seen.update(k) or {})
-    router.order_piece("fid", {"piece_id": "p1", "option_index": 0, "delivery_mode": "pickup", "pickup_at": "2026-11-23T23:00:00Z"})
+    router.order_piece(
+        "fid",
+        req,
+        {"piece_id": "p1", "option_index": 0, "delivery_mode": "pickup", "pickup_at": "2026-11-23T23:00:00Z"},
+    )
     assert seen["pickup_at"] == "2026-11-23T23:00:00Z"

@@ -1349,10 +1349,16 @@ def __format_grouped_filters(
     return filters
 
 
-def search(search_argument: str, category: str, sub_category: str, part_type: str):
+def search(
+    search_argument: str,
+    category: str,
+    sub_category: str,
+    part_type: str,
+    group_id: Optional[str] = None,
+):
     try:
         filters = __format_search_arguments(
-            search_argument, category, sub_category, part_type)
+            search_argument, category, sub_category, part_type, group_id=group_id)
         reduced_part_requests = list(
             partRequestRepository.search_reduced(filters))
         __format_reduced_requests(reduced_part_requests)
@@ -1362,50 +1368,71 @@ def search(search_argument: str, category: str, sub_category: str, part_type: st
             status_code=500, detail=f'Error finding reduced requests {e}')
 
 
-def __format_search_arguments(search_argument: str, category: str, sub_category: str, part_type: str):
-    applied_filters = {
+def _group_scope_clause(group_id: str) -> Dict[str, Any]:
+    gid = str(group_id).strip()
+    return {
         "$or": [
-            {
-                "part.tipoParteDescripcion": {
-                    "$regex": search_argument,
-                    "$options": "i"
-                }
-            },
-            {
-                "vehicleInformation.maker": {
-                    "$regex": search_argument,
-                    "$options": "i"
-                }
-            },
-            {
-                "vehicleInformation.model": {
-                    "$regex": search_argument,
-                    "$options": "i"
-                }
-            },
-            {
-                "vehicleInformation.subModel": {
-                    "$regex": search_argument,
-                    "$options": "i"
-                }
-            },
-        ],
-
+            {"creatorGroup": gid},
+            {"commissioner_group": gid},
+            {"subscribedSellers": gid},
+            {"subscribedFollowers": gid},
+        ]
     }
+
+
+def __format_search_arguments(
+    search_argument: str,
+    category: str,
+    sub_category: str,
+    part_type: str,
+    group_id: Optional[str] = None,
+):
+    term = search_argument or ""
+    and_clauses: List[Dict[str, Any]] = [
+        {
+            "$or": [
+                {
+                    "part.tipoParteDescripcion": {
+                        "$regex": term,
+                        "$options": "i"
+                    }
+                },
+                {
+                    "vehicleInformation.maker": {
+                        "$regex": term,
+                        "$options": "i"
+                    }
+                },
+                {
+                    "vehicleInformation.model": {
+                        "$regex": term,
+                        "$options": "i"
+                    }
+                },
+                {
+                    "vehicleInformation.subModel": {
+                        "$regex": term,
+                        "$options": "i"
+                    }
+                },
+            ]
+        }
+    ]
+
+    if group_id and str(group_id).strip():
+        and_clauses.append(_group_scope_clause(group_id))
 
     if category != None:
         categories_array = category.split(',')
-        applied_filters["$and"].append(
+        and_clauses.append(
             {
                 "part.categoria.categoriaDescripcion": {"$in": categories_array}
             }
         )
 
     if sub_category != None:
-        sub_categories_array = sub_category.split(',')
-        for category in sub_categories_array:
-            category.strip()
-        applied_filters["$and"].append(
+        sub_categories_array = [c.strip() for c in sub_category.split(',')]
+        and_clauses.append(
             {
                 "part.subCategoria.subCategoriaDescripcion": {"$in": sub_categories_array}
             }
@@ -1413,12 +1440,12 @@ def __format_search_arguments(search_argument: str, category: str, sub_category:
 
     if part_type != None:
         part_types_array = part_type.split(',')
-        applied_filters["$and"].append(
+        and_clauses.append(
             {
                 "part.tipoParteDescripcion": {"$in": part_types_array}
             }
         )
-    return applied_filters
+    return {"$and": and_clauses}
 
 
 def __format_reduced_requests(part_requests):
@@ -1431,10 +1458,18 @@ def __format_reduced_requests(part_requests):
         part_requests[i] = part_request
 
 
-def build_filter(prop_name: str):
+def build_filter(prop_name: str, group_id: Optional[str] = None):
     try:
-        filter_options = list(
-            partRequestRepository.build_filter(propName=prop_name))
+        if not prop_name or not str(prop_name).strip():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="prop_name es requerido.")
+        if group_id and str(group_id).strip():
+            from app.config import database
+            filter_options = list(
+                database.db["PartRequests"].distinct(prop_name, _group_scope_clause(group_id))
+            )
+        else:
+            filter_options = list(
+                partRequestRepository.build_filter(propName=prop_name))
 
         if (len(filter_options) == 0):
             return []
@@ -1452,6 +1487,8 @@ def build_filter(prop_name: str):
                 "label": filter_option["value"].strftime('%d-%m-%Y'), "value": str(filter_option["value"])}, filter_options))
 
         return filter_options
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f'Error building filter options {e}')
@@ -2519,6 +2556,7 @@ def send_seller_reminder(
     if not part_request_data:
         raise HTTPException(status_code=404, detail="Part request not found")
 
+    resolved_store_name = store_name
     if caller_group_id is not None:
         creator_group = str(part_request_data.get("creatorGroup") or "")
         commissioner_group = str(part_request_data.get("commissioner_group") or "")
@@ -2543,11 +2581,27 @@ def send_seller_reminder(
             str(g)
             for g in (part_request_data.get("subscribedSellers") or [])
             + (part_request_data.get("subscribedFollowers") or [])
+            + (part_request_data.get("commissioner_added_sellers") or [])
             if g
         }
-        pending_group_ids = [str(g) for g in pending_group_ids if str(g) in subscribed]
-        if not pending_group_ids:
+        cleaned_pending = [str(g).strip() for g in pending_group_ids if g and str(g).strip()]
+        if not cleaned_pending:
             return 0
+        unauthorized_targets = [g for g in cleaned_pending if g not in subscribed]
+        if unauthorized_targets:
+            raise HTTPException(
+                status_code=403,
+                detail="Solo puedes enviar recordatorios a tiendas invitadas en esta solicitud.",
+            )
+        pending_group_ids = cleaned_pending
+
+        resolved_store_name = ""
+        if creator_group:
+            creator_group_doc = groupRepository.find_by_id(creator_group)
+            if isinstance(creator_group_doc, dict):
+                resolved_store_name = str(creator_group_doc.get("name") or "").strip()
+        if not resolved_store_name:
+            resolved_store_name = "Una tienda"
 
     # Stores get 15 minutes to answer a new request and an hour after each reminder before the buyer or commissioner
     # can nudge them (the monitor shows the wait).
@@ -2563,7 +2617,7 @@ def send_seller_reminder(
     sent = notification_fanout.fanout_part_request_reminder(
         part_request=formatted,
         pending_group_ids=pending_group_ids,
-        store_name=store_name,
+        store_name=resolved_store_name,
     )
     partRequestRepository.edit_part_request(part_request_id, {"last_reminder_at": now})
     return sent

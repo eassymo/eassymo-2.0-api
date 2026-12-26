@@ -4,7 +4,14 @@ from app.repositories import MostradorFolioRepository as folioRepository
 from app.services import search_terms
 from app.services.CatalogLabelService import record_option_labels
 from app.schemas.MostradorFolio import MostradorFolio, FolioStatus, FolioSource
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
+from app.dependencies.group_auth import (
+    assert_any_group_membership,
+    assert_read_any_group_access,
+    is_super_admin_request,
+    require_authenticated_uid,
+    validate_oid,
+)
 from bson import ObjectId
 from bson.errors import InvalidId
 from datetime import datetime
@@ -1307,6 +1314,81 @@ def assert_folio_claimable_by_caller(
     return doc
 
 
+def _folio_access_scope(
+    doc: dict,
+    *,
+    allow_participant: bool = False,
+    allow_customer: bool = False,
+) -> tuple[List[Optional[str]], List[Optional[str]]]:
+    allowed_groups: List[Optional[str]] = [doc.get("origin_group_id")]
+    allowed_uids: List[Optional[str]] = []
+    if allow_participant:
+        for shop in doc.get("participant_shops") or []:
+            if isinstance(shop, dict) and shop.get("eassymo") and shop.get("group_id"):
+                allowed_groups.append(shop.get("group_id"))
+    if allow_customer:
+        customer = doc.get("customer") or {}
+        if isinstance(customer, dict):
+            if customer.get("group_id"):
+                allowed_groups.append(customer.get("group_id"))
+            if customer.get("type") != "guest" and customer.get("user_uid"):
+                allowed_uids.append(customer.get("user_uid"))
+    return allowed_groups, allowed_uids
+
+
+def assert_folio_access(
+    request: Request,
+    folio_id: str,
+    *,
+    write: bool,
+    allow_participant: bool = False,
+    allow_customer: bool = False,
+) -> dict:
+    """Validate folio_id (400), load folio (404), and enforce caller access (401/403)."""
+    validated_id = validate_oid(folio_id, "folio_id")
+    doc = folioRepository.find_by_id(validated_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail="Folio not found")
+    allowed_groups, allowed_uids = _folio_access_scope(
+        doc,
+        allow_participant=allow_participant,
+        allow_customer=allow_customer,
+    )
+    if write:
+        assert_any_group_membership(
+            request,
+            allowed_groups,
+            allowed_uids=allowed_uids,
+            detail="No tienes permiso para modificar este folio.",
+        )
+    else:
+        assert_read_any_group_access(
+            request,
+            allowed_groups,
+            allowed_uids=allowed_uids,
+            detail="No tienes acceso a este folio.",
+        )
+    return doc
+
+
+def assert_order_pickup_access(request: Request, order_id: str) -> dict:
+    """Validate order_id (400), load order (404), and enforce seller/buyer membership (401/403)."""
+    from app.repositories import OrderRepository as orderRepository
+
+    validated_id = validate_oid(order_id, "order_id")
+    order_doc = orderRepository.find_one({"_id": ObjectId(validated_id)})
+    if not order_doc:
+        raise HTTPException(status_code=404, detail="Order not found")
+    offer = order_doc.get("offer") or {}
+    seller_gid = offer.get("group_id") if isinstance(offer, dict) else None
+    assert_any_group_membership(
+        request,
+        [seller_gid, order_doc.get("group")],
+        detail="No tienes permiso para confirmar la recolección de esta orden.",
+    )
+    return order_doc
+
+
 def claim_owner(
     folio_id: str,
     uid: str,
@@ -2531,18 +2613,12 @@ def claim_account(
 
     _ensure_platform_user(uid, name, phone)
     group_id = _resolve_existing_group_id(uid, _GROUP_TYPE_BUYER)
+    _require_not_claimed_by_other(doc, uid, group_id, allow_guest_reassign=True)
 
     if group_id:
-        _require_not_claimed_by_other(doc, uid, group_id, allow_guest_reassign=True)
         return _link_folio_to_customer(
             folio_id, doc, uid, name or group_name, phone, group_id
         )
-
-    if _is_claimed(doc):
-        customer = doc.get("customer") or {}
-        if customer.get("type") != "guest":
-            if customer.get("user_uid") and str(customer.get("user_uid")) != str(uid):
-                raise HTTPException(status_code=409, detail="El folio ya tiene dueño")
 
     customer = {
         "type": "eassymo",
@@ -2582,6 +2658,7 @@ def create_taller_account(
 
     _ensure_platform_user(uid, name, phone)
     group_id = _resolve_existing_group_id(uid, _GROUP_TYPE_SELLER)
+    _require_not_claimed_by_other(doc, uid, group_id, allow_guest_reassign=True)
 
     if group_id:
         notifications = _migrate_guest_notifications(folio_id, uid, group_id)
@@ -4151,12 +4228,36 @@ def _part_request_to_import(pr_doc: dict) -> dict:
     }
 
 
-def resolve_import(code: str) -> dict:
-    """
-    'Existente' import resolver. Detects what a folio code / QR payload refers to and
-    returns a normalized envelope { type, data }: a Mostrador folio, a buyer
-    pending_cart, or a marketplace PartRequest (single or grouped by specific_order_uid).
-    """
+def _assert_import_doc_access(request: Request, doc_type: str, raw_doc: dict) -> None:
+    allowed_groups: List[Optional[str]] = []
+    allowed_uids: List[Optional[str]] = []
+    if doc_type == "mostrador_folio":
+        allowed_groups, allowed_uids = _folio_access_scope(
+            raw_doc, allow_participant=True, allow_customer=True
+        )
+    elif doc_type in ("part_request", "part_request_group"):
+        allowed_groups.append(raw_doc.get("creatorGroup"))
+        allowed_groups.append(raw_doc.get("commissioner_group"))
+        for field in ("subscribedSellers", "subscribedFollowers"):
+            subscribed = raw_doc.get(field) or []
+            if isinstance(subscribed, (list, tuple, set)):
+                allowed_groups.extend(subscribed)
+        if raw_doc.get("creatorUser"):
+            allowed_uids.append(raw_doc.get("creatorUser"))
+    elif doc_type == "pending_cart":
+        allowed_groups.append(raw_doc.get("group_id"))
+        if raw_doc.get("user_uid"):
+            allowed_uids.append(raw_doc.get("user_uid"))
+
+    assert_read_any_group_access(
+        request,
+        allowed_groups,
+        allowed_uids=allowed_uids,
+        detail="No tienes acceso a este folio.",
+    )
+
+
+def _resolve_import(code: str, *, request: Optional[Request] = None) -> dict:
     from app.repositories import PartRequestRepository as partRequestRepository
     from app.repositories import PendingCartRepository as pendingCartRepository
 
@@ -4167,19 +4268,27 @@ def resolve_import(code: str) -> dict:
     # 1) Mostrador folio (short human code, then share token)
     doc = folioRepository.find_by_folio_code(code) or folioRepository.find_by_folio_code(code.upper())
     if doc:
+        if request is not None:
+            _assert_import_doc_access(request, "mostrador_folio", doc)
         return {"type": "mostrador_folio", "data": _hydrate(doc)}
     doc = folioRepository.find_by_share_token(code)
     if doc:
+        if request is not None:
+            _assert_import_doc_access(request, "mostrador_folio", doc)
         return {"type": "mostrador_folio", "data": _hydrate(doc)}
 
     # 2) By ObjectId: a marketplace PartRequest or a buyer pending_cart
-    is_object_id = len(code) == 24
+    is_object_id = ObjectId.is_valid(code)
     if is_object_id:
-        pr = partRequestRepository.find_by_id(code)
+        pr = partRequestRepository.find_one_by_id(code)
         if pr:
+            if request is not None:
+                _assert_import_doc_access(request, "part_request", pr)
             return {"type": "part_request", "data": _part_request_to_import(pr)}
         cart = pendingCartRepository.find_by_id(code)
         if cart:
+            if request is not None:
+                _assert_import_doc_access(request, "pending_cart", cart)
             pieces = [_normalize_part_to_piece(p, i) for i, p in enumerate(cart.get("part_list") or [])]
             return {"type": "pending_cart", "data": {
                 "vehicle": None,
@@ -4192,7 +4301,9 @@ def resolve_import(code: str) -> dict:
     if grouped:
         pieces: List[dict] = []
         vehicle = None
-        for i, pr in enumerate(grouped):
+        for pr in grouped:
+            if request is not None:
+                _assert_import_doc_access(request, "part_request_group", pr)
             imported = _part_request_to_import(pr)
             vehicle = vehicle or imported.get("vehicle")
             pieces.extend(imported["pieces"])
@@ -4203,3 +4314,19 @@ def resolve_import(code: str) -> dict:
         }}
 
     raise HTTPException(status_code=404, detail="No request found for that code")
+
+
+def resolve_import(code: str) -> dict:
+    """
+    'Existente' import resolver. Detects what a folio code / QR payload refers to and
+    returns a normalized envelope { type, data }: a Mostrador folio, a buyer
+    pending_cart, or a marketplace PartRequest (single or grouped by specific_order_uid).
+    """
+    return _resolve_import(code)
+
+
+def resolve_import_for_request(code: str, request: Request) -> dict:
+    """Authorized import resolver: verifies read access against unstripped owner fields per record."""
+    if not is_super_admin_request(request):
+        require_authenticated_uid(request)
+    return _resolve_import(code, request=request)

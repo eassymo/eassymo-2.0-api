@@ -7,6 +7,7 @@ from app.dependencies.associate_auth import exc_detail, validate_object_id
 from app.repositories import (
     CallCenterConnectionRepository,
     GroupRepository,
+    PartRequestRepository,
     RequestStatusByGroupRepository,
 )
 from app.schemas.RequestStatusByGroup import RequestStatusByGroup
@@ -67,15 +68,49 @@ def insert(request: Request, payload: RequestStatusByGroup = Body(None)):
 @requestStatusByGroupRouter.get("/", response_model=RequestStatusByGroup)
 @requestStatusByGroupRouter.get("", include_in_schema=False)
 def find_by_group_and_request_id(
+    request: Request,
     group_id: Optional[str] = Query(None, title="group_id"),
-    request_id: Optional[str] = Query(None, title="request_id")
+    request_id: Optional[str] = Query(None, title="request_id"),
 ):
-    response = RequestStatusByGroupService.find_by_group_and_request_id(group_id, request_id)
+    try:
+        if not group_auth.is_super_admin_request(request):
+            group_auth.require_authenticated_uid(request)
+        clean_gid = group_auth.validate_oid(group_id, "group_id") if group_id and str(group_id).strip() else None
+        clean_rid = group_auth.validate_oid(request_id, "request_id") if request_id and str(request_id).strip() else None
+        if not group_auth.is_super_admin_request(request):
+            if clean_gid:
+                group_auth.assert_read_group_access(request, clean_gid)
+            elif clean_rid:
+                part_request = PartRequestRepository.find_one_by_id(clean_rid)
+                if not part_request:
+                    raise HTTPException(
+                        status_code=status.HTTP_404_NOT_FOUND,
+                        detail="Solicitud no encontrada.",
+                    )
+                group_auth.assert_read_any_group_access(
+                    request,
+                    [
+                        part_request.get("creatorGroup"),
+                        part_request.get("commissioner_group"),
+                    ],
+                    detail="No tienes acceso a esta solicitud.",
+                )
+            else:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Debes indicar una tienda o solicitud autorizada.",
+                )
+        response = RequestStatusByGroupService.find_by_group_and_request_id(
+            clean_gid if clean_gid is not None else group_id,
+            clean_rid if clean_rid is not None else request_id,
+        )
 
-    if response:
-        response = response.toJson()
+        if response:
+            response = response.toJson()
 
-    return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
+        return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))
+    except HTTPException as exc:
+        return _http_error(exc)
 
 
 @requestStatusByGroupRouter.put("/{id}", response_model=RequestStatusByGroup)
@@ -83,17 +118,19 @@ def update(request: Request, id: str, payload: RequestStatusByGroup = Body(None)
     try:
         status_id = validate_object_id(id, "id")
         existing = RequestStatusByGroupRepository.find_by_id(status_id)
-        target_gid = existing.group_id if existing else getattr(payload, "group_id", None)
-        _assert_seller_can_mutate_status(request, target_gid)
-        if existing is not None:
-            payload_gid = getattr(payload, "group_id", None)
-            if payload_gid is not None and str(payload_gid).strip():
-                cleaned_payload_gid = validate_object_id(payload_gid, "group_id")
-                if cleaned_payload_gid != str(existing.group_id).strip():
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="No puedes reasignar el estado a otra tienda.",
-                    )
+        if existing is None:
+            selected_group = getattr(request.state, "groupSelected", None) or request.headers.get("groupselected")
+            _assert_seller_can_mutate_status(request, getattr(payload, "group_id", None) or selected_group)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estado no encontrado.")
+        _assert_seller_can_mutate_status(request, existing.group_id)
+        payload_gid = getattr(payload, "group_id", None)
+        if payload_gid is not None and str(payload_gid).strip():
+            cleaned_payload_gid = validate_object_id(payload_gid, "group_id")
+            if cleaned_payload_gid != str(existing.group_id).strip():
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="No puedes reasignar el estado a otra tienda.",
+                )
         response = RequestStatusByGroupService.update(status_id, payload)
 
         if response:
@@ -109,12 +146,12 @@ def delete(request: Request, id: str):
     try:
         status_id = validate_object_id(id, "id")
         existing = RequestStatusByGroupRepository.find_by_id(status_id)
-        if existing is not None:
-            _assert_seller_can_mutate_status(request, existing.group_id)
-        else:
+        if existing is None:
             # Still block unauthenticated and callcenter callers even if id does not exist.
             selected_group = getattr(request.state, "groupSelected", None) or request.headers.get("groupselected")
             _assert_seller_can_mutate_status(request, selected_group)
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Estado no encontrado.")
+        _assert_seller_can_mutate_status(request, existing.group_id)
         response = RequestStatusByGroupService.delete(status_id)
 
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(jsonable_encoder(response)))

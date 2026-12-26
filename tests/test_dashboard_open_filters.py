@@ -219,7 +219,8 @@ def test_counts_route_returns_wrapped_body_and_precedes_id_routes():
 def test_grouped_route_passes_state():
     from app.routers.PartRequestRouter import find_grouped
 
-    with patch.object(svc, "find_grouped", return_value={"data": []}) as grouped:
+    with patch.object(svc, "find_grouped", return_value={"data": []}) as grouped, \
+            patch("app.routers.PartRequestRouter.check_group_scope"):
         find_grouped(MagicMock(), "g1", "2", None, None, None, None, None, 1, 10, "sent", True)
     assert grouped.call_args.kwargs.get("state") == "sent"
     assert grouped.call_args.kwargs.get("open_only") is True

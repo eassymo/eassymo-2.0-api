@@ -1,5 +1,6 @@
 from fastapi.responses import JSONResponse, Response
-from fastapi import APIRouter, Query, status, HTTPException, Path, Request
+from fastapi import APIRouter, Depends, Query, status, HTTPException, Path, Request
+from app.dependencies.super_admin import require_super_admin
 from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_response
 from app.services import WhatsappService as whatsAppService
 from app.services.WhatsappInboundService import WhatsappInboundService
@@ -44,7 +45,8 @@ async def inbound_whatsapp(request: Request):
 
 @whatsAppRouter.get("/status/{message_sid}", tags=["WhatsApp"])
 def check_message_status(
-    message_sid: str = Path(..., description="The SID of the message to check")
+    message_sid: str = Path(..., description="The SID of the message to check"),
+    _admin: dict = Depends(require_super_admin),
 ):
 
     try:

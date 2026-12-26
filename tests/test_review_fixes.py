@@ -30,10 +30,12 @@ def test_a_save_that_lost_the_race_to_a_cancel_is_a_409():
     doc = _doc(status="WAITING_FOR_CONFIRMATION")
     doc["status_history"] = []
     with patch.object(OrderService.orderRepository, "find_by_id", return_value=[doc]), \
+         patch.object(OrderService, "_user_uid_in_group", return_value=True), \
          patch.object(OrderService.orderRepository, "edit", return_value=None) as edit, \
          patch("app.services.notification_fanout.fanout_order_status_change") as fanout:
         with pytest.raises(HTTPException) as exc:
-            OrderService.change_order_status(str(OID), "CONFIRMED", None, None, None)
+            OrderService.change_order_status(str(OID), "CONFIRMED", None, None, None,
+                                             requesting_user_uid="seller-uid", is_super_admin=True)
     assert exc.value.status_code == 409
     assert edit.call_args.kwargs.get("unless_canceled") is True
     fanout.assert_not_called()

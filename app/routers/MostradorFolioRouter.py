@@ -14,11 +14,13 @@ from app.services import WhatsappFolioThreadService as whatsappThreadService
 from app.services.VehiculoPartesService import search_partes_paginator
 from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_response
 from app.dependencies.group_auth import (
+    assert_any_group_membership,
     assert_group_membership,
+    is_super_admin_request,
     optional_verified_claims,
     require_authenticated_uid,
     require_group_membership_from_header,
-    require_verified_bearer_uid,
+    validate_oid,
 )
 from app.utils.firebase_admin import verify_firebase_token
 import logging
@@ -90,8 +92,17 @@ def _signed_in_uid(request: Request) -> Optional[str]:
 @mostradorRouter.post("/", include_in_schema=False)
 def create(request: Request, data: dict = Body(...), groupselected: str = Header(None)):
     try:
-        uid = (request.state.user or {}).get("uid") if hasattr(request.state, "user") else None
-        response = folioService.create(data, uid, groupselected)
+        require_authenticated_uid(request)
+        raw_origin = data.get("origin_group_id") if isinstance(data, dict) else None
+        clean_origin = str(raw_origin).strip() if raw_origin is not None else ""
+        origin_gid = validate_oid(clean_origin or groupselected, "origin_group_id")
+        uid = assert_any_group_membership(
+            request,
+            [origin_gid],
+            detail="No tienes permiso para crear folios en esta tienda.",
+        )
+        data["origin_group_id"] = origin_gid
+        response = folioService.create(data, uid, origin_gid)
         return JSONResponse(status_code=status.HTTP_201_CREATED, content=get_successful_response(response))
     except Exception as e:
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
@@ -126,9 +137,9 @@ def list_orphan_folios(request: Request, groupselected: str = Header(None)):
 
 
 @mostradorRouter.get("/by-folio/{folio_code}", description="Import resolver: load a folio/cart/request by code")
-def get_by_folio(folio_code: str):
+def get_by_folio(folio_code: str, request: Request):
     try:
-        response = folioService.resolve_import(folio_code)
+        response = folioService.resolve_import_for_request(folio_code, request)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
@@ -549,8 +560,15 @@ def _close_review_action(request: Request, folio_id: str, group_id: Optional[str
 @mostradorRouter.get("/{folio_id}/for-group", description="Invited Eassymo group: visibility-scoped folio view")
 def get_for_group(folio_id: str, request: Request, groupselected: str = Header(None)):
     try:
-        response = folioService.get_for_group(folio_id, groupselected)
-        _close_review_action(request, folio_id, groupselected)
+        caller_uid = require_authenticated_uid(request)
+        folio_id = validate_oid(folio_id, "folio_id")
+        if not groupselected or not str(groupselected).strip():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="groupselected is required")
+        gid = validate_oid(groupselected, "groupselected")
+        if not is_super_admin_request(request):
+            assert_group_membership(caller_uid, gid)
+        response = folioService.get_for_group(folio_id, gid)
+        _close_review_action(request, folio_id, gid)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
@@ -560,9 +578,16 @@ def get_for_group(folio_id: str, request: Request, groupselected: str = Header(N
     "/{folio_id}/whatsapp-thread",
     description="Seller: chronological WhatsApp burst that formed this folio",
 )
-def get_whatsapp_thread(folio_id: str, groupselected: str = Header(None)):
+def get_whatsapp_thread(folio_id: str, request: Request, groupselected: str = Header(None)):
     try:
-        response = whatsappThreadService.get_whatsapp_thread(folio_id, groupselected)
+        caller_uid = require_authenticated_uid(request)
+        folio_id = validate_oid(folio_id, "folio_id")
+        if not groupselected or not str(groupselected).strip():
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="groupselected is required")
+        gid = validate_oid(groupselected, "groupselected")
+        if not is_super_admin_request(request):
+            assert_group_membership(caller_uid, gid)
+        response = whatsappThreadService.get_whatsapp_thread(folio_id, gid)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return JSONResponse(status_code=_err_status(e), content=get_unsuccessful_response(e))
@@ -586,6 +611,9 @@ def claim_owner(folio_id: str, request: Request, groupselected: str = Header(Non
 @mostradorRouter.get("/{folio_id}", description="Get a folio by id")
 def get_one(folio_id: str, request: Request, groupselected: Optional[str] = Header(None)):
     try:
+        folioService.assert_folio_access(
+            request, folio_id, write=False, allow_participant=True, allow_customer=True
+        )
         response = folioService.get(folio_id)
         _close_review_action(request, folio_id, groupselected)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
@@ -604,8 +632,15 @@ def patch(folio_id: str, request: Request, data: dict = Body(...)):
 
 
 @mostradorRouter.post("/{folio_id}/shop-pieces", description="Origin or invited shop: add a piece while bidding")
-def add_shop_piece(folio_id: str, data: dict = Body(...), groupselected: str = Header(None)):
+def add_shop_piece(folio_id: str, request: Request, data: dict = Body(...), groupselected: str = Header(None)):
     try:
+        folioService.assert_folio_access(request, folio_id, write=True, allow_participant=True)
+        if groupselected and str(groupselected).strip():
+            assert_any_group_membership(
+                request,
+                [str(groupselected).strip()],
+                detail="No perteneces a la tienda seleccionada.",
+            )
         response = folioService.add_piece_by_shop(folio_id, groupselected, data)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
@@ -613,8 +648,15 @@ def add_shop_piece(folio_id: str, data: dict = Body(...), groupselected: str = H
 
 
 @mostradorRouter.post("/{folio_id}/group-options", description="Invited Eassymo group: submit options for a piece")
-def submit_group_options(folio_id: str, data: dict = Body(...), groupselected: str = Header(None)):
+def submit_group_options(folio_id: str, request: Request, data: dict = Body(...), groupselected: str = Header(None)):
     try:
+        folioService.assert_folio_access(request, folio_id, write=True, allow_participant=True)
+        if groupselected and str(groupselected).strip():
+            assert_any_group_membership(
+                request,
+                [str(groupselected).strip()],
+                detail="No perteneces a la tienda seleccionada.",
+            )
         response = folioService.submit_group_options(
             folio_id,
             piece_id=data.get("piece_id"),
@@ -634,9 +676,17 @@ def confirm_guest_option(
     folio_id: str,
     piece_id: str,
     option_index: int,
+    request: Request,
     groupselected: str = Header(None),
 ):
     try:
+        folioService.assert_folio_access(request, folio_id, write=True, allow_participant=True)
+        if groupselected and str(groupselected).strip():
+            assert_any_group_membership(
+                request,
+                [str(groupselected).strip()],
+                detail="No perteneces a la tienda seleccionada.",
+            )
         response = folioService.confirm_guest_option(
             folio_id,
             piece_id,
@@ -649,13 +699,28 @@ def confirm_guest_option(
 
 
 @mostradorRouter.post("/{folio_id}/options", description="A shop submits/updates its options on a piece (Offer Creator)")
-def submit_options(folio_id: str, data: dict = Body(...), groupselected: str = Header(None)):
+def submit_options(folio_id: str, request: Request, data: dict = Body(...), groupselected: str = Header(None)):
     try:
+        doc = folioService.assert_folio_access(request, folio_id, write=True, allow_participant=True)
+        clean_body_shop = str(data.get("shop_id") or "").strip()
+        clean_header_group = str(groupselected or "").strip()
+        effective_shop_id = clean_body_shop or clean_header_group
+        if not effective_shop_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="shop_id o groupselected requerido.",
+            )
+        effective_shop_id = validate_oid(effective_shop_id, "shop_id")
+        assert_any_group_membership(
+            request,
+            [doc.get("origin_group_id"), effective_shop_id],
+            detail="No tienes permiso para enviar opciones en nombre de esa tienda.",
+        )
         response = folioService.submit_shop_options(
             folio_id,
             piece_id=data.get("piece_id"),
             options=data.get("options", []),
-            shop_id=data.get("shop_id") or groupselected,
+            shop_id=effective_shop_id,
             shop_name=data.get("shop_name"),
             captured_by_buyer=bool(data.get("captured_by_buyer", False)),
         )
@@ -667,6 +732,7 @@ def submit_options(folio_id: str, data: dict = Body(...), groupselected: str = H
 @mostradorRouter.post("/{folio_id}/invite-shop", description="Invite another shop (or temp shop) to quote a folio")
 def invite_shop(folio_id: str, request: Request, data: dict = Body(...)):
     try:
+        folioService.assert_folio_access(request, folio_id, write=True, allow_customer=True)
         response = folioService.invite_shop(
             folio_id,
             group_id=data.get("group_id"),
@@ -700,8 +766,9 @@ def customer_name(folio_id: str, request: Request, data: dict = Body(...)):
     "/{folio_id}/customer-ready",
     description="Seller: let the customer look at this list. Does not open ordering.",
 )
-def mark_customer_ready(folio_id: str, data: dict = Body(default={})):
+def mark_customer_ready(folio_id: str, request: Request, data: dict = Body(default={})):
     try:
+        folioService.assert_folio_access(request, folio_id, write=True)
         response = folioService.mark_customer_ready(
             folio_id,
             share_prices=data.get("share_prices"),
@@ -825,6 +892,7 @@ def order_batch(folio_id: str, request: Request, data: dict = Body(...)):
 @mostradorRouter.post("/{folio_id}/share", description="Share a folio with the customer (returns share links + notification)")
 def share(folio_id: str, request: Request, data: dict = Body(default={})):
     try:
+        folioService.assert_folio_access(request, folio_id, write=True)
         response = folioService.share(
             folio_id,
             customer=data.get("customer"),
@@ -840,8 +908,9 @@ def share(folio_id: str, request: Request, data: dict = Body(default={})):
 
 
 @mostradorRouter.post("/{folio_id}/order", description="Order a piece by choosing one of its options")
-def order_piece(folio_id: str, data: dict = Body(...)):
+def order_piece(folio_id: str, request: Request, data: dict = Body(...)):
     try:
+        folioService.assert_folio_access(request, folio_id, write=True, allow_customer=True)
         response = folioService.order_piece(
             folio_id,
             piece_id=data.get("piece_id"),
@@ -857,8 +926,9 @@ def order_piece(folio_id: str, data: dict = Body(...)):
 
 
 @mostradorRouter.delete("/{folio_id}/order/{piece_id}", description="Remove the order from a piece")
-def unorder_piece(folio_id: str, piece_id: str):
+def unorder_piece(folio_id: str, piece_id: str, request: Request):
     try:
+        folioService.assert_folio_access(request, folio_id, write=True, allow_customer=True)
         response = folioService.unorder_piece(folio_id, piece_id)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
@@ -866,8 +936,9 @@ def unorder_piece(folio_id: str, piece_id: str):
 
 
 @mostradorRouter.post("/{folio_id}/confirm", description="Confirm ordered pieces -> create in-person Orders")
-def confirm(folio_id: str):
+def confirm(folio_id: str, request: Request):
     try:
+        folioService.assert_folio_access(request, folio_id, write=True, allow_customer=True)
         response = folioService.confirm(folio_id)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
@@ -875,8 +946,9 @@ def confirm(folio_id: str):
 
 
 @mostradorRouter.post("/{folio_id}/deliver", description="Mark all ordered pieces as delivered (in-person handoff)")
-def deliver_ordered_pieces(folio_id: str):
+def deliver_ordered_pieces(folio_id: str, request: Request):
     try:
+        folioService.assert_folio_access(request, folio_id, write=True)
         response = folioService.complete_in_person_delivery(folio_id)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
@@ -884,8 +956,9 @@ def deliver_ordered_pieces(folio_id: str):
 
 
 @mostradorRouter.post("/order/{order_id}/pickup", description="Confirm in-person pickup (signature + received-by)")
-def confirm_pickup(order_id: str, data: dict = Body(...)):
+def confirm_pickup(order_id: str, request: Request, data: dict = Body(...)):
     try:
+        folioService.assert_order_pickup_access(request, order_id)
         response = folioService.confirm_pickup(
             order_id,
             signature_url=data.get("delivery_customer_signature_url"),
@@ -956,8 +1029,9 @@ def finish_claim(folio_id: str, request: Request, data: dict = Body(...)):
 
 
 @mostradorRouter.post("/{folio_id}/link-customer", description="Link an existing Eassymo customer by phone")
-def link_customer(folio_id: str, data: dict = Body(...)):
+def link_customer(folio_id: str, request: Request, data: dict = Body(...)):
     try:
+        folioService.assert_folio_access(request, folio_id, write=True)
         response = folioService.link_existing_customer(folio_id, phone=data.get("phone"))
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
@@ -965,8 +1039,9 @@ def link_customer(folio_id: str, data: dict = Body(...)):
 
 
 @mostradorRouter.post("/{folio_id}/assign-group", description="Assign folio to a buyer business group and materialize PartRequests")
-def assign_group(folio_id: str, data: dict = Body(...)):
+def assign_group(folio_id: str, request: Request, data: dict = Body(...)):
     try:
+        folioService.assert_folio_access(request, folio_id, write=True)
         response = folioService.assign_to_group(
             folio_id,
             group_id=data.get("group_id"),

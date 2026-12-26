@@ -279,9 +279,11 @@ def test_join_shadow_mode_joins_every_part():
 
 
 def test_join_router_answers_409_request_full():
+    from types import SimpleNamespace
     repo = FakeReachRepo(wide_used=2)
+    req = SimpleNamespace(state=SimpleNamespace(user={"uid": "u-admin", "super_admin": True}), headers={})
     with JoinWorld(repo, [_doc(A, 20, EXH_CAPPED_20)]):
-        resp = router.join_seller_to_part_request({"specific_order_uid": PARENT, "new_seller_group_id": "s"})
+        resp = router.join_seller_to_part_request(req, {"specific_order_uid": PARENT, "new_seller_group_id": "65f1a2b3c4d5e6f7a8b9c099"})
     assert resp.status_code == 409
     assert json.loads(resp.body)["code"] == "request_full"
 
