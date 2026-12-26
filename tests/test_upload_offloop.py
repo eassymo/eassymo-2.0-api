@@ -14,8 +14,12 @@ from app.factories import AwsFactory
 from app.routers import AdminRouter, MostradorFolioRouter, PhotoRouter
 from app.services import UploadPictureService as svc
 
+from PIL import Image
+
 BUCKET = "bucket"
-PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 1000
+_buf = io.BytesIO()
+Image.new("RGB", (2, 2), (1, 119, 217)).save(_buf, format="PNG")
+PNG = _buf.getvalue()
 BOUNDARY = "xBOUNDARYx"
 
 
@@ -122,19 +126,19 @@ def test_upload_urls_unchanged(s3):
     result = svc.upload_user_photos([_file()], "u1")
     assert re.match(r"^https://bucket\.s3\.amazonaws\.com/[0-9a-f-]{36}-a\.png$", result["body"][0])
     assert result["message:"] == "OK"
-    args, kwargs = s3.upload_fileobj.call_args
+    args, kwargs = s3.upload_fileobj.call_args_list[0]
     assert "ExtraArgs" not in kwargs and len(args) == 3 and args[1] == BUCKET
     assert s3.inserted == [{"fileName": "a.png", "url": result["body"][0], "userId": "u1"}]
 
     s3.upload_fileobj.reset_mock()
     guest = svc.upload_guest_photos([_file()], "tok")
     assert re.match(r"^https://bucket\.s3\.amazonaws\.com/guest/tok/[0-9a-f-]{36}-a\.png$", guest["body"][0])
-    assert s3.upload_fileobj.call_args.kwargs["ExtraArgs"] == {"ContentType": "image/png"}
+    assert s3.upload_fileobj.call_args_list[0].kwargs["ExtraArgs"] == {"ContentType": "image/png"}
 
     s3.upload_fileobj.reset_mock()
     tube = svc.upload_tube_photos([_file()], "tok")
     assert re.match(r"^https://bucket\.s3\.amazonaws\.com/tube/tok/[0-9a-f-]{36}-a\.png$", tube["body"][0])
-    assert s3.upload_fileobj.call_args.kwargs["ExtraArgs"] == {"ContentType": "image/png"}
+    assert s3.upload_fileobj.call_args_list[0].kwargs["ExtraArgs"] == {"ContentType": "image/png"}
     assert len(s3.inserted) == 1  # only user photos hit the Photos collection
 
 

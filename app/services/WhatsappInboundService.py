@@ -21,6 +21,17 @@ SKIP_MESSAGE_TYPES = frozenset({"reaction", "system", "unknown"})
 MEDIA_TYPES = frozenset({"image", "video", "audio", "document", "sticker"})
 
 
+def _is_prod() -> bool:
+    return os.getenv("ENVIRONMENT", "").lower() in ("production", "prod") or (
+        os.getenv("RAILWAY_ENVIRONMENT", "").lower() == "production"
+    )
+
+
+def _mask_phone(value: Any) -> str:
+    digits = "".join(ch for ch in str(value or "") if ch.isdigit())
+    return f"***{digits[-4:]}" if len(digits) >= 4 else "***"
+
+
 class WhatsappInboundService:
     def __init__(self) -> None:
         self.app_secret = os.getenv("WHATSAPP_APP_SECRET", "").strip()
@@ -68,10 +79,15 @@ class WhatsappInboundService:
 
     def validate_signature(self, request: Request, raw_body: bytes) -> None:
         if self.skip_signature:
-            logger.warning(
-                "WHATSAPP_WEBHOOK_SKIP_SIGNATURE enabled; skipping Meta signature check"
-            )
-            return
+            if _is_prod():
+                logger.warning(
+                    "WHATSAPP_WEBHOOK_SKIP_SIGNATURE ignored in production; enforcing Meta signature check"
+                )
+            else:
+                logger.warning(
+                    "WHATSAPP_WEBHOOK_SKIP_SIGNATURE enabled; skipping Meta signature check"
+                )
+                return
 
         if not self.app_secret:
             raise HTTPException(
@@ -240,7 +256,7 @@ class WhatsappInboundService:
             logger.info(
                 "Stored inbound WhatsApp message_sid=%s from=%s",
                 payload["message_sid"],
-                payload.get("from_number"),
+                _mask_phone(payload.get("from_number")),
             )
         else:
             logger.info(
@@ -282,7 +298,7 @@ class WhatsappInboundService:
         except HTTPException as exc:
             logger.error(
                 "Failed to send inbound ack to %s: %s",
-                to_number,
+                _mask_phone(to_number),
                 exc.detail,
             )
 
@@ -319,7 +335,7 @@ class WhatsappInboundService:
             self.intake_processor.flush_if_ready(from_number, generation)
         except Exception as orig:
             logger.exception(
-                "WhatsApp debounced flush failed for %s: %s", from_number, orig
+                "WhatsApp debounced flush failed for %s: %s", _mask_phone(from_number), orig
             )
 
     def handle_inbound(

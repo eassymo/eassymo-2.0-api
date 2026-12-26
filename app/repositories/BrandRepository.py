@@ -1,3 +1,5 @@
+import re
+
 from app.config import database
 from app.schemas.Brand import Brand
 
@@ -9,6 +11,6 @@ def insert(brand: Brand):
 
 def find_by_label(label: str):
     return database.db["Brands"].find({"label": {
-        "$regex": label,
+        "$regex": re.escape(label or ""),
         "$options": "i"
     }})

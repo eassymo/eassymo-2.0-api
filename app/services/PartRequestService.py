@@ -1387,7 +1387,9 @@ def __format_search_arguments(
     part_type: str,
     group_id: Optional[str] = None,
 ):
-    term = search_argument or ""
+    import re
+
+    term = re.escape(search_argument or "")
     and_clauses: List[Dict[str, Any]] = [
         {
             "$or": [
