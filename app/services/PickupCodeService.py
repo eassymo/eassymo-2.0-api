@@ -11,8 +11,11 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, NamedTuple, Optional
 
+from fastapi import HTTPException
+
 from app.repositories import GroupRepository as groupRepository
 from app.repositories import PickupCodeRepository as repo
+from app.repositories.PickupCodeRepository import decrypt_code as _decrypt_code
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +97,8 @@ def get_code_for_store(
     if not is_member:
         return None
     found = repo.find(str(order_doc.get("_id")))
-    return (found or {}).get("code")
+    reader = getattr(repo, "decrypt_code", _decrypt_code)
+    return reader(found)
 
 
 def _alert_store_guessing(order_id: str) -> None:
@@ -121,7 +125,15 @@ def verify_code(order_id: str, code: str, now: Optional[datetime] = None) -> Ver
     if locked_until is not None and now < locked_until:
         return VerifyResult("locked", retry_at=locked_until)
 
-    if hmac.compare_digest(str(code or ""), str(doc.get("code") or "")):
+    reader = getattr(repo, "decrypt_code", _decrypt_code)
+    expected = reader(doc)
+    if expected is None and doc.get("code_enc"):
+        logger.error("Could not decrypt pickup code for order %s", order_id)
+        raise HTTPException(
+            status_code=503,
+            detail="No pudimos verificar el código en este momento. Intenta de nuevo.",
+        )
+    if expected is not None and hmac.compare_digest(str(code or ""), str(expected)):
         return VerifyResult("ok")
 
     updated = repo.record_wrong_attempt(order_id) or doc

@@ -12,8 +12,16 @@ from datetime import datetime, timezone
 from app.authz import grant_keys
 from app.dependencies import group_auth
 from app.dependencies.associate_auth import validate_object_id
-from app.dependencies.group_auth import assert_read_any_group_access, assert_read_group_access
+from app.dependencies.group_auth import (
+    assert_any_group_membership,
+    assert_read_any_group_access,
+    assert_read_group_access,
+    is_super_admin_request,
+    require_authenticated_uid,
+    validate_oid,
+)
 from app.dependencies.group_scope import check_group_scope
+from app.middleware.rate_limit import rate_limit_dependency
 from app.services import RouteService, authz
 
 partRequestRouter = APIRouter(prefix="/partRequest")
@@ -231,8 +239,6 @@ def vehicles_available_in_requests(
         None, title="group_role", description="current logged in role")
 ):
     try:
-        from app.dependencies.group_auth import assert_read_any_group_access, assert_read_group_access
-
         if request is not None:
             if group_id and str(group_id).strip():
                 assert_read_group_access(request, group_id)
@@ -375,7 +381,11 @@ def find_vehicle_requests_with_offers(
         return error_json_response(e)
 
 
-@partRequestRouter.get("/{part_request_id}/buyer-route", response_description="Driving route from the selected store to the buyer")
+@partRequestRouter.get(
+    "/{part_request_id}/buyer-route",
+    response_description="Driving route from the selected store to the buyer",
+    dependencies=[Depends(rate_limit_dependency("part_request_buyer_route", limit=30, window_seconds=60, scope="uid"))],
+)
 def buyer_route(request: Request, part_request_id: str):
     try:
         uid = authz.caller_uid(request)
@@ -439,14 +449,20 @@ def find_by_id(request: Request, id: str):
 
 @partRequestRouter.get("/search/reduced", response_description="Will return the reduced description")
 def search(
+    request: Request,
     search_argument: Optional[str] = Query(None, title="search_argument"),
     category: Optional[str] = Query(None, title="category"),
     sub_category: Optional[str] = Query(None, title="sub_category"),
     part_type: Optional[str] = Query(None, title="part_type")
 ):
     try:
+        if is_super_admin_request(request):
+            raw_gid = getattr(request.state, "groupSelected", None) or request.headers.get("groupselected")
+            scoped_group_id = str(raw_gid).strip() if raw_gid and str(raw_gid).strip() else None
+        else:
+            scoped_group_id = group_auth.require_group_membership_from_header(request)
         reduced_part_requests = partRequestService.search(
-            search_argument, category, sub_category, part_type)
+            search_argument, category, sub_category, part_type, group_id=scoped_group_id)
 
         reduced_part_requests = __format_reduced_parts(reduced_part_requests)
 
@@ -470,9 +486,14 @@ def __format_reduced_parts(part_requests):
 
 
 @partRequestRouter.get("/filter/build-filter", response_description="available values for the provided propName")
-def build_filter(prop_name: Optional[str] = Query(None, title="prop_name")):
+def build_filter(request: Request, prop_name: Optional[str] = Query(None, title="prop_name")):
     try:
-        filter_options = partRequestService.build_filter(prop_name)
+        if is_super_admin_request(request):
+            raw_gid = getattr(request.state, "groupSelected", None) or request.headers.get("groupselected")
+            scoped_group_id = str(raw_gid).strip() if raw_gid and str(raw_gid).strip() else None
+        else:
+            scoped_group_id = group_auth.require_group_membership_from_header(request)
+        filter_options = partRequestService.build_filter(prop_name, group_id=scoped_group_id)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(filter_options))
     except Exception as e:
         return error_json_response(e)
@@ -522,11 +543,43 @@ def edit_part_request(
 
 @partRequestRouter.put("/join_seller_to_part_request", tags=["PartRequest"])
 def join_seller_to_part_request(
-    payload=Body(...)
+    request: Request,
+    payload=Body(...),
 ):
     try:
+        caller_uid = require_authenticated_uid(request)
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Payload inválido.")
+        specific_order_uid = str(payload.get("specific_order_uid") or "").strip()
+        if not specific_order_uid:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="specific_order_uid es requerido.")
+        new_seller_group_id = validate_oid(payload.get("new_seller_group_id"), "new_seller_group_id")
+
+        if not is_super_admin_request(request):
+            is_self_join = group_auth._safe_user_belongs_to_group(caller_uid, new_seller_group_id)
+            if not is_self_join:
+                matching_docs = list(
+                    partRequestService.partRequestRepository.find(
+                        {"specific_order_uid": specific_order_uid, "removed": {"$exists": False}},
+                        None,
+                    )
+                )
+                if not matching_docs:
+                    raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="No tienes permiso para agregar tiendas a esta solicitud.",
+                    )
+                for doc in matching_docs:
+                    if not isinstance(doc, dict):
+                        continue
+                    assert_any_group_membership(
+                        request,
+                        [doc.get("creatorGroup"), doc.get("commissioner_group")],
+                        detail="No tienes permiso para agregar tiendas a esta solicitud.",
+                    )
+
         edited_part_request = partRequestService.join_seller_to_part_request(
-            payload["specific_order_uid"], payload["new_seller_group_id"])
+            specific_order_uid, new_seller_group_id)
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(edited_part_request))
     except HTTPException as e:
         return error_json_response(e)
@@ -564,7 +617,11 @@ def remove_part_request(
         return error_json_response(e)
 
 
-@partRequestRouter.post("/{part_request_id}/send-reminder", tags=["PartRequest"])
+@partRequestRouter.post(
+    "/{part_request_id}/send-reminder",
+    tags=["PartRequest"],
+    dependencies=[Depends(rate_limit_dependency("part_request_send_reminder", limit=10, window_seconds=60, scope="uid"))],
+)
 def send_seller_reminder(request: Request, part_request_id: str, payload=Body(...)):
     try:
         part_request_id = validate_object_id(part_request_id, "part_request_id")
@@ -578,11 +635,10 @@ def send_seller_reminder(request: Request, part_request_id: str, payload=Body(..
             pending_group_ids = raw_pending
         else:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="pending_group_ids debe ser una lista.")
-        store_name = payload.get("store_name") or ""
         sent = partRequestService.send_seller_reminder(
             part_request_id,
             pending_group_ids,
-            store_name,
+            store_name="",
             caller_group_id=group_selected,
         )
         return JSONResponse(

@@ -92,11 +92,27 @@ def _user_uid_in_group(user_uid: str, group_id: str | None) -> bool:
     return user_uid in group_doc.get("users", [])
 
 
+def _is_member_of_group(user_uid: Optional[str], group_id: Optional[str]) -> bool:
+    if not user_uid or not group_id:
+        return False
+    from app.dependencies import group_auth
+
+    return bool(
+        _user_uid_in_group(user_uid, group_id)
+        or group_auth._safe_user_belongs_to_group(user_uid, str(group_id))
+    )
+
+
 def _assert_order_status_transition(
     order: Order,
     new_status_name: str,
     requesting_user_uid: Optional[str],
+    *,
+    is_guest_verified: bool = False,
+    is_super_admin: bool = False,
 ) -> None:
+    from app.dependencies import group_auth
+
     try:
         new_enum = OrderStatus[new_status_name]
     except KeyError:
@@ -126,9 +142,7 @@ def _assert_order_status_transition(
                 detail="WAITING_FOR_CUSTOMER_PICKUP is only allowed when the part request fulfillment type is pickup",
             )
         seller_group_id = order.offer.group_id if order.offer else None
-        if not requesting_user_uid or not _user_uid_in_group(
-            requesting_user_uid, seller_group_id
-        ):
+        if not is_super_admin and not _is_member_of_group(requesting_user_uid, seller_group_id):
             raise HTTPException(
                 status_code=403,
                 detail="Only a member of the selling group can mark the order ready for customer pickup",
@@ -136,12 +150,60 @@ def _assert_order_status_transition(
         return
 
     if new_enum == OrderStatus.RECIEVED and current == OrderStatus.WAITING_FOR_CUSTOMER_PICKUP:
-        if not requesting_user_uid or not _user_uid_in_group(
-            requesting_user_uid, order.group
-        ):
+        if not is_super_admin and not _is_member_of_group(requesting_user_uid, order.group):
             raise HTTPException(
                 status_code=403,
                 detail="Only a member of the buyer group can confirm pickup as received",
+            )
+        return
+
+    if new_enum in (
+        OrderStatus.CONFIRMED,
+        OrderStatus.READY_TO_BE_DISPATCHED,
+        OrderStatus.WAITING_FOR_COLLECTION,
+        OrderStatus.DISPATCHED,
+    ):
+        if is_super_admin:
+            return
+        seller_group_id = order.offer.group_id if order.offer else None
+        if not requesting_user_uid or not group_auth._safe_user_belongs_to_group(
+            requesting_user_uid, seller_group_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Solo la tienda vendedora puede actualizar el estado de esta orden.",
+            )
+        return
+
+    if new_enum == OrderStatus.RECIEVED:
+        if is_super_admin or is_guest_verified:
+            return
+        buyer_group_id = order.group
+        seller_group_id = order.offer.group_id if order.offer else None
+        assigned_rider_uid = (
+            order.delivery_assignment.user_id
+            if order.delivery_assignment is not None
+            else None
+        )
+        is_assigned_rider = bool(
+            requesting_user_uid
+            and assigned_rider_uid
+            and str(requesting_user_uid) == str(assigned_rider_uid)
+        )
+        is_buyer = bool(
+            requesting_user_uid
+            and buyer_group_id
+            and group_auth._safe_user_belongs_to_group(requesting_user_uid, str(buyer_group_id))
+        )
+        is_seller = bool(
+            requesting_user_uid
+            and seller_group_id
+            and group_auth._safe_user_belongs_to_group(requesting_user_uid, str(seller_group_id))
+        )
+        if not (is_assigned_rider or is_buyer or is_seller):
+            raise HTTPException(
+                status_code=403,
+                detail="Solo el comprador, la tienda vendedora o el repartidor asignado puede marcar la orden como recibida.",
             )
         return
 
@@ -152,9 +214,7 @@ def _assert_order_status_transition(
                 detail="Can only transition to IN_PERSON_READY_FOR_PICKUP from IN_PERSON_PENDING",
             )
         seller_group_id = order.offer.group_id if order.offer else None
-        if not requesting_user_uid or not _user_uid_in_group(
-            requesting_user_uid, seller_group_id
-        ):
+        if not is_super_admin and not _is_member_of_group(requesting_user_uid, seller_group_id):
             raise HTTPException(
                 status_code=403,
                 detail="Only a member of the selling group can mark the order ready for pickup",
@@ -165,9 +225,9 @@ def _assert_order_status_transition(
         if current == OrderStatus.IN_PERSON_READY_FOR_PICKUP:
             buyer_group_id = order.group
             seller_group_id = order.offer.group_id if order.offer else None
-            if not requesting_user_uid or not (
-                _user_uid_in_group(requesting_user_uid, buyer_group_id)
-                or _user_uid_in_group(requesting_user_uid, seller_group_id)
+            if not is_super_admin and not (
+                _is_member_of_group(requesting_user_uid, buyer_group_id)
+                or _is_member_of_group(requesting_user_uid, seller_group_id)
             ):
                 raise HTTPException(
                     status_code=403,
@@ -176,9 +236,7 @@ def _assert_order_status_transition(
             return
         if current == OrderStatus.IN_PERSON_PENDING:
             seller_group_id = order.offer.group_id if order.offer else None
-            if not requesting_user_uid or not _user_uid_in_group(
-                requesting_user_uid, seller_group_id
-            ):
+            if not is_super_admin and not _is_member_of_group(requesting_user_uid, seller_group_id):
                 raise HTTPException(
                     status_code=403,
                     detail="Only a member of the selling group can complete in-person delivery",
@@ -200,14 +258,17 @@ def _assert_order_status_transition(
                 detail="Can only cancel in-person orders that are pending or ready for pickup",
             )
         seller_group_id = order.offer.group_id if order.offer else None
-        if not requesting_user_uid or not _user_uid_in_group(
-            requesting_user_uid, seller_group_id
-        ):
+        if not is_super_admin and not _is_member_of_group(requesting_user_uid, seller_group_id):
             raise HTTPException(
                 status_code=403,
                 detail="Only a member of the selling group can cancel an in-person order",
             )
         return
+
+    raise HTTPException(
+        status_code=400,
+        detail=f"Transición de estado no permitida: {new_status_name}",
+    )
 
 
 def _with_store_code(order_json: Dict[str, Any], order_doc: Dict[str, Any], requesting_user_uid: Optional[str], membership=None) -> Dict[str, Any]:
@@ -218,8 +279,40 @@ def _with_store_code(order_json: Dict[str, Any], order_doc: Dict[str, Any], requ
     return {**order_json, "pickup_code": code} if code else order_json
 
 
+def _redact_guest_token_for_viewer(
+    order_json: Dict[str, Any],
+    order_doc: Dict[str, Any],
+    requesting_user_uid: Optional[str],
+    is_super_admin: bool = False,
+    membership: Optional[Dict[str, bool]] = None,
+) -> Dict[str, Any]:
+    """Strip delivery_assignment.guest_token unless viewer is super_admin or belongs to offer.group_id."""
+    if is_super_admin:
+        return order_json
+    da = order_json.get("delivery_assignment")
+    if not isinstance(da, dict) or not da.get("guest_token"):
+        return order_json
+    offer = order_doc.get("offer") if isinstance(order_doc.get("offer"), dict) else {}
+    offer_group = order_doc.get("offer_group") if isinstance(order_doc.get("offer_group"), dict) else {}
+    seller_gid = str(offer.get("group_id") or offer_group.get("_id") or "").strip()
+    is_seller = False
+    if requesting_user_uid and seller_gid:
+        if membership is not None and seller_gid in membership:
+            is_seller = membership[seller_gid]
+        else:
+            from app.dependencies import group_auth
+
+            is_seller = bool(group_auth._safe_user_belongs_to_group(requesting_user_uid, seller_gid))
+            if membership is not None:
+                membership[seller_gid] = is_seller
+    if is_seller:
+        return order_json
+    redacted_da = {k: v for k, v in da.items() if k != "guest_token"}
+    return {**order_json, "delivery_assignment": redacted_da}
+
+
 def find(order_id: str, group_id: str | None, current_role: str, search_argument: str | None,
-         requesting_user_uid: Optional[str] = None):
+         requesting_user_uid: Optional[str] = None, is_super_admin: bool = False):
     if group_id == None:
         raise HTTPException(status_code=400, detail="Group id is required")
     try:
@@ -236,6 +329,7 @@ def find(order_id: str, group_id: str | None, current_role: str, search_argument
 
         order_list = []
         membership: Dict[str, bool] = {}
+        guest_token_membership: Dict[str, bool] = {}
 
         for order_data in orders:
             order_json = Order(**order_data).toJson()
@@ -247,6 +341,11 @@ def find(order_id: str, group_id: str | None, current_role: str, search_argument
             # selling group (checked per order, never trusting the query parameters alone).
             if current_role == "2":
                 order_json = _with_store_code(order_json, order_data, requesting_user_uid, membership)
+            order_json = _redact_guest_token_for_viewer(
+                order_json, order_data, requesting_user_uid,
+                is_super_admin=is_super_admin,
+                membership=guest_token_membership,
+            )
 
             order_list.append(order_json)
 
@@ -283,10 +382,15 @@ def _build_order_filters(current_role: str, order_id: str | None, group_id: str 
     return filters
 
 
-def find_by_id(id: str, requesting_user_uid: Optional[str] = None):
+def find_by_id(id: str, requesting_user_uid: Optional[str] = None, is_super_admin: bool = False):
     try:
-        id = ObjectId(id)
-        order_obj = list(orderRepository.find_by_id(id))[0]
+        if not id or not ObjectId.is_valid(str(id)):
+            raise HTTPException(status_code=400, detail="order_id inválido.")
+        oid = ObjectId(id)
+        matches = list(orderRepository.find_by_id(oid))
+        if not matches:
+            raise HTTPException(status_code=404, detail="Orden no encontrada.")
+        order_obj = matches[0]
 
         if order_obj is None:
             return {}
@@ -297,7 +401,12 @@ def find_by_id(id: str, requesting_user_uid: Optional[str] = None):
         request_group = GroupSchema(**(order_obj.get("request_group") or {}))
 
         result = {**order.toJson(), "offer_group": offer_group.toJson(), "request_group": request_group.toJson()}
-        return _with_store_code(result, order_obj, requesting_user_uid)
+        result = _with_store_code(result, order_obj, requesting_user_uid)
+        return _redact_guest_token_for_viewer(
+            result, order_obj, requesting_user_uid, is_super_admin=is_super_admin
+        )
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(
             status_code=500, detail=f'Error while fetching order by id {e}')
@@ -318,13 +427,19 @@ def change_order_status(
     is_delayed: Optional[bool] = None,
     requesting_user_uid: Optional[str] = None,
     enforce_delivery_completion_proof: bool = False,
+    is_guest_verified: bool = False,
+    is_super_admin: bool = False,
 ):
     try:
         from dateutil import parser as date_parser
 
+        if not ObjectId.is_valid(str(order_id or "")):
+            raise HTTPException(status_code=400, detail="order_id inválido.")
         order_id = ObjectId(order_id)
         order: Order
-        order_found = list(orderRepository.find_by_id(order_id))
+        order_found_list = list(orderRepository.find_by_id(order_id))
+        if not order_found_list:
+            raise HTTPException(status_code=404, detail="Orden no encontrada.")
 
         # Evidence is only written when the caller sends it (None = not sent): a status change
         # must never erase notes or photos left earlier by the store, the rider or the buyer.
@@ -338,7 +453,7 @@ def change_order_status(
             "packaged_notes_seller": packaged_notes_seller,
             "packaged_pictures_seller": packaged_pictures_seller,
         }
-        order_found = {**order_found[0], **{k: v for k, v in evidence.items() if v is not None}}
+        order_found = {**order_found_list[0], **{k: v for k, v in evidence.items() if v is not None}}
 
         if order_found != None:
             order = Order(**order_found)
@@ -349,7 +464,13 @@ def change_order_status(
             if is_delayed:
                 order.current_deliver_promise_delayed = True
 
-        _assert_order_status_transition(order, new_status, requesting_user_uid)
+        _assert_order_status_transition(
+            order,
+            new_status,
+            requesting_user_uid,
+            is_guest_verified=is_guest_verified,
+            is_super_admin=is_super_admin,
+        )
 
         current = order.status
         if not isinstance(current, OrderStatus):
@@ -413,6 +534,11 @@ def change_order_status(
 
         if OrderStatus[new_status] == OrderStatus.CANCELED and result.get("delivery_assignment"):
             _send_delivery_alert("fanout_delivery_canceled", order_id, order=result)
+
+        if not is_guest_verified:
+            result = _redact_guest_token_for_viewer(
+                result, edited_order, requesting_user_uid, is_super_admin=is_super_admin
+            )
 
         return result
 
@@ -536,13 +662,23 @@ def assign_delivery(
         raise HTTPException(status_code=500, detail=f"Error while assigning delivery: {e}")
 
 
-def change_delivery_time(order_id: str | ObjectId, new_delivery_time: datetime, is_delayed: bool):
+def change_delivery_time(
+    order_id: str | ObjectId,
+    new_delivery_time: datetime,
+    is_delayed: bool,
+    requesting_user_uid: Optional[str] = None,
+    is_super_admin: bool = False,
+):
     try:
         order_id = ObjectId(order_id)
         orders = list(orderRepository.find_by_id(order_id))
         if len(orders) > 0:
             order = Order(**orders[0])
             previous_time = order.to_be_delivered_time
+            if isinstance(new_delivery_time, str):
+                from dateutil import parser as date_parser
+
+                new_delivery_time = date_parser.parse(new_delivery_time)
             order.change_delivery_time(
                 new_delivery_time, current_deliver_promise_delayed=is_delayed)
             order_data = order.toJson()
@@ -565,7 +701,9 @@ def change_delivery_time(order_id: str | ObjectId, new_delivery_time: datetime, 
                     "fanout_delivery_time_changed", order_id, order=result, previous_time=previous_time,
                 )
 
-            return result
+            return _redact_guest_token_for_viewer(
+                result, edited_order, requesting_user_uid, is_super_admin=is_super_admin
+            )
     except HTTPException:
         raise
     except Exception as e:

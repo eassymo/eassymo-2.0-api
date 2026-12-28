@@ -45,23 +45,31 @@ def client():
     return AsgiClient(app)
 
 
-@pytest.mark.parametrize("path, reader", [("/mostrador/f1", "get"), ("/mostrador/f1/for-group", "get_for_group")])
+FOLIO_ID = "507f1f77bcf86cd799439011"
+GROUP_ID = "507f1f77bcf86cd799439012"
+
+
+@pytest.mark.parametrize("path, reader", [(f"/mostrador/{FOLIO_ID}", "get"), (f"/mostrador/{FOLIO_ID}/for-group", "get_for_group")])
 def test_opening_a_list_closes_its_review_action_for_the_opener(client, path, reader):
-    with patch.object(router.folioService, reader, return_value={"_id": "f1"}), \
+    with patch.object(router.folioService, reader, return_value={"_id": FOLIO_ID}), \
+         patch.object(router.folioService, "assert_folio_access", return_value={"_id": FOLIO_ID}), \
+         patch.object(router, "assert_group_membership", return_value=None), \
          patch.object(router.NotificationService, "resolve_decisions_for_owner") as resolve:
-        response = client.get(path, headers={"x-test-uid": "u1", "GroupSelected": "g1"})
+        response = client.get(path, headers={"x-test-uid": "u1", "GroupSelected": GROUP_ID})
     assert response.status_code == 200
-    resolve.assert_called_once_with("folio:f1:open", owner="u1", owner_group="g1")
+    resolve.assert_called_once_with(f"folio:{FOLIO_ID}:open", owner="u1", owner_group=GROUP_ID)
 
 
 def test_opening_a_list_without_a_store_closes_nothing(client):
-    with patch.object(router.folioService, "get", return_value={"_id": "f1"}), \
+    with patch.object(router.folioService, "get", return_value={"_id": FOLIO_ID}), \
+         patch.object(router.folioService, "assert_folio_access", return_value={"_id": FOLIO_ID}), \
          patch.object(router.NotificationService, "resolve_decisions_for_owner") as resolve:
-        assert client.get("/mostrador/f1", headers={"x-test-uid": "u1"}).status_code == 200
+        assert client.get(f"/mostrador/{FOLIO_ID}", headers={"x-test-uid": "u1"}).status_code == 200
     resolve.assert_not_called()
 
 
 def test_a_failed_close_never_breaks_opening_the_list(client):
-    with patch.object(router.folioService, "get", return_value={"_id": "f1"}), \
+    with patch.object(router.folioService, "get", return_value={"_id": FOLIO_ID}), \
+         patch.object(router.folioService, "assert_folio_access", return_value={"_id": FOLIO_ID}), \
          patch.object(router.NotificationService, "resolve_decisions_for_owner", side_effect=RuntimeError("db")):
-        assert client.get("/mostrador/f1", headers={"x-test-uid": "u1", "GroupSelected": "g1"}).status_code == 200
+        assert client.get(f"/mostrador/{FOLIO_ID}", headers={"x-test-uid": "u1", "GroupSelected": GROUP_ID}).status_code == 200

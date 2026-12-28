@@ -1,7 +1,7 @@
 """Scope check for routes that take a store id: the caller must belong to the store they ask about.
 
-GROUP_SCOPE_MODE: "log" (default) only logs a violation and never changes the response;
-"enforce" answers 403.
+GROUP_SCOPE_MODE: "enforce" (default) answers 403;
+"log" / "log_only" only logs a violation and never changes the response.
 """
 
 import logging
@@ -10,7 +10,7 @@ from typing import Optional
 
 from fastapi import HTTPException, Request, status
 
-from app.dependencies.group_auth import user_belongs_to_group
+from app.dependencies.group_auth import is_super_admin_request, user_belongs_to_group
 from app.repositories import PartRequestRepository as partRequestRepository
 
 logger = logging.getLogger(__name__)
@@ -18,17 +18,19 @@ logger = logging.getLogger(__name__)
 SCOPE_DENIED = "No tienes acceso a esta tienda."
 
 
-_KNOWN_MODES = ("log", "enforce")
+_KNOWN_MODES = ("log", "log_only", "enforce")
 _warned_unknown_mode = False
 
 
 def _enforcing() -> bool:
     global _warned_unknown_mode
-    mode = os.getenv("GROUP_SCOPE_MODE", "log").strip().lower()
+    mode = os.getenv("GROUP_SCOPE_MODE", "enforce").strip().lower()
+    if not mode:
+        mode = "enforce"
     if mode not in _KNOWN_MODES and not _warned_unknown_mode:
         _warned_unknown_mode = True
-        logger.warning("Unknown GROUP_SCOPE_MODE %r: behaving as 'log'", mode)
-    return mode == "enforce"
+        logger.warning("Unknown GROUP_SCOPE_MODE %r: behaving as 'enforce'", mode)
+    return mode not in ("log", "log_only")
 
 
 def _selected_group(request: Request) -> str:
@@ -63,6 +65,8 @@ def _deny_or_log(request: Request, group_id, selected, request_id=None) -> None:
 
 
 def check_group_scope(request: Request, group_id: Optional[str]) -> None:
+    if is_super_admin_request(request):
+        return
     selected = _selected_group(request)
     try:
         allowed = (
@@ -81,6 +85,8 @@ def check_group_scope(request: Request, group_id: Optional[str]) -> None:
 
 
 def check_request_offers_scope(request: Request, request_id: str) -> None:
+    if is_super_admin_request(request):
+        return
     selected = _selected_group(request)
     try:
         part_request = partRequestRepository.find_one_by_id(request_id)

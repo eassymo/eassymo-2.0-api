@@ -4,7 +4,6 @@ from fastapi.responses import JSONResponse
 from app.dependencies.group_auth import require_authenticated_uid
 from app.repositories import PushSubscriptionRepository as pushSubscriptionRepository
 from app.schemas.PushSubscription import (
-    PushDispatchRequest,
     PushSubscriptionCreate,
     PushSubscriptionDelete,
 )
@@ -45,24 +44,6 @@ def delete_subscription(request: Request, payload: PushSubscriptionDelete = Body
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content=get_successful_response({"deleted": deleted}),
-        )
-    except HTTPException as exc:
-        return JSONResponse(status_code=exc.status_code, content=get_unsuccessful_response(exc.detail))
-    except Exception as exc:
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content=get_unsuccessful_response(exc),
-        )
-
-
-@pushRouter.post("/dispatch", description="Send a web push for a notification payload")
-def dispatch_push(request: Request, payload: PushDispatchRequest = Body(...)):
-    try:
-        require_authenticated_uid(request)
-        sent = push_service.send_push_from_notification(payload.model_dump())
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content=get_successful_response({"sent": sent}),
         )
     except HTTPException as exc:
         return JSONResponse(status_code=exc.status_code, content=get_unsuccessful_response(exc.detail))

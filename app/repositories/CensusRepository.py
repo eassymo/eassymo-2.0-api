@@ -1,3 +1,5 @@
+import re
+
 from app.config import database
 from bson import ObjectId
 import pymongo
@@ -201,7 +203,7 @@ def find_with_geospatial(filters, lat, lng, max_distance_meters, limit=20, skip=
         if has_text_search and text_search_filter:
             search_term = text_search_filter["$search"]
             # Remove quotes if present and create a case-insensitive regex
-            clean_search = search_term.strip('"')
+            clean_search = re.escape(search_term.strip('"'))
             
             # Add regex search on Entity_Name field
             pipeline.append({

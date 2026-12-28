@@ -31,6 +31,20 @@ def _parts(**live_extra):
     return [live, removed], offers, archived
 
 
+def _matches_with_nin(doc, query):
+    rest = {}
+    for key, want in query.items():
+        if isinstance(want, dict) and "$nin" in want:
+            if doc.get(key) in want["$nin"]:
+                return False
+            other = {op: arg for op, arg in want.items() if op != "$nin"}
+            if other:
+                rest[key] = other
+        else:
+            rest[key] = want
+    return _matches(doc, rest)
+
+
 def _read(endpoint, uid="u1", group=BUYER, query="", **live_extra):
     """GET one of the list endpoints as `uid` (None: no signed-in user) acting for `group` (None: no header)."""
     parts, offers, archived = _parts(**live_extra)
@@ -50,9 +64,9 @@ def _read(endpoint, uid="u1", group=BUYER, query="", **live_extra):
     url = {"sibling": "/partRequest/sibling-requests-with-offers/p-1?x=1",
            "vehicle": f"/partRequest/vehicle-requests-with-offers/v?creator_group_id={BUYER}"}[endpoint] + query
     with patch("app.config.database.db", {"PartRequests": collection}), \
-         patch.object(service.offerRepository, "find", side_effect=lambda f: [o for o in offers if _matches(o, f)]), \
+         patch.object(service.offerRepository, "find", side_effect=lambda f: [o for o in offers if _matches_with_nin(o, f)]), \
          patch.object(service.offerArchiveRepository, "find",
-                      side_effect=lambda f: [o for o in archived if _matches(o, f)]), \
+                      side_effect=lambda f: [o for o in archived if _matches_with_nin(o, f)]), \
          patch.object(service.listService, "get_followers_not_in_my_lists", return_value=[]), \
          patch.object(service.listService, "get_groups_in_user_lists", return_value=[STORE, OTHER_STORE]), \
          patch.object(service.groupRepository, "find_many_by_string_ids", side_effect=lambda ids, projection=None: [{**{"_id": ObjectId(STORE), "name": "g"}, "_id": ObjectId(i)} for i in ids]), \
@@ -142,9 +156,10 @@ def test_caller_without_a_store_of_its_own_sees_no_offers_or_entries(endpoint, u
 
 # --- GET /partRequest/{id}: subscribedFollowers too ------------------------------------------------------------------
 
-def test_get_by_id_keeps_only_the_sellers_own_follower_entry():
+def test_get_by_id_keeps_only_the_sellers_own_follower_entry(monkeypatch):
     from tests.test_offer_before_change import _live_part_with_offers
 
+    monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "log_only")
     seller, _ = _live_part_with_offers(uid="s1", group=STORE, subscribedFollowers=[STORE, OTHER_STORE])
     buyer, _ = _live_part_with_offers(subscribedFollowers=[STORE, OTHER_STORE])
     anonymous, _ = _live_part_with_offers(uid=None, group=None, subscribedFollowers=[STORE, OTHER_STORE])
@@ -219,9 +234,10 @@ def test_lists_keep_none_and_filter_lists_per_key(endpoint, key, uid, group, exp
 
 @pytest.mark.parametrize("key", SCHEMA_KEYS)
 @pytest.mark.parametrize("uid, group, expected", VIEWERS)
-def test_get_by_id_keeps_none_and_filters_lists_per_key(key, uid, group, expected):
+def test_get_by_id_keeps_none_and_filters_lists_per_key(key, uid, group, expected, monkeypatch):
     from tests.test_offer_before_change import _live_part_with_offers
 
+    monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "log_only")
     stored, own = STORE_KEYS[key]
     assert _live_part_with_offers(uid=uid, group=group, **{key: None})[0][key] is None
     assert _live_part_with_offers(uid=uid, group=group, **{key: stored})[0][key] == (
@@ -230,9 +246,10 @@ def test_get_by_id_keeps_none_and_filters_lists_per_key(key, uid, group, expecte
 
 @pytest.mark.parametrize("key", STORE_KEYS)
 @pytest.mark.parametrize("uid, group, expected", VIEWERS)
-def test_get_by_id_sister_parts_keep_none_and_filter_lists_per_key(key, uid, group, expected):
+def test_get_by_id_sister_parts_keep_none_and_filter_lists_per_key(key, uid, group, expected, monkeypatch):
     from tests.test_offer_before_change import _live_part_with_offers
 
+    monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "log_only")
     stored, own = STORE_KEYS[key]
     sisters = [{"_id": ObjectId(), "part": {}, **_with(key, None)}, {"_id": ObjectId(), "part": {}, **_with(key, stored)}]
     body, _ = _live_part_with_offers(uid=uid, group=group, sisters=sisters)

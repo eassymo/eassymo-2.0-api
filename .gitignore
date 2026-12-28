@@ -111,8 +111,8 @@ firebase-debug.log
 firebase-debug.*.log
 .firebase/
 
-# Local TLS bundle (Dockerfile downloads this in production)
-global-bundle.pem
+# Local TLS bundle is tracked for reproducible Docker builds (no build-time download).
+# global-bundle.pem
 
 # Spyder project settings
 .spyderproject

@@ -63,7 +63,7 @@ def test_member_allowed(client, monkeypatch, mode, path):
 
 @pytest.mark.parametrize("path", GROUPED)
 def test_outsider_logged_not_blocked_in_log_mode(client, monkeypatch, caplog, path):
-    monkeypatch.delenv("GROUP_SCOPE_MODE", raising=False)
+    monkeypatch.setenv("GROUP_SCOPE_MODE", "log")
     with caplog.at_level(logging.WARNING):
         r = _get(client, path.format(g=OTHER), selected=OTHER)
     assert r.status_code == 200
@@ -86,7 +86,7 @@ def test_group_id_differs_from_header_enforce(client, monkeypatch):
 
 
 def test_check_error_never_changes_response_in_log_mode(client, monkeypatch):
-    monkeypatch.delenv("GROUP_SCOPE_MODE", raising=False)
+    monkeypatch.setenv("GROUP_SCOPE_MODE", "log")
     with patch.object(group_scope, "user_belongs_to_group", side_effect=RuntimeError("db down")):
         assert _get(client, f"/partRequest/grouped?group_id={STORE}").status_code == 200
 
@@ -115,7 +115,7 @@ def test_seller_may_not_read_offers_enforce(client, monkeypatch):
 
 
 def test_seller_logged_in_log_mode(client, monkeypatch, caplog):
-    monkeypatch.delenv("GROUP_SCOPE_MODE", raising=False)
+    monkeypatch.setenv("GROUP_SCOPE_MODE", "log")
     MEMBERS["member-uid"].add("64b7f0f0f0f0f0f0f0f0f0a3")
     try:
         with caplog.at_level(logging.WARNING):
@@ -133,10 +133,10 @@ def test_missing_request_falls_through_in_enforce(client, monkeypatch):
         assert _get(client, f"/offer/offers-by-groups/{REQ_ID}").status_code == 200
 
 
-def test_unknown_mode_warns_once_and_behaves_as_log(monkeypatch, caplog):
+def test_unknown_mode_warns_once_and_behaves_as_enforce(monkeypatch, caplog):
     monkeypatch.setattr(group_scope, "_warned_unknown_mode", False)
     monkeypatch.setenv("GROUP_SCOPE_MODE", "enforced")
     with caplog.at_level(logging.WARNING, logger=group_scope.logger.name):
-        assert group_scope._enforcing() is False
-        assert group_scope._enforcing() is False
+        assert group_scope._enforcing() is True
+        assert group_scope._enforcing() is True
     assert len([r for r in caplog.records if "Unknown GROUP_SCOPE_MODE" in r.getMessage()]) == 1

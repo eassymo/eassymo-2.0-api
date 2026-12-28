@@ -101,7 +101,7 @@ def test_accept_rechecks_role_and_blocks_when_no_longer_assignable():
          patch.object(TeamMemberInviteRouter.authz, "resolve_role_value", return_value="213"), \
          patch.object(TeamMemberInviteRouter.authz, "role_fits_group", return_value=(None, "x")) as fits, \
          patch.object(TeamMemberInviteRouter.teamMemberInviteService, "change_invite_status") as chg:
-        status, _ = _body(TeamMemberInviteRouter.accept_team_member_invite(str(invite_doc["_id"]), {"user_uid": "new"}))
+        status, _ = _body(TeamMemberInviteRouter.accept_team_member_invite(_request(uid="new"), str(invite_doc["_id"]), {"user_uid": "new"}))
     assert status == 403
     assert fits.call_args[0] == (GID, "213")
     chg.assert_not_called()
@@ -114,7 +114,7 @@ def test_accept_does_not_depend_on_inviter_grants():
          patch.object(TeamMemberInviteRouter.authz, "role_fits_group", return_value=({"value": "213"}, "")), \
          patch.object(TeamMemberInviteRouter.authz, "effective_grants", return_value=frozenset()), \
          patch.object(TeamMemberInviteRouter.teamMemberInviteService, "change_invite_status", return_value={"ok": True}):
-        status, _ = _body(TeamMemberInviteRouter.accept_team_member_invite(str(invite_doc["_id"]), {"user_uid": "new"}))
+        status, _ = _body(TeamMemberInviteRouter.accept_team_member_invite(_request(uid="new"), str(invite_doc["_id"]), {"user_uid": "new"}))
     assert status == 200
 
 

@@ -300,7 +300,8 @@ def test_part_request_service_hides_unapproved_callcenter_pending_offers_from_bu
 def test_edit_offer_preserves_callcenter_attribution_and_coerces_on_http_request():
     req_mock = MagicMock()
     req_mock.state = MagicMock()
-    req_mock.state._state = {"user": {"uid": "cc-agent"}}
+    req_mock.state.user = {"uid": "cc-agent-1"}
+    req_mock.state._state = {"user": {"uid": "cc-agent-1"}}
     req_mock.headers = {"groupSelected": CC_ID}
 
     # Attacker tries to null out call_center_that_posted_offer and send status=Created

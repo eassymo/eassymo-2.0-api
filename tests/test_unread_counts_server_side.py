@@ -47,7 +47,7 @@ def test_unread_summary_400s_like_before():
 def test_to_be_read_v2_keeps_shape():
     with patch.object(chat_svc, "chatRepository") as repo:
         repo.unread_by_chat.return_value = [("r1", 2)]
-        assert chat_svc.to_be_read_v2(["r1", "r2"], G, UID) == {"r1": 2, "r2": 0}
+        assert chat_svc.to_be_read_v2(["r1", "r2"], G, UID, skip_authz=True) == {"r1": 2, "r2": 0}
     repo.unread_by_chat.assert_called_once_with(["r1", "r2"], "requestId", "u1-g1", "None-g1")
 
 
@@ -60,7 +60,7 @@ def test_to_be_read_v2_duplicate_chat_later_wins_and_matches_legacy():
     ]
     with patch.object(chat_svc, "chatRepository") as repo:
         repo.unread_by_chat.return_value = [("r1", 2), ("r1", 1)]
-        new = chat_svc.to_be_read_v2(ids, G, UID)
+        new = chat_svc.to_be_read_v2(ids, G, UID, skip_authz=True)
     with patch("scripts.perf_parity_legacy.chatRepository") as legacy_repo:
         legacy_repo.find_by_request_ids.return_value = chats
         old = to_be_read_v2_legacy(ids, G, UID)
@@ -70,7 +70,7 @@ def test_to_be_read_v2_duplicate_chat_later_wins_and_matches_legacy():
 def test_to_be_read_v2_order_type_and_400():
     with patch.object(chat_svc, "chatRepository") as repo:
         repo.unread_by_chat.return_value = [("o1", 4)]
-        assert chat_svc.to_be_read_v2(["o1"], G, UID, "order") == {"o1": 4}
+        assert chat_svc.to_be_read_v2(["o1"], G, UID, "order", skip_authz=True) == {"o1": 4}
         repo.unread_by_chat.assert_called_once_with(["o1"], "orderId", "u1-g1", "None-g1")
     for uid, gid in [("", G), (UID, None), (UID, "None")]:
         with pytest.raises(HTTPException) as err:

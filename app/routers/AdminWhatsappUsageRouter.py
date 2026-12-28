@@ -258,6 +258,15 @@ def usage(since: Optional[str] = Query(None), until: Optional[str] = Query(None)
         return _err(e)
 
 
+_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+
+
+def _csv_safe(value):
+    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+        return "'" + value
+    return value
+
+
 def _csv_rows(events: Iterator[dict]) -> Iterator[str]:
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -271,7 +280,9 @@ def _csv_rows(events: Iterator[dict]) -> Iterator[str]:
     writer.writerow(CSV_COLUMNS)
     yield flush()
     for event in events:
-        writer.writerow([_iso(event.get(col)) if col == "created_at" else event.get(col, "") for col in CSV_COLUMNS])
+        writer.writerow(
+            [_csv_safe(_iso(event.get(col)) if col == "created_at" else event.get(col, "")) for col in CSV_COLUMNS]
+        )
         yield flush()
 
 

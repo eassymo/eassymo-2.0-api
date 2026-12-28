@@ -10,7 +10,16 @@ from app.services.thumbnails import make_thumbnail, thumb_key
 import io
 import logging
 
+from PIL import Image, UnidentifiedImageError
+
 logger = logging.getLogger(__name__)
+
+try:
+    import pillow_heif
+
+    pillow_heif.register_heif_opener()
+except Exception:  # optional codec; thumbnails.py logs if unavailable
+    pass
 
 load_dotenv()
 
@@ -23,7 +32,16 @@ ALLOWED_IMAGE_CONTENT_TYPES = frozenset({
     "image/heic",
     "image/heif",
 })
+ALLOWED_PIL_FORMATS = frozenset({
+    "JPEG",
+    "MPO",
+    "PNG",
+    "GIF",
+    "WEBP",
+    "HEIF",
+})
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+UPLOAD_CHUNK_BYTES = 64 * 1024
 
 
 def _validate_upload_file(file: UploadFile) -> None:
@@ -53,12 +71,50 @@ def _put_thumbnail(data: bytes, bucket_name: str, object_name: str) -> None:
         logger.warning("Thumbnail upload failed for %s: %s", object_name, error)
 
 
+def _read_and_validate_image(file: UploadFile) -> bytes:
+    """Read an upload in 64KB chunks with a hard size cap, then verify real image bytes."""
+    if hasattr(file.file, "seek"):
+        file.file.seek(0)
+    chunks: List[bytes] = []
+    total_bytes = 0
+    while True:
+        chunk = file.file.read(UPLOAD_CHUNK_BYTES)
+        if not chunk:
+            break
+        total_bytes += len(chunk)
+        if total_bytes > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="File exceeds maximum upload size",
+            )
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if not data:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only valid image uploads are allowed",
+        )
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.format not in ALLOWED_PIL_FORMATS:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Only valid image uploads are allowed",
+                )
+            image.verify()
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError, ValueError, SyntaxError):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only valid image uploads are allowed",
+        )
+    return data
+
+
 def put_object(file: UploadFile, object_name: str, extra_args: Optional[dict]) -> str:
     """Upload one file to S3 (blocking; call from sync code run in the thread pool)."""
     bucket_name = os.getenv("AWS_BUCKET_NAME")
-    file.file.seek(0)
     # Read once: upload_fileobj closes the stream it is given, so both uploads work from these bytes.
-    data = file.file.read()
+    data = _read_and_validate_image(file)
     if extra_args:
         get_s3_client().upload_fileobj(io.BytesIO(data), bucket_name, object_name, ExtraArgs=extra_args)
     else:

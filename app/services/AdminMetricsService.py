@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -637,9 +638,10 @@ class AdminMetricsService:
         if group_id:
             match["creatorGroup"] = group_id
         if search:
+            safe_search = re.escape(search)
             match["$or"] = [
-                {"part": {"$regex": search, "$options": "i"}},
-                {"vehicleInformation.maker": {"$regex": search, "$options": "i"}},
+                {"part": {"$regex": safe_search, "$options": "i"}},
+                {"vehicleInformation.maker": {"$regex": safe_search, "$options": "i"}},
             ]
         return _paginate("PartRequests", match, page, page_size)
 
@@ -679,11 +681,12 @@ class AdminMetricsService:
     ) -> Dict[str, Any]:
         match: Dict[str, Any] = {}
         if search:
+            safe_search = re.escape(search)
             match["$or"] = [
-                {"name": {"$regex": search, "$options": "i"}},
-                {"email": {"$regex": search, "$options": "i"}},
-                {"uid": {"$regex": search, "$options": "i"}},
-                {"phone": {"$regex": search, "$options": "i"}},
+                {"name": {"$regex": safe_search, "$options": "i"}},
+                {"email": {"$regex": safe_search, "$options": "i"}},
+                {"uid": {"$regex": safe_search, "$options": "i"}},
+                {"phone": {"$regex": safe_search, "$options": "i"}},
             ]
         return _paginate("Users", match, page, page_size, sort_field="name")
 
@@ -698,7 +701,7 @@ class AdminMetricsService:
         if group_type is not None:
             match["type"] = group_type
         if search:
-            match["name"] = {"$regex": search, "$options": "i"}
+            match["name"] = {"$regex": re.escape(search), "$options": "i"}
         return _paginate("groups", match, page, page_size, sort_field="name")
 
     @staticmethod
@@ -792,7 +795,7 @@ class AdminMetricsService:
     ) -> Dict[str, Any]:
         match: Dict[str, Any] = {}
         if search:
-            match["label"] = {"$regex": search, "$options": "i"}
+            match["label"] = {"$regex": re.escape(search), "$options": "i"}
         return _paginate("Guarantees", match, page, page_size, sort_field="label")
 
     @staticmethod
@@ -803,7 +806,7 @@ class AdminMetricsService:
     ) -> Dict[str, Any]:
         match: Dict[str, Any] = {}
         if search:
-            match["label"] = {"$regex": search, "$options": "i"}
+            match["label"] = {"$regex": re.escape(search), "$options": "i"}
         return _paginate("Brands", match, page, page_size, sort_field="label")
 
     @staticmethod
@@ -818,7 +821,7 @@ class AdminMetricsService:
         if group_id:
             match["group"] = group_id
         if maker:
-            match["maker"] = {"$regex": maker, "$options": "i"}
+            match["maker"] = {"$regex": re.escape(maker), "$options": "i"}
         if active is not None:
             match["active"] = active
         return _paginate("GroupCars", match, page, page_size, sort_field="createdAt")

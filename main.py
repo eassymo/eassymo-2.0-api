@@ -1,3 +1,4 @@
+import logging
 import os
 from contextlib import asynccontextmanager
 
@@ -64,6 +65,13 @@ from fastapi.encoders import jsonable_encoder
 _IS_PROD = os.getenv("ENVIRONMENT", "").lower() in ("production", "prod") or os.getenv(
     "RAILWAY_ENVIRONMENT", ""
 ).lower() == "production"
+logger = logging.getLogger(__name__)
+
+_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
 
 
 def _log_missing_grant_keys():
@@ -140,17 +148,39 @@ async def healthcheck():
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(_request: Request, exc: HTTPException):
+    if exc.status_code >= 500:
+        merged_headers = {**(exc.headers or {}), **_SECURITY_HEADERS}
+        if _IS_PROD:
+            logger.error(
+                "Masked 5xx HTTPException (%s): %s",
+                exc.status_code,
+                exc.detail,
+                exc_info=exc,
+            )
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": "Internal server error"},
+                headers=merged_headers,
+            )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"detail": exc.detail},
+            headers=merged_headers,
+        )
     return JSONResponse(
         status_code=exc.status_code,
         content={"detail": exc.detail},
+        headers=exc.headers,
     )
 
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(_request: Request, exc: Exception):
+    logger.exception("Unhandled exception: %s", exc)
     return JSONResponse(
         status_code=500,
         content={"detail": "Internal server error"},
+        headers=_SECURITY_HEADERS,
     )
 
 
@@ -216,23 +246,47 @@ async def auth_middleware(request: Request, call_next):
         response = await call_next(request)
         return response
     except HTTPException as e:
+        if e.status_code >= 500 and _IS_PROD:
+            logger.error(
+                "Masked 5xx auth middleware HTTPException (%s): %s",
+                e.status_code,
+                e.detail,
+                exc_info=e,
+            )
+            return JSONResponse(
+                status_code=e.status_code,
+                content={"detail": "Internal server error"},
+            )
         return JSONResponse(
             status_code=e.status_code,
             content={"detail": str(e.detail)}
         )
 
-CORS_ALLOW_ORIGINS = [
+CORS_EASSYMO_ORIGINS = [
     "https://www.eassymo.mx",
     "https://eassymo.mx",
     "https://www.eassymo.com",
     "https://eassymo.com",
+]
+CORS_DEV_ORIGINS = [
     "https://eassymo-2-0-client.vercel.app",
-    "https://eassymo-2-0-client-nw5q0qylv-fernando-francos-projects-1618c379.vercel.app",
+    "https://eassymo-2-0-client-git-dev-eassymos-projects.vercel.app",
 ]
 
 CORS_LOCALHOST_REGEX = r"https?://(localhost|127\.0\.0\.1)(:\d+)?$"
 CORS_EASSYMO_REGEX = r"https://(www\.)?eassymo\.(mx|com)$"
-CORS_ORIGIN_REGEX = rf"({CORS_LOCALHOST_REGEX})|({CORS_EASSYMO_REGEX})"
+
+
+def _cors_config(is_prod: bool):
+    if is_prod:
+        return list(CORS_EASSYMO_ORIGINS), CORS_EASSYMO_REGEX
+    return (
+        list(CORS_EASSYMO_ORIGINS) + list(CORS_DEV_ORIGINS),
+        rf"({CORS_LOCALHOST_REGEX})|({CORS_EASSYMO_REGEX})",
+    )
+
+
+CORS_ALLOW_ORIGINS, CORS_ORIGIN_REGEX = _cors_config(_IS_PROD)
 
 app.add_middleware(
     CORSMiddleware,
@@ -242,6 +296,14 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    for key, value in _SECURITY_HEADERS.items():
+        response.headers.setdefault(key, value)
+    return response
 
 # Railway terminates TLS and connects over HTTP. Trust X-Forwarded-Proto so
 # slash redirects keep https instead of dropping to http. Added last so it

@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Body, Query, Request, status
+from fastapi import APIRouter, Body, Depends, Query, Request, status
+from app.middleware.rate_limit import rate_limit_dependency, verify_turnstile_if_enabled
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from typing import List, Literal, Optional
@@ -62,7 +63,11 @@ def get_my_orders(
 # GET /delivery/guest-orders  — orders assigned to a guest token (public)
 # ---------------------------------------------------------------------------
 
-@deliveryRouter.get("/delivery/guest-orders", description="Orders assigned to a guest delivery token")
+@deliveryRouter.get(
+    "/delivery/guest-orders",
+    description="Orders assigned to a guest delivery token",
+    dependencies=[Depends(rate_limit_dependency("delivery_guest_orders", limit=60, window_seconds=60, scope="ip"))],
+)
 def get_guest_orders(
     request: Request,
     status_filter: Optional[str] = Query(None, alias="status"),
@@ -84,6 +89,7 @@ def get_guest_orders(
 @deliveryRouter.get(
     "/delivery/guest-orders/{order_id}",
     description="Single order assigned to a guest delivery token",
+    dependencies=[Depends(rate_limit_dependency("delivery_guest_order_by_id", limit=60, window_seconds=60, scope="ip"))],
 )
 def get_guest_order_by_id(
     request: Request,
@@ -107,7 +113,11 @@ def get_guest_order_by_id(
 # GET /delivery-invite/{token}  — public invite preview page data
 # ---------------------------------------------------------------------------
 
-@deliveryRouter.get("/delivery-invite/{token}", description="Public invite preview for a guest delivery token")
+@deliveryRouter.get(
+    "/delivery-invite/{token}",
+    description="Public invite preview for a guest delivery token",
+    dependencies=[Depends(rate_limit_dependency("delivery_invite_preview", limit=60, window_seconds=60, scope="token_or_ip"))],
+)
 def get_invite_preview(token: str):
     try:
         result = DeliveryService.get_invite_preview(token)
@@ -121,7 +131,14 @@ def get_invite_preview(token: str):
 # POST /delivery-invite/{token}/accept  — guest accepts the delivery invite
 # ---------------------------------------------------------------------------
 
-@deliveryRouter.post("/delivery-invite/{token}/accept", description="Guest accepts the delivery invite")
+@deliveryRouter.post(
+    "/delivery-invite/{token}/accept",
+    description="Guest accepts the delivery invite",
+    dependencies=[
+        Depends(rate_limit_dependency("delivery_invite_accept", limit=30, window_seconds=60, scope="token_or_ip")),
+        Depends(verify_turnstile_if_enabled),
+    ],
+)
 def accept_invite(token: str):
     try:
         result = DeliveryService.accept_invite(token)
@@ -164,7 +181,11 @@ def link_invite(token: str, request: Request):
 # ---------------------------------------------------------------------------
 # POST /delivery/confirm-pickup  — the assigned rider (account or guest) confirms collection
 # ---------------------------------------------------------------------------
-@deliveryRouter.post("/delivery/confirm-pickup", description="Rider confirms they collected the order: the store's code, or a photo when the store can't confirm")
+@deliveryRouter.post(
+    "/delivery/confirm-pickup",
+    description="Rider confirms they collected the order: the store's code, or a photo when the store can't confirm",
+    dependencies=[Depends(rate_limit_dependency("delivery_confirm_pickup", limit=30, window_seconds=60, scope="uid"))],
+)
 def confirm_pickup(request: Request, data: dict = Body(...)):
     user_uid, guest_token = _caller(request)
     if not user_uid and not guest_token:
@@ -214,7 +235,11 @@ def _missing_guest_token() -> JSONResponse:
     )
 
 
-@deliveryRouter.get("/delivery/guest-notifications", description="Delivery alerts for a guest token")
+@deliveryRouter.get(
+    "/delivery/guest-notifications",
+    description="Delivery alerts for a guest token",
+    dependencies=[Depends(rate_limit_dependency("delivery_guest_notifications", limit=60, window_seconds=60, scope="ip"))],
+)
 def get_guest_notifications(
     request: Request,
     skip: int = Query(0, ge=0),
@@ -234,7 +259,11 @@ class GuestNotificationsReadBody(BaseModel):
     ids: Optional[List[str]] = None
 
 
-@deliveryRouter.post("/delivery/guest-notifications/read", description="Mark a guest's alerts read (no ids = all)")
+@deliveryRouter.post(
+    "/delivery/guest-notifications/read",
+    description="Mark a guest's alerts read (no ids = all)",
+    dependencies=[Depends(rate_limit_dependency("delivery_guest_notifications_read", limit=30, window_seconds=60, scope="ip"))],
+)
 def mark_guest_notifications_read(request: Request, data: GuestNotificationsReadBody = Body(default_factory=GuestNotificationsReadBody)):
     token = request.headers.get("X-Guest-Token")
     if not token:
@@ -268,7 +297,11 @@ def _caller(request: Request) -> tuple[Optional[str], Optional[str]]:
     return user.get("uid"), None
 
 
-@deliveryRouter.post("/delivery/report-failed", description="Rider reports a failed delivery attempt")
+@deliveryRouter.post(
+    "/delivery/report-failed",
+    description="Rider reports a failed delivery attempt",
+    dependencies=[Depends(rate_limit_dependency("delivery_report_failed", limit=30, window_seconds=60, scope="uid"))],
+)
 def report_failed(request: Request, data: ReportFailedBody):
     user_uid, guest_token = _caller(request)
     if not user_uid and not guest_token:
@@ -303,7 +336,11 @@ class RouteLegsBody(BaseModel):
     stops: List[LatLng] = Field(default_factory=list, max_length=RouteService.MAX_STOPS)
 
 
-@deliveryRouter.post("/delivery/route-legs", description="Distance and time per stop, in the order sent")
+@deliveryRouter.post(
+    "/delivery/route-legs",
+    description="Distance and time per stop, in the order sent",
+    dependencies=[Depends(rate_limit_dependency("delivery_route_legs", limit=30, window_seconds=60, scope="token_or_ip"))],
+)
 def route_legs(request: Request, data: RouteLegsBody):
     user_uid, guest_token = _caller(request)
     if not user_uid and not guest_token:

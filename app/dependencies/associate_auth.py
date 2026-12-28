@@ -32,12 +32,12 @@ def validate_object_id(value: Optional[str], field_name: str = "id") -> str:
 
 
 def _assoc_grant_enforcing() -> bool:
-    mode = (os.getenv("ASSOC_GRANT_MODE") or "log_only").strip().lower()
-    return mode == "enforce"
+    mode = (os.getenv("ASSOC_GRANT_MODE") or "enforce").strip().lower()
+    return mode not in ("log", "log_only")
 
 
 def check_associate_grant(request: Request, group_id: str, grant_key: str) -> None:
-    """Check `grant_key` in `group_id` behind `ASSOC_GRANT_MODE=log_only|enforce` (default log_only)."""
+    """Check `grant_key` in `group_id` behind `ASSOC_GRANT_MODE=enforce|log_only` (default enforce)."""
     if group_auth.is_super_admin_request(request):
         return
     caller_uid = group_auth.require_authenticated_uid(request)

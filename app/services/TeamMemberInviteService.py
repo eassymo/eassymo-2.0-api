@@ -1,12 +1,14 @@
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 import os
 
 from fastapi import HTTPException, status
+from pymongo import ReturnDocument
 from pymongo.errors import PyMongoError
 from bson import ObjectId
 
+from app.config import database
 from app.repositories import GroupRepository as groupRepository
 from app.repositories import TeamMemberInviteRepository as teamMemberInviteRepository
 from app.repositories import RolesRepository as rolesRepository
@@ -165,47 +167,138 @@ def insert(team_member_invite: TeamMemberInvite):
         raise Exception(f'Failed to insert team member invite{str(err)}')
 
 
-def change_invite_status(invite_id: str, new_status: TeamMemberInviteStatus, user_uid: str):
+INVITE_ALREADY_USED_DETAIL = "Esta invitación ya fue utilizada o cancelada."
+_TERMINAL_INVITE_STATUSES = [
+    TeamMemberInviteStatus.ACCEPTED.value,
+    TeamMemberInviteStatus.REJECTED.value,
+    "CANCELLED",
+]
+
+
+def _is_invite_terminal(invite_data: Dict[str, Any]) -> bool:
+    top_status = invite_data.get("status")
+    if top_status is not None:
+        top_val = (top_status.value if hasattr(top_status, "value") else str(top_status)).strip().upper()
+        if top_val and top_val not in ("PENDING", "SENT"):
+            return True
+    for ch in (invite_data.get("status_changes") or []):
+        st = ch.get("status") if isinstance(ch, dict) else getattr(ch, "status", None)
+        st_val = (st.value if hasattr(st, "value") else str(st or "")).strip().upper()
+        if st_val in _TERMINAL_INVITE_STATUSES:
+            return True
+    return False
+
+
+def _assert_invite_email_matches_caller(
+    invite_data: Dict[str, Any],
+    user_uid: str,
+    caller_email: Optional[str] = None,
+) -> None:
+    if invite_data.get("is_public"):
+        return
+    invite_email = str(invite_data.get("email") or "").strip().lower()
+    if not invite_email:
+        return
+    resolved_caller_email = str(caller_email or "").strip().lower()
+    if not resolved_caller_email:
+        user_info = list(userRepository.find_by_uid(user_uid) or [])
+        if user_info:
+            resolved_caller_email = str((user_info[0] or {}).get("email") or "").strip().lower()
+    if not resolved_caller_email or resolved_caller_email != invite_email:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Esta invitación pertenece a otro correo electrónico.",
+        )
+
+
+def _claim_invite_atomically(
+    invite_oid: ObjectId,
+    invite_data: Dict[str, Any],
+    new_status: TeamMemberInviteStatus,
+) -> Dict[str, Any]:
+    now = datetime.now(ZoneInfo("UTC"))
+    status_entry = TeamMemberInviteStatusChange(status=new_status, timestamp=now).toJson()
+    claim_filter = {
+        "_id": invite_oid,
+        "status": {"$nin": _TERMINAL_INVITE_STATUSES},
+        "status_changes.status": {"$nin": _TERMINAL_INVITE_STATUSES},
+    }
+    if isinstance(invite_data.get("status_changes"), list):
+        update_doc = {
+            "$set": {"status": new_status.value},
+            "$push": {"status_changes": status_entry},
+        }
+    else:
+        update_doc = {
+            "$set": {"status": new_status.value, "status_changes": [status_entry]},
+        }
+    claimed = database.db["TeamMemberInvite"].find_one_and_update(
+        claim_filter,
+        update_doc,
+        return_document=ReturnDocument.AFTER,
+    )
+    if not claimed:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=INVITE_ALREADY_USED_DETAIL,
+        )
+    return claimed
+
+
+def change_invite_status(
+    invite_id: str,
+    new_status: TeamMemberInviteStatus,
+    user_uid: str,
+    caller_email: Optional[str] = None,
+):
     try:
         match new_status:
             case TeamMemberInviteStatus.ACCEPTED:
-                return _accept_invite(invite_id, user_uid)
+                return _accept_invite(invite_id, user_uid, caller_email=caller_email)
             case TeamMemberInviteStatus.REJECTED:
-                return _reject_invite(invite_id)
+                return _reject_invite(invite_id, user_uid, caller_email=caller_email)
+    except HTTPException:
+        raise
     except PyMongoError as err:
         raise Exception(f'Failed to verify if invite can be sent {str(err)}')
 
 
-def _accept_invite(invite_id: str, user_uid: str):
+def _accept_invite(invite_id: str, user_uid: str, caller_email: Optional[str] = None):
     try:
-        invite_id = ObjectId(invite_id)
-        invite_data = teamMemberInviteRepository.find_by_id(str(invite_id))
-        if invite_data != None:
+        invite_oid = ObjectId(invite_id)
+        invite_data = teamMemberInviteRepository.find_by_id(str(invite_oid))
+        if invite_data is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f'Invitación {invite_oid} no encontrada.',
+            )
 
-            invite = TeamMemberInvite(**invite_data)
+        if _is_invite_terminal(invite_data):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=INVITE_ALREADY_USED_DETAIL,
+            )
 
-            invite.change_status(TeamMemberInviteStatus.ACCEPTED.value)
+        _assert_invite_email_matches_caller(invite_data, user_uid, caller_email=caller_email)
 
-            role_data = rolesRepository.find_by_id(invite.role)
+        # Atomically claim the invite BEFORE mutating roles/group/user so concurrent replays cannot duplicate UserRoles.
+        modified_invite = _claim_invite_atomically(
+            invite_oid, invite_data, TeamMemberInviteStatus.ACCEPTED
+        )
 
-            if role_data != None:
-                role = RolesSchema(**role_data)
-                _create_user_role(user_uid, role.value, invite.group)
-            
-            _add_user_to_group(invite, user_uid)
-            _add_group_to_user(user_uid, invite.group)
-            
+        invite = TeamMemberInvite(**modified_invite)
+        role_data = rolesRepository.find_by_id(invite.role)
+        if role_data is not None:
+            role = RolesSchema(**role_data)
+            _create_user_role(user_uid, role.value, invite.group)
 
-            invite_payload = invite.toJson()
-            invite_payload.pop('id')
+        _add_user_to_group(invite, user_uid)
+        _add_group_to_user(user_uid, invite.group)
 
-            modified_invite = teamMemberInviteRepository.find_one_and_update(
-                str(invite_id), invite_payload)
+        return invite.toJson()
 
-            return TeamMemberInvite(**modified_invite).toJson()
-
-        raise Exception(f'Error invite with id {invite_id} not found')
-
+    except HTTPException:
+        raise
     except Exception as err:
         raise Exception(f'Error while changing invite status {err}')
 
@@ -255,24 +348,31 @@ def _create_user_role(
         raise Exception('Error while creating the user role')
 
 
-def _reject_invite(invite_id: str):
+def _reject_invite(invite_id: str, user_uid: str | None = None, caller_email: Optional[str] = None):
     try:
-        invite_id = ObjectId(invite_id)
-        invite_data = teamMemberInviteRepository.find_by_id(invite_id)
+        invite_oid = ObjectId(invite_id)
+        invite_data = teamMemberInviteRepository.find_by_id(str(invite_oid))
+        if invite_data is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f'Invitación {invite_oid} no encontrada.',
+            )
 
-        if invite_data != None:
-            invite = TeamMemberInvite(**invite_data)
-            invite.change_status(TeamMemberInviteStatus.REJECTED.value)
+        if _is_invite_terminal(invite_data):
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=INVITE_ALREADY_USED_DETAIL,
+            )
 
-            invite_payload = invite.toJson()
-            invite_payload.pop('id')
+        if user_uid:
+            _assert_invite_email_matches_caller(invite_data, user_uid, caller_email=caller_email)
 
-            modified_invite = teamMemberInviteRepository.find_one_and_update(
-                invite_id, invite_payload)
-
-            return TeamMemberInvite(**modified_invite).toJson()
-
-        raise Exception(f'Error invite with id {invite_id} not found')
+        modified_invite = _claim_invite_atomically(
+            invite_oid, invite_data, TeamMemberInviteStatus.REJECTED
+        )
+        return TeamMemberInvite(**modified_invite).toJson()
+    except HTTPException:
+        raise
     except Exception as err:
         raise Exception(f'Error while changing invite status {err}')
 
@@ -314,6 +414,8 @@ def find_by_id(id: str) -> Dict[str, Any]:
 
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail=f"invite with id {id} not found")
-    except (PyMongoError, HTTPException) as e:
-        raise (HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
-               detail=f'Error while fetching the invite {str(e)}'))
+    except HTTPException:
+        raise
+    except PyMongoError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f'Error while fetching the invite {str(e)}')

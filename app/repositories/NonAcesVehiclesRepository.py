@@ -358,7 +358,10 @@ def find_non_aces_by_name_simple(search_argument: str, year: int):
         List of matching vehicles
     """
     try:
-        search_pattern = {"$regex": search_argument, "$options": "i"}
+        safe_search = sanitize_search_term(search_argument)
+        if not safe_search:
+            return []
+        search_pattern = {"$regex": safe_search, "$options": "i"}
         
         query = {
             "year": year,

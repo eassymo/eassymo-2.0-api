@@ -186,18 +186,28 @@ def test_send_reminder_shared_15m_and_60m_between_buyer_and_commissioner(monkeyp
         res = client_comm.post(f"/partRequest/{OID_REQUEST}/send-reminder", json={"pending_group_ids": [OID_SELLER_BUYER], "store_name": "AutoPartes"})
     assert res.status_code == 409
 
-    # 200 after 15 minutes for commissioner (and filters pending_group_ids to subscribed only)
+    # 403 when an unsubscribed store is passed in pending_group_ids
     ready_doc = _part_request_doc(created_ago_min=20)
-    with patch.object(PartRequestService.partRequestRepository, "find_one_by_id", return_value=ready_doc), \
-         patch.object(PartRequestService.partRequestRepository, "edit_part_request") as edit_mock, \
-         patch.object(PartRequestService, "__format_part_request", return_value={"_id": OID_REQUEST}), \
-         patch("app.services.notification_fanout.fanout_part_request_reminder", return_value=1) as fanout:
-        res = client_comm.post(
+    with patch.object(PartRequestService.partRequestRepository, "find_one_by_id", return_value=ready_doc):
+        res_unsub = client_comm.post(
             f"/partRequest/{OID_REQUEST}/send-reminder",
             json={"pending_group_ids": [OID_SELLER_BUYER, OID_SELLER_OUTSIDE], "store_name": "AutoPartes"},
         )
+    assert res_unsub.status_code == 403
+
+    # 200 after 15 minutes for commissioner with subscribed sellers (store_name derived from DB)
+    with patch.object(PartRequestService.partRequestRepository, "find_one_by_id", return_value=ready_doc), \
+         patch.object(PartRequestService.partRequestRepository, "edit_part_request") as edit_mock, \
+         patch.object(PartRequestService, "__format_part_request", return_value={"_id": OID_REQUEST}), \
+         patch("app.repositories.GroupRepository.find_by_id", return_value={"name": "Taller DB"}), \
+         patch("app.services.notification_fanout.fanout_part_request_reminder", return_value=1) as fanout:
+        res = client_comm.post(
+            f"/partRequest/{OID_REQUEST}/send-reminder",
+            json={"pending_group_ids": [OID_SELLER_BUYER], "store_name": "Spoofed"},
+        )
     assert res.status_code == 200
     assert fanout.call_args.kwargs["pending_group_ids"] == [OID_SELLER_BUYER]
+    assert fanout.call_args.kwargs["store_name"] == "Taller DB"
     edit_mock.assert_called_once()
 
     # 409 for buyer 5 minutes after commissioner sent reminder (shared 60m cooldown)
@@ -422,14 +432,13 @@ def test_send_reminder_zero_subscribed_does_not_spam_or_burn_cooldown(monkeypatc
     # Non-list pending_group_ids -> 400
     assert c_comm.post(f"/partRequest/{OID_REQUEST}/send-reminder", json={"pending_group_ids": "not-a-list", "store_name": "X"}).status_code == 400
 
-    # Empty subscribedSellers -> 200 sent=0, does not call fanout or stamp last_reminder_at
+    # Empty subscribedSellers with unsubscribed pending_group_ids -> 403 (never spams or burns cooldown)
     empty_sub_doc = _part_request_doc(created_ago_min=30, subscribed_sellers=[])
     with patch.object(PartRequestService.partRequestRepository, "find_one_by_id", return_value=empty_sub_doc), \
          patch.object(PartRequestService.partRequestRepository, "edit_part_request") as edit_mock, \
          patch("app.services.notification_fanout.fanout_part_request_reminder") as fanout:
         res = c_comm.post(f"/partRequest/{OID_REQUEST}/send-reminder", json={"pending_group_ids": [OID_SELLER_OUTSIDE], "store_name": "X"})
-    assert res.status_code == 200
-    assert res.json()["body"]["sent"] == 0
+    assert res.status_code == 403
     fanout.assert_not_called()
     edit_mock.assert_not_called()
 

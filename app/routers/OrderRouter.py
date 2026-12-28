@@ -1,5 +1,13 @@
 from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Body, Depends, status, Query, Request
+from app.dependencies.group_auth import (
+    assert_any_group_membership,
+    assert_read_any_group_access,
+    assert_read_group_access,
+    is_super_admin_request,
+    require_authenticated_uid,
+    validate_oid,
+)
 from app.schemas.Order import Order, OrderStatus
 from app.services import OrderService
 from app.services import DeliveryService
@@ -8,6 +16,7 @@ from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_re
 from typing import Any, Dict, Literal, Optional
 from pydantic import BaseModel, Field
 from app.authz import grant_keys as grant_keys
+from app.middleware.rate_limit import rate_limit_dependency
 from app.schemas.Order import BuyerCancelReason, CancelReason
 
 # Role value for delivery persons (DEALER_SHOP)
@@ -51,13 +60,12 @@ def find(
     search_argument: Optional[str] = Query(None, title="search_argument")
 ):
     try:
-        from app.dependencies.group_auth import assert_read_any_group_access, assert_read_group_access
-
         if group_id:
             assert_read_group_access(request, group_id)
         response = OrderService.find(
             id, group_id, current_role, search_argument,
-            requesting_user_uid=(getattr(request.state, "user", None) or {}).get("uid"))
+            requesting_user_uid=(getattr(request.state, "user", None) or {}).get("uid"),
+            is_super_admin=is_super_admin_request(request))
         if id and not group_id and response:
             if isinstance(response, dict) and ("orders" in response or "sales" in response):
                 items = [*(response.get("orders") or []), *(response.get("sales") or [])]
@@ -78,9 +86,15 @@ def find(
         return error_json_response(e)
 
 
-@orderRouter.post("/assign-delivery", description="Assigns a delivery person and advances order to DISPATCHED", tags=["Orders"])
+@orderRouter.post(
+    "/assign-delivery",
+    description="Assigns a delivery person and advances order to DISPATCHED",
+    tags=["Orders"],
+    dependencies=[Depends(rate_limit_dependency("order_assign_delivery", limit=10, window_seconds=60, scope="uid"))],
+)
 def assign_delivery(request: Request, data: dict = Body(...)):
     try:
+        requesting_uid = require_authenticated_uid(request)
         order_id = data.get("order_id")
         assignment_type = data.get("assignment_type")
         user_id = data.get("user_id")
@@ -99,8 +113,6 @@ def assign_delivery(request: Request, data: dict = Body(...)):
                 content=get_unsuccessful_response("assignment_type is required"),
             )
 
-        requesting_uid = request.state.user.get("uid")
-
         response = OrderService.assign_delivery(
             order_id=order_id,
             assignment_type=assignment_type,
@@ -116,7 +128,12 @@ def assign_delivery(request: Request, data: dict = Body(...)):
         return JSONResponse(status_code=status_code, content=get_unsuccessful_response(e))
 
 
-@orderRouter.post("/change-status", description="Changes the status of the order", tags=["Orders"])
+@orderRouter.post(
+    "/change-status",
+    description="Changes the status of the order",
+    tags=["Orders"],
+    dependencies=[Depends(rate_limit_dependency("order_change_status", limit=30, window_seconds=60, scope="uid"))],
+)
 def change_order_status(request: Request, data: dict = Body(...)):
     try:
         new_status = data.get("new_status")
@@ -152,6 +169,7 @@ def change_order_status(request: Request, data: dict = Body(...)):
                     content=get_unsuccessful_response("Guest delivery persons can only mark orders as RECIEVED"),
                 )
             guest_profile = DeliveryService.validate_guest_token(guest_token)
+            order_id = validate_oid(order_id, "order_id")
             from app.repositories import OrderRepository as orderRepository
             from bson import ObjectId
             order_doc = orderRepository.find_one({"_id": ObjectId(order_id)})
@@ -187,11 +205,15 @@ def change_order_status(request: Request, data: dict = Body(...)):
                 is_delayed=is_delayed,
                 requesting_user_uid=None,
                 enforce_delivery_completion_proof=True,
+                is_guest_verified=True,
             )
             return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
 
         # --- Authenticated path ---
-        user = request.state.user
+        caller_uid = require_authenticated_uid(request)
+        order_id = validate_oid(order_id, "order_id")
+        user = getattr(request.state, "user", None) or {}
+        super_admin = is_super_admin_request(request)
         if _is_delivery_restricted_caller(request, user, order_id):
             if new_status != OrderStatus.RECIEVED.name:
                 return JSONResponse(
@@ -214,7 +236,7 @@ def change_order_status(request: Request, data: dict = Body(...)):
                     ),
                 )
             assigned_uid = (order_doc.get("delivery_assignment") or {}).get("user_id")
-            if assigned_uid != user.get("uid"):
+            if assigned_uid != caller_uid:
                 return JSONResponse(
                     status_code=status.HTTP_403_FORBIDDEN,
                     content=get_unsuccessful_response("This order is not assigned to you"),
@@ -232,8 +254,9 @@ def change_order_status(request: Request, data: dict = Body(...)):
                 delivery_received_by_name=delivery_received_by_name,
                 to_be_delivered_time=to_be_delivered_time,
                 is_delayed=is_delayed,
-                requesting_user_uid=user.get("uid"),
+                requesting_user_uid=caller_uid,
                 enforce_delivery_completion_proof=True,
+                is_super_admin=super_admin,
             )
             return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
 
@@ -249,8 +272,9 @@ def change_order_status(request: Request, data: dict = Body(...)):
             delivery_received_by_name=delivery_received_by_name,
             to_be_delivered_time=to_be_delivered_time,
             is_delayed=is_delayed,
-            requesting_user_uid=user.get("uid"),
+            requesting_user_uid=caller_uid,
             enforce_delivery_completion_proof=False,
+            is_super_admin=super_admin,
         )
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
@@ -366,10 +390,11 @@ def _order_allowed_groups_and_uids(order_data: dict) -> tuple[list[str], list[st
 @orderRouter.get("/{id}", description="Get order by id", tags=["Orders"], response_model=Order)
 def find_by_id(request: Request, id: str):
     try:
-        from app.dependencies.group_auth import assert_read_any_group_access
-
         response = OrderService.find_by_id(
-            id, requesting_user_uid=(getattr(request.state, "user", None) or {}).get("uid"))
+            id,
+            requesting_user_uid=(getattr(request.state, "user", None) or {}).get("uid"),
+            is_super_admin=is_super_admin_request(request),
+        )
         if response:
             group_ids, allowed_uids = _order_allowed_groups_and_uids(response)
             assert_read_any_group_access(
@@ -386,34 +411,47 @@ def find_by_id(request: Request, id: str):
 @orderRouter.post("/change-delivery-time", description="Changes the delivery time of an order", tags=["Orders"])
 def change_delivery_time(request: Request, data: dict = Body(...)):
     try:
-        from app.dependencies.group_auth import assert_read_any_group_access
-
-        order_id = data.get("order_id")
-        if order_id:
-            existing = OrderService.find_by_id(
-                order_id, requesting_user_uid=(getattr(request.state, "user", None) or {}).get("uid"))
-            if existing:
-                offer = existing.get("offer") if isinstance(existing.get("offer"), dict) else {}
-                offer_group = existing.get("offer_group") if isinstance(existing.get("offer_group"), dict) else {}
-                seller_groups = [offer_group.get("_id"), offer.get("group_id")]
-                delivery_assignment = (
-                    existing.get("delivery_assignment")
-                    if isinstance(existing.get("delivery_assignment"), dict)
-                    else {}
-                )
-                rider_uids = [
-                    delivery_assignment.get("user_id"),
-                    existing.get("delivery_user_id"),
-                    existing.get("delivery_assigned_to_user_id"),
-                ]
-                assert_read_any_group_access(
-                    request,
-                    seller_groups,
-                    allowed_uids=rider_uids,
-                    detail="No tienes permiso para cambiar el horario de esta orden.",
-                )
+        super_admin = is_super_admin_request(request)
+        if not super_admin:
+            require_authenticated_uid(request)
+        caller_uid = (getattr(request.state, "user", None) or {}).get("uid")
+        order_id = validate_oid(data.get("order_id"), "order_id")
+        existing = OrderService.find_by_id(
+            order_id,
+            requesting_user_uid=caller_uid,
+            is_super_admin=super_admin,
+        )
+        if not existing:
+            return JSONResponse(
+                status_code=status.HTTP_404_NOT_FOUND,
+                content=get_unsuccessful_response("Orden no encontrada."),
+            )
+        offer = existing.get("offer") if isinstance(existing.get("offer"), dict) else {}
+        offer_group = existing.get("offer_group") if isinstance(existing.get("offer_group"), dict) else {}
+        seller_groups = [offer_group.get("_id"), offer.get("group_id")]
+        delivery_assignment = (
+            existing.get("delivery_assignment")
+            if isinstance(existing.get("delivery_assignment"), dict)
+            else {}
+        )
+        rider_uids = [
+            delivery_assignment.get("user_id"),
+            existing.get("delivery_user_id"),
+            existing.get("delivery_assigned_to_user_id"),
+        ]
+        assert_any_group_membership(
+            request,
+            seller_groups,
+            allowed_uids=rider_uids,
+            detail="Solo la tienda vendedora o el repartidor asignado pueden cambiar la hora de entrega.",
+        )
         response = OrderService.change_delivery_time(
-            data["order_id"], data["new_delivery_time"], data["is_delayed"])
+            order_id,
+            data["new_delivery_time"],
+            data["is_delayed"],
+            requesting_user_uid=caller_uid,
+            is_super_admin=super_admin,
+        )
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))
     except Exception as e:
         return error_json_response(e)

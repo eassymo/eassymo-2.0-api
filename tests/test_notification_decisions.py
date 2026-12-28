@@ -34,9 +34,11 @@ def test_other_statuses_do_not_resolve():
 
 
 def test_creating_an_offer_resolves_the_quote_reminder():
+    from bson import ObjectId
     from app.schemas.Offer import Offer
     from app.services import OfferService as svc
-    offer = Offer(request_id="r1", user_uid="u", group_id="g1", unit_of_measure="Pieza",
+    req_id = str(ObjectId())
+    offer = Offer(request_id=req_id, user_uid="u", group_id="g1", unit_of_measure="Pieza",
                   internalComments="", publicComments="", brand="Fritec", guarantee="60 km", status="Created", type="PartOffer", price=10)
     with patch.object(svc, "brandService"), patch.object(svc, "guaranteeService"), \
          patch.object(svc.groupRepository, "find_by_id", return_value=None), \
@@ -44,7 +46,7 @@ def test_creating_an_offer_resolves_the_quote_reminder():
          patch.object(svc.offerRepository, "insert", return_value=MagicMock(inserted_id="of1")), \
          patch.object(NotificationService, "resolve_decisions") as resolve:
         svc.insert(offer, "tok")
-    resolve.assert_called_once_with("request:r1:quote:g1")
+    resolve.assert_called_once_with(f"request:{req_id}:quote:g1")
 
 
 @pytest.mark.parametrize("previous", [OfferStatus.pending_approval, OfferStatus.workshop_approval_pending])
@@ -66,9 +68,10 @@ def test_confirming_an_order_resolves_the_confirm_decision():
     doc["status_history"] = []
     with patch.object(svc.orderRepository, "find_by_id", return_value=[doc]), \
          patch.object(svc.orderRepository, "edit", return_value={**doc, "status": "CONFIRMED"}), \
+         patch("app.dependencies.group_auth._safe_user_belongs_to_group", return_value=True), \
          patch("app.services.notification_fanout.fanout_order_status_change"), \
          patch.object(NotificationService, "resolve_decisions") as resolve:
-        svc.change_order_status(str(OID), "CONFIRMED", None, None, None)
+        svc.change_order_status(str(OID), "CONFIRMED", None, None, None, requesting_user_uid="seller-uid")
     resolve.assert_called_once_with(f"order:{OID}:confirm")
 
 
