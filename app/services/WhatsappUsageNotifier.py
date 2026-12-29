@@ -1,6 +1,7 @@
 """Push notifications about WhatsApp usage limits (store managers and super admins)."""
 
 import logging
+import os
 from datetime import datetime
 from typing import List, Literal, Optional
 
@@ -15,8 +16,19 @@ from app.services.WhatsappUsageService import UsageSnapshot
 logger = logging.getLogger(__name__)
 
 NAVIGATE_URL = "/user-configuration/whatsapp-pos"
-ADMIN_USAGE_URL = "/super-admin/whatsapp/usage"
+ADMIN_USAGE_PATH = "/whatsapp/usage"
+ADMIN_CREDIT_REQUESTS_PATH = "/whatsapp/credit-requests"
+DEFAULT_ADMIN_APP_ORIGIN = "https://ops.eassymo.mx"
 SUPER_ADMIN_ROLE = "super_admin"
+
+
+def _admin_web_push_enabled() -> bool:
+    return os.getenv("ADMIN_WEB_PUSH_ENABLED", "false").strip().lower() == "true"
+
+
+def _admin_url(path: str) -> str:
+    origin = (os.getenv("ADMIN_APP_ORIGIN") or DEFAULT_ADMIN_APP_ORIGIN).strip().rstrip("/")
+    return f"{origin or DEFAULT_ADMIN_APP_ORIGIN}{path}"
 
 
 class WhatsappUsageNotifier:
@@ -80,13 +92,21 @@ class WhatsappUsageNotifier:
         return sent
 
     def push_admins_credit_request(self, group_id: str, store_name: str, requested_by: str) -> int:
+        if not _admin_web_push_enabled():
+            logger.info(
+                "whatsapp_usage_notifier admin_web_push_disabled event=credit_request group_id=%s requested_by=%s",
+                group_id,
+                requested_by,
+            )
+            return 0
         sent = 0
+        url = _admin_url(ADMIN_CREDIT_REQUESTS_PATH)
         for uid in self.super_admin_uids():
             sent += self._send(
                 uid,
                 "Solicitud de más solicitudes de WhatsApp",
                 f"{store_name} pidió más solicitudes de WhatsApp.",
-                {"navigateToUrl": "/super-admin/whatsapp/credit-requests", "group_id": str(group_id), "requested_by": str(requested_by)},
+                {"navigateToUrl": url, "group_id": str(group_id), "requested_by": str(requested_by)},
             )
         return sent
 
@@ -114,11 +134,19 @@ class WhatsappUsageNotifier:
         reason: str,
         action: str,
     ) -> int:
+        if not _admin_web_push_enabled():
+            logger.info(
+                "whatsapp_usage_notifier admin_web_push_disabled event=moderation group_id=%s reason=%s action=%s",
+                group_id,
+                reason,
+                action,
+            )
+            return 0
         sent = 0
         title = "Alerta de moderación en WhatsApp"
         body = f"{store_name} ({phone_masked}): {reason} -> {action}."
         data = {
-            "navigateToUrl": ADMIN_USAGE_URL,
+            "navigateToUrl": _admin_url(ADMIN_USAGE_PATH),
             "group_id": str(group_id),
             "reason": str(reason),
             "action": str(action),
@@ -146,11 +174,17 @@ class WhatsappUsageNotifier:
         return sent
 
     def push_admins_circuit_breaker(self, reason: str) -> int:
+        if not _admin_web_push_enabled():
+            logger.info(
+                "whatsapp_usage_notifier admin_web_push_disabled event=circuit_breaker reason=%s",
+                reason,
+            )
+            return 0
         sent = 0
         title = "Límite global de audio alcanzado"
         body = f"Se pausó la transcripción de notas de voz automáticamente ({reason})."
         data = {
-            "navigateToUrl": ADMIN_USAGE_URL,
+            "navigateToUrl": _admin_url(ADMIN_USAGE_PATH),
             "reason": str(reason),
         }
         for uid in self.super_admin_uids():

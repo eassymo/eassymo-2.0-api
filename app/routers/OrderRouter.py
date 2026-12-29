@@ -302,7 +302,7 @@ def resolve_issue(request: Request, id: str, data: ResolveIssueBody):
                                 content=get_unsuccessful_response("User not authenticated"))
         response = IssueResolutionService.resolve_issue(
             id, data.action, uid,
-            is_support=user.get("super_admin") is True,
+            is_support=False,
             note=data.note, new_time=data.new_time, new_rider=data.new_rider, contact=data.contact,
         )
         return JSONResponse(status_code=status.HTTP_200_OK, content=get_successful_response(response))

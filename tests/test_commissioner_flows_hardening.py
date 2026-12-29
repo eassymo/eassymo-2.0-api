@@ -197,10 +197,11 @@ class TestCommissionerReadRoutesAuthz:
         ):
             assert AsgiClient(app_member).get(path_tpl.format(cid=OID_COMM)).status_code == 200
 
-        # 200 super_admin bypass
+        # Non-member super_admin gets 403 (zero ambient bypass)
         app_admin = _build_app(router, user_state={"uid": "admin-1", "super_admin": True})
-        with patch.object(service_mod, service_fn, return_value=service_return):
-            assert AsgiClient(app_admin).get(path_tpl.format(cid=OID_FOREIGN)).status_code == 200
+        with patch.object(group_auth, "user_belongs_to_group", return_value=False), \
+             patch.object(service_mod, service_fn, return_value=service_return):
+            assert AsgiClient(app_admin).get(path_tpl.format(cid=OID_FOREIGN)).status_code == 403
 
 
 class TestCommissionerAcceptOfferRouteAuthz:
@@ -359,17 +360,18 @@ class TestCommissionerInviteRoutesAuthz:
         ):
             assert AsgiClient(app_member).get(f"/commissioner-invites/{OID_INVITE}").status_code == 200
 
-        # 200 super_admin bypass
+        # Non-member super_admin gets 403 (zero ambient bypass)
         app_admin = _build_app(
             CommissionerInviteRoutes.commissionerInviteRouter,
             user_state={"uid": "admin-1", "super_admin": True},
         )
-        with patch.object(
-            CommissionerInviteRoutes.commissionerInviteService,
-            "find_by_id_public",
-            return_value=invite_json,
-        ):
-            assert AsgiClient(app_admin).get(f"/commissioner-invites/{OID_INVITE}").status_code == 200
+        with patch.object(group_auth, "user_belongs_to_group", return_value=False), \
+             patch.object(
+                 CommissionerInviteRoutes.commissionerInviteService,
+                 "find_by_id_public",
+                 return_value=invite_json,
+             ):
+            assert AsgiClient(app_admin).get(f"/commissioner-invites/{OID_INVITE}").status_code == 403
 
     def test_write_invite_routes_enforce_membership_objectid_and_grant_modes(self, monkeypatch):
         app_comm = _build_app(

@@ -114,7 +114,12 @@ def resolve_issue(
         when = _parse_time(new_time)
         if new_rider:
             # Validates membership and statuses before anything is resolved.
-            OrderService.assign_delivery(order_id=order_id, requesting_user_uid=uid, **new_rider)
+            OrderService.assign_delivery(
+                order_id=order_id,
+                requesting_user_uid=uid,
+                is_super_admin=is_support,
+                **new_rider,
+            )
             doc = list(orderRepository.find_by_id(oid))[0]
         order = Order(**doc)
         order.change_delivery_time(when, current_deliver_promise_delayed=False)

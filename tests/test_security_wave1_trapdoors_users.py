@@ -105,9 +105,9 @@ def test_get_user_by_uid_blocks_other_user_and_allows_self_and_super_admin(monke
     self_resp = AsgiClient(_build_app({"uid": "victim-uid"})).get("/users/victim-uid")
     assert self_resp.status_code == 200
 
-    # Super admin -> 200
+    # Non-member super_admin gets 403 (zero ambient bypass)
     admin_resp = AsgiClient(_build_app({"uid": "admin-uid", "super_admin": True})).get("/users/victim-uid")
-    assert admin_resp.status_code == 200
+    assert admin_resp.status_code == 403
 
 
 def test_put_user_blocks_other_user_and_preserves_groups_roles_and_strips_super_admin(monkeypatch):
@@ -152,13 +152,10 @@ def test_put_user_blocks_other_user_and_preserves_groups_roles_and_strips_super_
     assert "roles" not in saved_docs[0]
     assert "super_admin" not in saved_docs[0]
 
-    # Super admin caller CAN update roles, still never writes groups/_id/super_admin
+    # Non-self super_admin caller gets 403 on tenant PUT /users/{uid}
     resp_admin = AsgiClient(_build_app({"uid": "admin-uid", "super_admin": True})).request("PUT", "/users/me-uid", json=payload)
-    assert resp_admin.status_code == 200, resp_admin.text
-    assert saved_docs[1]["roles"] == ["322"]
-    assert "groups" not in saved_docs[1]
-    assert "_id" not in saved_docs[1]
-    assert "super_admin" not in saved_docs[1]
+    assert resp_admin.status_code == 403
+    assert len(saved_docs) == 1
 
 
 def test_put_user_never_writes_lookup_expanded_groups_and_returns_hydrated_groups(monkeypatch):
@@ -256,12 +253,9 @@ def test_get_users_requires_super_admin_or_group_owner_with_min_query_and_redact
     assert all("location" not in item for item in body)
     assert all("groups" not in item for item in body)
 
-    # Super admin gets unredacted phone and does not require ownership
+    # Non-owner super_admin gets 403 (zero ambient bypass on tenant /users search)
     admin_resp = AsgiClient(_build_app({"uid": "admin-uid", "super_admin": True})).get("/users?search_argument=car")
-    assert admin_resp.status_code == 200
-    admin_body = admin_resp.json()["body"]
-    assert len(admin_body) == 20
-    assert admin_body[0]["phone"] == "+525500000000"
+    assert admin_resp.status_code == 403
 
 
 # ---------------------------------------------------------------------------
@@ -306,12 +300,11 @@ def test_create_group_blocks_creating_for_another_user_or_owner(monkeypatch):
     assert ok_resp.status_code == 201, ok_resp.text
     assert calls == [{"user_id": "attacker-uid", "owner": None}]
 
-    # Super admin can specify user_id -> 201
+    # Non-owner super_admin cannot create a group for another user over tenant endpoint
     admin_app = _build_app({"uid": "admin-uid", "super_admin": True})
     admin_app.dependency_overrides[GroupRouter.get_mysql_db] = lambda: None
     admin_resp = AsgiClient(admin_app).post("/group?user_id=victim-uid", json={**base_payload, "owner": "victim-uid"})
-    assert admin_resp.status_code == 201, admin_resp.text
-    assert calls[-1] == {"user_id": "victim-uid", "owner": "victim-uid"}
+    assert admin_resp.status_code == 403
 
 
 def test_list_employees_from_group_enforces_membership_and_objectid(monkeypatch):
@@ -339,9 +332,9 @@ def test_list_employees_from_group_enforces_membership_and_objectid(monkeypatch)
     assert ok_resp.status_code == 200, ok_resp.text
     assert len(ok_resp.json()["body"]) == 1
 
-    # Super admin -> 200
+    # Non-member super_admin gets 403 (zero ambient bypass)
     admin_resp = AsgiClient(_build_app({"uid": "admin-uid", "super_admin": True})).get(f"/group/list-employees-from-group/{gid}")
-    assert admin_resp.status_code == 200
+    assert admin_resp.status_code == 403
 
 
 def test_users_from_group_ids_validates_size_and_objectids(monkeypatch):

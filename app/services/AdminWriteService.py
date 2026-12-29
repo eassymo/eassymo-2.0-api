@@ -22,6 +22,36 @@ from app.schemas.UserRoles import UserRoles
 db = database.db
 
 
+_SUPER_ADMIN_ROLE = "super_admin"
+_SUPER_ADMIN_CLI_ONLY_DETAIL = (
+    "El rol super_admin solo se gestiona por CLI (scripts.manage_super_admin)"
+)
+
+
+def _reject_super_admin_role_over_http(role_value: Optional[Any]) -> None:
+    if role_value is None:
+        return
+    clean = str(role_value).strip()
+    if clean == _SUPER_ADMIN_ROLE:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=_SUPER_ADMIN_CLI_ONLY_DETAIL,
+        )
+    # Also block any role marked all_grants=True in Roles collection.
+    try:
+        roles_col = db["Roles"] if db is not None else None
+        doc = roles_col.find_one({"value": clean}) if roles_col is not None else None
+        if isinstance(doc, dict) and doc.get("all_grants") is True:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=_SUPER_ADMIN_CLI_ONLY_DETAIL,
+            )
+    except HTTPException:
+        raise
+    except Exception:
+        pass
+
+
 class AdminWriteService:
     @staticmethod
     def _log_action(
@@ -202,6 +232,7 @@ class AdminWriteService:
     ) -> Dict[str, Any]:
         if not role:
             raise HTTPException(status_code=400, detail="role is required")
+        _reject_super_admin_role_over_http(role)
 
         if action == "add":
             updated = db["Users"].find_one_and_update(
@@ -255,6 +286,7 @@ class AdminWriteService:
         for field in required:
             if not data.get(field):
                 raise HTTPException(status_code=400, detail=f"{field} is required")
+        _reject_super_admin_role_over_http(data.get("role"))
         AdminWriteService._assert_not_group_owner(data["user_uid"], data["group"], data["role"])
 
         payload = UserRoles(
@@ -282,6 +314,7 @@ class AdminWriteService:
         )
         if not existing:
             raise HTTPException(status_code=404, detail="User role assignment not found")
+        _reject_super_admin_role_over_http(existing.get("role"))
 
         if active and not existing.get("group"):
             raise HTTPException(
@@ -323,8 +356,10 @@ class AdminWriteService:
         )
         if not existing:
             raise HTTPException(status_code=404, detail="User role assignment not found")
+        _reject_super_admin_role_over_http(existing.get("role"))
 
         next_role = update_payload.get("role", existing.get("role"))
+        _reject_super_admin_role_over_http(next_role)
         next_group = update_payload.get("group", existing.get("group"))
         next_active = update_payload.get("active", existing.get("active"))
 
@@ -361,9 +396,12 @@ class AdminWriteService:
 
     @staticmethod
     def delete_user_role(admin_uid: str, assignment_id: str) -> Dict[str, Any]:
-        deleted = db["UserRoles"].find_one_and_delete(
-            {"_id": AdminWriteService._object_id(assignment_id)}
-        )
+        oid = AdminWriteService._object_id(assignment_id)
+        existing = db["UserRoles"].find_one({"_id": oid})
+        if not existing:
+            raise HTTPException(status_code=404, detail="User role assignment not found")
+        _reject_super_admin_role_over_http(existing.get("role"))
+        deleted = db["UserRoles"].find_one_and_delete({"_id": oid})
         if not deleted:
             raise HTTPException(status_code=404, detail="User role assignment not found")
         AdminWriteService._log_action(
@@ -371,51 +409,6 @@ class AdminWriteService:
         )
         deleted["_id"] = str(deleted["_id"])
         return deleted
-
-    @staticmethod
-    def manage_super_admin_claim(
-        admin_uid: str,
-        target_uid: str,
-        grant: bool,
-    ) -> Dict[str, Any]:
-        try:
-            user = auth.get_user(target_uid)
-            claims = dict(user.custom_claims or {})
-            if grant:
-                claims["super_admin"] = True
-            else:
-                claims.pop("super_admin", None)
-            auth.set_custom_user_claims(target_uid, claims or None)
-        except auth.UserNotFoundError as exc:
-            raise HTTPException(status_code=404, detail="Firebase user not found") from exc
-        except Exception as exc:
-            message = str(exc)
-            if "Invalid JWT Signature" in message:
-                raise HTTPException(
-                    status_code=503,
-                    detail=(
-                        "Firebase Admin credentials are invalid. "
-                        "Set FIREBASE_SERVICE_ACCOUNT_PATH to your service account JSON "
-                        "or place the JSON file in the API project root, then restart the server."
-                    ),
-                ) from exc
-            raise HTTPException(
-                status_code=500,
-                detail="Failed to update Firebase custom claims: {}".format(message),
-            ) from exc
-
-        AdminWriteService._log_action(
-            admin_uid,
-            "grant_super_admin" if grant else "revoke_super_admin",
-            "user",
-            target_uid,
-            {"grant": grant},
-        )
-        db["Users"].update_one(
-            {"uid": target_uid},
-            {"$set": {"super_admin": grant}},
-        )
-        return {"uid": target_uid, "super_admin": grant}
 
     @staticmethod
     def delete_pending_cart(

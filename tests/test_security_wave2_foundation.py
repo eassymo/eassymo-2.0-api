@@ -56,7 +56,9 @@ def test_assert_any_group_membership_always_enforces_even_in_log_only(monkeypatc
 
     assert group_auth.assert_any_group_membership(_req(uid="member"), ["g1"]) == "member"
     assert group_auth.assert_any_group_membership(_req(uid="owner-uid"), ["g1"], allowed_uids=["owner-uid"]) == "owner-uid"
-    assert group_auth.assert_any_group_membership(_req(uid="admin", super_admin=True), ["g1"]) == "admin"
+    with pytest.raises(HTTPException) as exc_admin:
+        group_auth.assert_any_group_membership(_req(uid="admin", super_admin=True), ["g1"])
+    assert exc_admin.value.status_code == 403
 
 
 def test_validate_oid_rejects_bad_and_returns_stripped():

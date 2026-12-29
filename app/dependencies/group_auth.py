@@ -36,8 +36,11 @@ def _log_read_scope_denied(request: Request, caller_uid: str, detail: str, **ext
 
 
 def is_super_admin_request(request: Request) -> bool:
-    user = getattr(request.state, "user", None)
-    return bool(isinstance(user, dict) and user.get("super_admin") is True)
+    """Always False on tenant routes.
+
+    Cross-tenant super-admin operations live exclusively under `/admin/*` on `API_SURFACE=admin`.
+    """
+    return False
 
 
 def _caller_uid(request: Request) -> str:

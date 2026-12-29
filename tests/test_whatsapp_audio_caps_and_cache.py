@@ -563,7 +563,22 @@ def test_notifier_moderation_mute_and_circuit_breaker_pushes():
         sent_calls.append((uid, title, body, data))
         return 1
 
-    with patch.object(notifier, "super_admin_uids", return_value=["sa1", "sa2"]), \
+    # Default off: admin pushes suppressed, manager push still sent
+    with patch.dict("os.environ", {"ADMIN_WEB_PUSH_ENABLED": "false"}, clear=False), \
+         patch.object(notifier, "super_admin_uids", return_value=["sa1", "sa2"]), \
+         patch.object(notifier, "manager_uids", return_value=["m1"]), \
+         patch.object(notifier, "_send", side_effect=fake_send):
+        assert notifier.push_admins_moderation("g1", "Refa Norte", "***3704", "abuse_severe", "muted_30m") == 0
+        assert notifier.push_managers_audio_mute("g1", "Refa Norte", "***3704", "30 min") == 1
+        assert notifier.push_admins_circuit_breaker("daily_audio_seconds_cap") == 0
+    sent_calls.clear()
+
+    with patch.dict(
+        "os.environ",
+        {"ADMIN_WEB_PUSH_ENABLED": "true", "ADMIN_APP_ORIGIN": "https://ops.eassymo.mx"},
+        clear=False,
+    ), \
+         patch.object(notifier, "super_admin_uids", return_value=["sa1", "sa2"]), \
          patch.object(notifier, "manager_uids", return_value=["m1"]), \
          patch.object(notifier, "_send", side_effect=fake_send):
         n1 = notifier.push_admins_moderation("g1", "Refa Norte", "***3704", "abuse_severe", "muted_30m")
@@ -581,7 +596,7 @@ def test_notifier_moderation_mute_and_circuit_breaker_pushes():
         assert "\u2013" not in title
         assert "\u2013" not in body
 
-    assert sent_calls[0][3]["navigateToUrl"] == "/super-admin/whatsapp/usage"
+    assert sent_calls[0][3]["navigateToUrl"] == "https://ops.eassymo.mx/whatsapp/usage"
     assert sent_calls[0][3]["group_id"] == "g1"
     assert "Refa Norte" in sent_calls[0][2]
     assert "***3704" in sent_calls[0][2]
@@ -590,5 +605,5 @@ def test_notifier_moderation_mute_and_circuit_breaker_pushes():
     assert "30 min" in sent_calls[2][2]
     assert "***3704" in sent_calls[2][2]
 
-    assert sent_calls[3][3]["navigateToUrl"] == "/super-admin/whatsapp/usage"
+    assert sent_calls[3][3]["navigateToUrl"] == "https://ops.eassymo.mx/whatsapp/usage"
     assert "daily_audio_seconds_cap" in sent_calls[3][2]

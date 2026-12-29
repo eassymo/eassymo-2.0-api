@@ -751,7 +751,7 @@ class TestSellerApproveDiscardRestoreTransitions:
             assert res.status_code == 409, res.text
             edit_offer.assert_not_called()
 
-        # 7) super_admin can discard and restore even with different GroupSelected
+        # 7) Non-member super_admin gets 403 (zero ambient bypass on tenant /offer/change-offer-status)
         admin_client = _build_client(
             user_state={"uid": "admin-1", "super_admin": True},
             group_selected=CC_A,
@@ -766,9 +766,8 @@ class TestSellerApproveDiscardRestoreTransitions:
                 "/offer/change-offer-status",
                 json={"request_id": REQ_1, "offer_id": OFFER_CC_A, "status": "Rejected"},
             )
-            assert res_admin.status_code == 200, res_admin.text
-            assert res_admin.json()["body"]["status"] == "Rejected"
-            edit_offer.assert_called_once()
+            assert res_admin.status_code == 403, res_admin.text
+            edit_offer.assert_not_called()
 
     def test_header_groupselected_enforces_isolation_and_400_missing_part_request_not_500(self):
         # No request.state.groupSelected injected — relies on HTTP GroupSelected header

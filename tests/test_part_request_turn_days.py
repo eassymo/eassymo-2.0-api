@@ -147,13 +147,14 @@ def test_route_returns_days():
 
     @app.middleware("http")
     async def auth_state(request, call_next):
-        request.state.user = {"uid": "u1", "super_admin": True}
+        request.state.user = {"uid": "u1"}
         return await call_next(request)
 
     app.include_router(partRequestRouter)
     client = AsgiClient(app)
     days = [{"day": "2026-11-25", "turns": 5, "to_quote": 4}]
-    with patch.object(svc, "find_open_turn_days", return_value=days) as find:
+    with patch("app.dependencies.group_auth.user_belongs_to_group", return_value=True), \
+         patch.object(svc, "find_open_turn_days", return_value=days) as find:
         resp = client.get("/partRequest/turn-days?seller_group_id=seller-1&tz=America/Mexico_City")
     assert resp.status_code == 200, resp.text
     assert json.loads(resp.text)["body"] == days

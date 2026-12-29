@@ -96,8 +96,9 @@ class TestOrderAndUserRolesIDORViaAsgi:
                 assert allowed.status_code == 200
 
         app_admin = _build_app(OrderRouter.orderRouter, user_state={"uid": "admin-1", "super_admin": True})
-        with patch.object(OrderRouter.OrderService, "find", return_value=[]):
-            assert AsgiClient(app_admin).get("/order?group_id=any-group").status_code == 200
+        with patch.object(group_auth, "user_belongs_to_group", return_value=False), \
+             patch.object(OrderRouter.OrderService, "find", return_value=[]):
+            assert AsgiClient(app_admin).get("/order?group_id=any-group").status_code == 403
 
     def test_get_order_by_id_blocks_foreign_caller_and_allows_buyer_seller_rider(self, monkeypatch):
         monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "enforce")

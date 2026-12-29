@@ -76,7 +76,7 @@ def test_super_admin_cannot_assign_a_role_to_the_owner():
 
 
 def test_super_admin_cannot_change_the_owners_role():
-    existing = {"_id": ObjectId(), "user_uid": "boss", "group": GID, "role": "super_admin", "active": True}
+    existing = {"_id": ObjectId(), "user_uid": "boss", "group": GID, "role": "213", "active": True}
     with patch.object(aws, "db", _db(existing)):
         with pytest.raises(HTTPException) as exc:
             aws.AdminWriteService.update_user_role("sa", str(existing["_id"]), {"role": "215"})
@@ -114,12 +114,18 @@ def test_assignment_rows_flag_the_group_owner():
 
 
 def test_super_admin_can_give_the_owner_the_super_admin_role():
-    # The owner lacks Eassymo grants; the all-grants role adds them, so it isn't a downgrade.
+    # Over HTTP, super_admin role mutations are rejected with 403 (managed exclusively via CLI).
     with patch.object(aws, "db", _db()):
-        aws.AdminWriteService.assign_user_role("sa", {"user_uid": "boss", "role": "super_admin", "group": GID})
+        with pytest.raises(HTTPException) as exc:
+            aws.AdminWriteService.assign_user_role("sa", {"user_uid": "boss", "role": "super_admin", "group": GID})
+        assert exc.value.status_code == 403
+        # Underlying owner lock helper still exempts the all-grants role (used by CLI).
+        aws.AdminWriteService._assert_not_group_owner("boss", GID, "super_admin")
 
 
 def test_super_admin_can_switch_an_owner_row_to_super_admin():
     existing = {"_id": ObjectId(), "user_uid": "boss", "group": GID, "role": "215", "active": True}
     with patch.object(aws, "db", _db(existing)):
-        aws.AdminWriteService.update_user_role("sa", str(existing["_id"]), {"role": "super_admin"})
+        with pytest.raises(HTTPException) as exc:
+            aws.AdminWriteService.update_user_role("sa", str(existing["_id"]), {"role": "super_admin"})
+        assert exc.value.status_code == 403
