@@ -1,11 +1,14 @@
 from fastapi import HTTPException
 from app.schemas.WhatasppMessage import WhatsappMessage, WhatsappTemplate
 import os
+import re
 from dotenv import load_dotenv
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional, Tuple
+from urllib.parse import urlparse
 import logging
 
 import requests
+from urllib3.util import parse_url as urllib3_parse_url
 
 from app.repositories import WhatsappInboundRepository as inbound_repo
 
@@ -21,6 +24,51 @@ DELIVERY_INVITE_FREEFORM = (
 
 # WhatsApp rejects image captions longer than this.
 IMAGE_CAPTION_MAX_CHARS = 1024
+
+MEDIA_MAX_BYTES = 5 * 1024 * 1024
+ALLOWED_MEDIA_HOST_SUFFIXES = (
+    ".fbsbx.com",
+    ".fbcdn.net",
+    ".facebook.com",
+    ".whatsapp.net",
+)
+
+MediaDownloadErrorReason = Literal["not_configured", "too_large", "unsafe_url", "http"]
+
+
+class MediaDownloadError(Exception):
+    def __init__(self, reason: MediaDownloadErrorReason, detail: str = "") -> None:
+        self.reason: MediaDownloadErrorReason = reason
+        super().__init__(detail or reason)
+
+
+_SAFE_MEDIA_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_SAFE_HOSTNAME_RE = re.compile(r"^[a-z0-9.-]+$")
+
+
+def _is_allowed_media_url(url: str) -> bool:
+    if not url or "\\" in url or any(ch.isspace() or ord(ch) < 0x20 for ch in url):
+        return False
+    try:
+        parsed = urlparse(url)
+        u3 = urllib3_parse_url(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if (parsed.scheme or "").lower() != "https" or (u3.scheme or "").lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None or u3.auth is not None:
+        return False
+    if port not in (None, 443) or u3.port not in (None, 443):
+        return False
+    hostname = (parsed.hostname or "").lower().rstrip(".")
+    u3_host = (u3.host or "").lower().rstrip(".")
+    if not hostname or hostname != u3_host or not _SAFE_HOSTNAME_RE.fullmatch(hostname):
+        return False
+    return any(
+        hostname == suffix.lstrip(".") or hostname.endswith(suffix)
+        for suffix in ALLOWED_MEDIA_HOST_SUFFIXES
+    )
 
 
 class WhatsappService:
@@ -319,6 +367,107 @@ class WhatsappService:
     def send_link_fallback(self, to: str, folio_code: str) -> Dict[str, Any]:
         body = f"🔗 - {folio_code} vinculado"
         return self.send_text_message(to, body)
+
+    def download_media(self, media_id: str, *, max_bytes: int = MEDIA_MAX_BYTES) -> Tuple[bytes, str]:
+        """Fetch WhatsApp media metadata and stream binary bytes from Meta CDN."""
+        if not self.cloud_token:
+            raise MediaDownloadError(
+                "not_configured",
+                "WHATSAPP_CLOUD_TOKEN is not configured",
+            )
+        clean_id = (media_id or "").strip()
+        if not clean_id or not _SAFE_MEDIA_ID_RE.fullmatch(clean_id):
+            raise MediaDownloadError("http", "Invalid WhatsApp media id")
+        effective_max = max(1, min(MEDIA_MAX_BYTES, int(max_bytes)))
+
+        auth_headers = {"Authorization": f"Bearer {self.cloud_token}"}
+        meta_url = f"https://graph.facebook.com/{self.cloud_api_version}/{clean_id}"
+        try:
+            meta_resp = requests.get(
+                meta_url,
+                headers=auth_headers,
+                timeout=15,
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            logger.warning("Meta media metadata request failed: %s", exc)
+            raise MediaDownloadError("http", f"Meta media lookup failed: {exc}")
+
+        if meta_resp.status_code >= 300:
+            logger.warning(
+                "Meta media metadata failed status=%s", meta_resp.status_code
+            )
+            raise MediaDownloadError(
+                "http", f"Meta media lookup returned {meta_resp.status_code}"
+            )
+
+        try:
+            meta = meta_resp.json()
+        except ValueError:
+            logger.warning("Meta media metadata returned invalid JSON")
+            raise MediaDownloadError("http", "Meta media lookup returned invalid JSON")
+
+        if not isinstance(meta, dict):
+            raise MediaDownloadError(
+                "http", "Meta media lookup returned unexpected payload"
+            )
+
+        file_size = meta.get("file_size")
+        if file_size is not None:
+            try:
+                if int(file_size) > effective_max:
+                    raise MediaDownloadError(
+                        "too_large",
+                        f"Media file_size {file_size} exceeds {effective_max} bytes",
+                    )
+            except (TypeError, ValueError):
+                pass
+
+        download_url = str(meta.get("url") or "").strip()
+        if not download_url:
+            raise MediaDownloadError("http", "Meta media lookup missing download url")
+        if not _is_allowed_media_url(download_url):
+            logger.warning("Rejected unsafe Meta media download URL host")
+            raise MediaDownloadError("unsafe_url", "Disallowed media download URL")
+
+        mime_type = str(meta.get("mime_type") or "").strip()
+
+        try:
+            bin_resp = requests.get(
+                download_url,
+                headers=auth_headers,
+                stream=True,
+                timeout=15,
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            logger.warning("Meta media binary request failed: %s", exc)
+            raise MediaDownloadError("http", f"Meta media download failed: {exc}")
+
+        try:
+            if bin_resp.status_code >= 300:
+                logger.warning(
+                    "Meta media binary failed status=%s", bin_resp.status_code
+                )
+                raise MediaDownloadError(
+                    "http", f"Meta media download returned {bin_resp.status_code}"
+                )
+            buf = bytearray()
+            for chunk in bin_resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > effective_max:
+                    raise MediaDownloadError(
+                        "too_large",
+                        f"Media stream exceeded {effective_max} bytes",
+                    )
+            return bytes(buf), mime_type
+        except requests.RequestException as exc:
+            logger.warning("Meta media binary stream failed: %s", exc)
+            raise MediaDownloadError("http", f"Meta media stream failed: {exc}")
+        finally:
+            bin_resp.close()
 
     def check_message_status(self, message_sid: str) -> Dict[str, Any]:
         doc = inbound_repo.find_by_message_sid(message_sid)

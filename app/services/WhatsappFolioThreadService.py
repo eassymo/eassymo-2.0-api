@@ -1,3 +1,4 @@
+import json
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -28,9 +29,29 @@ def _last4(from_number: Optional[str]) -> Optional[str]:
     return digits[-4:] if len(digits) >= 4 else digits or None
 
 
+def _message_type_from_doc(doc: dict) -> str:
+    raw = str(doc.get("message_type") or "").strip().lower()
+    if raw:
+        return raw
+    meta = doc.get("channel_metadata")
+    if isinstance(meta, str) and meta.strip():
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = None
+    if isinstance(meta, dict):
+        return str(meta.get("type") or "").strip().lower()
+    return ""
+
+
 def _event_from_doc(doc: dict) -> dict:
     num_media = int(doc.get("num_media") or 0)
     direction = doc.get("direction") or "inbound"
+    transcript = (
+        doc.get("transcript_text")
+        if doc.get("transcription_status") == "ok"
+        else None
+    )
     return {
         "id": str(doc.get("_id") or doc.get("message_sid") or ""),
         "direction": direction,
@@ -41,6 +62,9 @@ def _event_from_doc(doc: dict) -> dict:
         "has_media": num_media > 0 or bool(doc.get("media_urls")),
         "media_count": num_media,
         "linked_reaction": doc.get("linked_reaction"),
+        "message_type": _message_type_from_doc(doc),
+        "transcript": transcript,
+        "audio_cut": bool(doc.get("audio_cut")),
     }
 
 

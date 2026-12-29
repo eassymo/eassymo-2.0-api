@@ -15,6 +15,7 @@ from app.services.WhatsappUsageService import UsageSnapshot
 logger = logging.getLogger(__name__)
 
 NAVIGATE_URL = "/user-configuration/whatsapp-pos"
+ADMIN_USAGE_URL = "/super-admin/whatsapp/usage"
 SUPER_ADMIN_ROLE = "super_admin"
 
 
@@ -104,3 +105,54 @@ class WhatsappUsageNotifier:
         except Exception:
             logger.exception("whatsapp_usage_notifier push_requester_resolved failed uid=%s", uid)
             return 0
+
+    def push_admins_moderation(
+        self,
+        group_id: str,
+        store_name: str,
+        phone_masked: str,
+        reason: str,
+        action: str,
+    ) -> int:
+        sent = 0
+        title = "Alerta de moderación en WhatsApp"
+        body = f"{store_name} ({phone_masked}): {reason} -> {action}."
+        data = {
+            "navigateToUrl": ADMIN_USAGE_URL,
+            "group_id": str(group_id),
+            "reason": str(reason),
+            "action": str(action),
+        }
+        for uid in self.super_admin_uids():
+            sent += self._send(uid, title, body, data)
+        return sent
+
+    def push_managers_audio_mute(
+        self,
+        group_id: str,
+        store_name: str,
+        phone_masked: str,
+        duration_label: str,
+    ) -> int:
+        sent = 0
+        title = "Notas de voz pausadas en tu tienda"
+        body = f"En {store_name}, el número {phone_masked} quedó con notas de voz pausadas por {duration_label}."
+        data = {
+            "navigateToUrl": NAVIGATE_URL,
+            "group_id": str(group_id),
+        }
+        for uid in self.manager_uids(group_id):
+            sent += self._send(uid, title, body, data)
+        return sent
+
+    def push_admins_circuit_breaker(self, reason: str) -> int:
+        sent = 0
+        title = "Límite global de audio alcanzado"
+        body = f"Se pausó la transcripción de notas de voz automáticamente ({reason})."
+        data = {
+            "navigateToUrl": ADMIN_USAGE_URL,
+            "reason": str(reason),
+        }
+        for uid in self.super_admin_uids():
+            sent += self._send(uid, title, body, data)
+        return sent

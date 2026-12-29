@@ -13,8 +13,8 @@ Every public method fails open: on any exception it logs
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from typing import Any, Dict, Literal, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Literal, Optional, Tuple
 
 from app.repositories import WhatsappInboundRepository as default_inbound_repo
 from app.repositories import WhatsappUsageRepository as default_usage_repo
@@ -341,6 +341,145 @@ class WhatsappUsageService:
                 self.repo.add_tokens(ctx.group_id, prompt + completion)
         except Exception:
             self._fail_open("record_call", group_id=ctx.group_id, burst_id=ctx.burst_id)
+
+    def can_process_audio(
+        self,
+        group_id: str,
+        *,
+        is_follow_up: bool = False,
+        now: Optional[datetime] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """Pre-flight audio guard before download_media or Whisper transcription.
+
+        Global 24h circuit breaker always trips regardless of per-store mode.
+        Store quotas (audio_seconds_per_window, solicitudes/tokens) block only in
+        ``enforce`` mode and log ``would_block`` otherwise. Fails open on DB errors.
+        """
+        now = now or _now()
+        try:
+            policy = self._policy(group_id)
+            settings = policy.settings
+
+            sec_cap = settings.get("daily_audio_seconds_cap")
+            cost_cap = settings.get("daily_audio_cost_cap")
+            check_sec = sec_cap is not None and float(sec_cap) > 0
+            check_cost = cost_cap is not None and float(cost_cap) > 0
+            if check_sec or check_cost:
+                totals = self.repo.rolling_audio_totals(hours=24, now=now)
+                if check_sec and float(totals.get("audio_seconds", 0.0)) >= float(sec_cap):
+                    logger.warning(
+                        "whatsapp_usage decision=blocked reason=circuit_breaker metric=audio_seconds "
+                        "mode=%s group_id=%s value=%s cap=%s",
+                        policy.mode, group_id, totals.get("audio_seconds", 0.0), sec_cap,
+                    )
+                    return False, "circuit_breaker"
+                if check_cost and float(totals.get("audio_cost", 0.0)) >= float(cost_cap):
+                    logger.warning(
+                        "whatsapp_usage decision=blocked reason=circuit_breaker metric=audio_cost "
+                        "mode=%s group_id=%s value=%s cap=%s",
+                        policy.mode, group_id, totals.get("audio_cost", 0.0), cost_cap,
+                    )
+                    return False, "circuit_breaker"
+
+            usage = self.repo.get_usage(group_id)
+            start = _aware((usage or {}).get("window_start"))
+            tier = policy.tier
+            window_seconds = int(tier["window_seconds"])
+            active = usage is not None and not window_expired(start, window_seconds, now)
+            audio_cap = tier.get("audio_seconds_per_window")
+            if not active:
+                if audio_cap is not None:
+                    used_audio = float(
+                        self.repo.window_audio_seconds(group_id, now - timedelta(seconds=window_seconds))
+                    )
+                    if used_audio >= int(audio_cap):
+                        if policy.mode == "enforce":
+                            logger.info(
+                                "whatsapp_usage decision=blocked reason=quota_audio mode=%s group_id=%s value=%s cap=%s",
+                                policy.mode, group_id, used_audio, audio_cap,
+                            )
+                            return False, "quota_audio"
+                        logger.info(
+                            "whatsapp_usage decision=would_block reason=quota_audio mode=%s group_id=%s value=%s cap=%s",
+                            policy.mode, group_id, used_audio, audio_cap,
+                        )
+                return True, None
+
+            if audio_cap is not None:
+                used_audio = float(self.repo.window_audio_seconds(group_id, start))
+                if used_audio >= int(audio_cap):
+                    if policy.mode == "enforce":
+                        logger.info(
+                            "whatsapp_usage decision=blocked reason=quota_audio mode=%s group_id=%s value=%s cap=%s",
+                            policy.mode, group_id, used_audio, audio_cap,
+                        )
+                        return False, "quota_audio"
+                    logger.info(
+                        "whatsapp_usage decision=would_block reason=quota_audio mode=%s group_id=%s value=%s cap=%s",
+                        policy.mode, group_id, used_audio, audio_cap,
+                    )
+
+            if not is_follow_up:
+                grants = self.repo.sum_grants(group_id, start)
+                limit = effective_limit(int(tier["solicitudes_per_window"]), grants)
+                ceiling = int(tier["token_ceiling_per_window"])
+                used = int(usage.get("solicitudes_used", 0))
+                tokens = int(usage.get("tokens_used", 0))
+                if used >= limit or tokens >= ceiling:
+                    if policy.mode == "enforce":
+                        logger.info(
+                            "whatsapp_usage decision=blocked reason=quota_store mode=%s group_id=%s "
+                            "used=%s limit=%s tokens=%s ceiling=%s",
+                            policy.mode, group_id, used, limit, tokens, ceiling,
+                        )
+                        return False, "quota_store"
+                    logger.info(
+                        "whatsapp_usage decision=would_block reason=quota_store mode=%s group_id=%s "
+                        "used=%s limit=%s tokens=%s ceiling=%s",
+                        policy.mode, group_id, used, limit, tokens, ceiling,
+                    )
+
+            return True, None
+        except Exception:
+            self._fail_open("can_process_audio", group_id=group_id)
+            return True, None
+
+    def record_audio(
+        self,
+        ctx: UsageContext,
+        media_id: str,
+        seconds: float,
+        *,
+        status: str = "ok",
+        provider: str = "",
+        model: str = "",
+    ) -> None:
+        """Idempotent ledger event for one audio transcription (`burst_id:audio:media_id`)."""
+        try:
+            policy = self._policy(ctx.group_id)
+            settings = policy.settings
+            clamped_seconds = max(0.0, float(seconds))
+            price_per_min = float(settings.get("price_per_audio_minute") or 0.0)
+            self.repo.insert_event(
+                {
+                    "event_id": f"{ctx.burst_id}:audio:{media_id}",
+                    "group_id": ctx.group_id,
+                    "uid": ctx.uid,
+                    "burst_id": ctx.burst_id,
+                    "tier_id": policy.tier_id,
+                    "kind": "audio_transcription",
+                    "counted": False,
+                    "status": status,
+                    "audio_seconds": round(clamped_seconds, 2),
+                    "estimated_cost": round(clamped_seconds / 60.0 * price_per_min, 6),
+                    "provider": provider,
+                    "model": model,
+                    "enforcement_mode": policy.mode,
+                    "created_at": _now(),
+                }
+            )
+        except Exception:
+            self._fail_open("record_audio", group_id=ctx.group_id, burst_id=ctx.burst_id)
 
     def refund(self, ctx: UsageContext) -> None:
         """Release this burst's solicitud (GLM failed). No-op unless reserved."""

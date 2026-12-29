@@ -31,6 +31,7 @@ NORMAL_TIER_SEED = {
     "per_seller_cap_percent": None,
     "enforcement": "shadow",
     "active": True,
+    "audio_seconds_per_window": None,
 }
 
 SETTINGS_DEFAULTS = {
@@ -38,8 +39,11 @@ SETTINGS_DEFAULTS = {
     "shadow_all": True,
     "price_per_1k_prompt_tokens": 0.0,
     "price_per_1k_completion_tokens": 0.0,
+    "price_per_audio_minute": 0.0,
     "error_alert_threshold": 5,
     "notice_cooldown_seconds": 1800,
+    "daily_audio_seconds_cap": None,
+    "daily_audio_cost_cap": None,
 }
 
 _indexes_ready = False
@@ -581,6 +585,10 @@ TOP_STORES_LIMIT = 10
 _SUMS = {
     "tokens": {"$sum": {"$add": [{"$ifNull": ["$prompt_tokens", 0]}, {"$ifNull": ["$completion_tokens", 0]}]}},
     "estimated_cost": {"$sum": {"$ifNull": ["$estimated_cost", 0]}},
+    "audio_seconds": {"$sum": {"$ifNull": ["$audio_seconds", 0]}},
+    "audio_cost": {
+        "$sum": {"$cond": [{"$eq": ["$kind", "audio_transcription"]}, {"$ifNull": ["$estimated_cost", 0]}, 0]}
+    },
 }
 _GROUP_SUMS = {
     "solicitudes_set": {
@@ -600,6 +608,8 @@ def _sums(row: dict) -> dict:
         "solicitudes": int(row.get("solicitudes", 0)),
         "tokens": int(row.get("tokens", 0)),
         "estimated_cost": float(row.get("estimated_cost", 0.0)),
+        "audio_seconds": float(row.get("audio_seconds", 0.0)),
+        "audio_cost": float(row.get("audio_cost", 0.0)),
     }
 
 
@@ -649,6 +659,54 @@ def aggregate_usage(since: datetime, until: datetime) -> dict:
     }
 
 
+def rolling_audio_totals(hours: int = 24, *, now: Optional[datetime] = None) -> dict:
+    """Sum audio_seconds and estimated_cost for audio_transcription events in the last `hours`."""
+    ensure_indexes()
+    now = now or _now()
+    since = now - timedelta(hours=hours)
+    rows = list(
+        _events().aggregate(
+            [
+                {"$match": {"kind": "audio_transcription", "created_at": {"$gte": since}}},
+                {
+                    "$group": {
+                        "_id": None,
+                        "audio_seconds": {"$sum": {"$ifNull": ["$audio_seconds", 0]}},
+                        "audio_cost": {"$sum": {"$ifNull": ["$estimated_cost", 0]}},
+                    }
+                },
+            ]
+        )
+    )
+    if not rows:
+        return {"audio_seconds": 0.0, "audio_cost": 0.0}
+    row = rows[0]
+    return {
+        "audio_seconds": float(row.get("audio_seconds", 0.0)),
+        "audio_cost": float(row.get("audio_cost", 0.0)),
+    }
+
+
+def window_audio_seconds(group_id: str, window_start: datetime) -> float:
+    """Sum audio_seconds for a store's audio_transcription events since `window_start`."""
+    ensure_indexes()
+    rows = list(
+        _events().aggregate(
+            [
+                {
+                    "$match": {
+                        "group_id": group_id,
+                        "kind": "audio_transcription",
+                        "created_at": {"$gte": window_start},
+                    }
+                },
+                {"$group": {"_id": None, "audio_seconds": {"$sum": {"$ifNull": ["$audio_seconds", 0]}}}},
+            ]
+        )
+    )
+    return float(rows[0].get("audio_seconds", 0.0)) if rows else 0.0
+
+
 def iter_events(since: datetime, until: datetime) -> Iterator[dict]:
     ensure_indexes()
     cursor = _events().find({"created_at": {"$gte": since, "$lt": until}}, {"_id": 0}).sort("created_at", ASCENDING)
@@ -668,16 +726,37 @@ def by_seller(group_id: str) -> List[dict]:
     rows = _events().aggregate(
         [
             {"$match": {"group_id": group_id, "created_at": {"$gte": usage["window_start"]}}},
-            {"$group": {"_id": "$uid", "tokens": _SUMS["tokens"]}},
+            {
+                "$group": {
+                    "_id": "$uid",
+                    "tokens": _SUMS["tokens"],
+                    "audio_seconds": _SUMS["audio_seconds"],
+                    "audio_cost": _SUMS["audio_cost"],
+                }
+            },
         ]
     )
-    tokens = {r["_id"]: int(r.get("tokens", 0)) for r in rows if r.get("_id")}
+    event_stats = {
+        r["_id"]: {
+            "tokens": int(r.get("tokens", 0)),
+            "audio_seconds": float(r.get("audio_seconds", 0.0)),
+            "audio_cost": float(r.get("audio_cost", 0.0)),
+        }
+        for r in rows
+        if r.get("_id")
+    }
     out = [
-        {"uid": uid, "solicitudes": solicitudes.get(uid, 0), "tokens": tokens.get(uid, 0)}
-        for uid in set(solicitudes) | set(tokens)
+        {
+            "uid": uid,
+            "solicitudes": solicitudes.get(uid, 0),
+            "tokens": event_stats.get(uid, {}).get("tokens", 0),
+            "audio_seconds": event_stats.get(uid, {}).get("audio_seconds", 0.0),
+            "audio_cost": event_stats.get(uid, {}).get("audio_cost", 0.0),
+        }
+        for uid in set(solicitudes) | set(event_stats)
     ]
-    out = [r for r in out if r["solicitudes"] > 0 or r["tokens"] > 0]
-    return sorted(out, key=lambda r: (-r["solicitudes"], -r["tokens"], r["uid"]))
+    out = [r for r in out if r["solicitudes"] > 0 or r["tokens"] > 0 or r["audio_seconds"] > 0]
+    return sorted(out, key=lambda r: (-r["solicitudes"], -r["tokens"], -r["audio_seconds"], r["uid"]))
 
 
 LIMIT_ALERT_CAP = 50

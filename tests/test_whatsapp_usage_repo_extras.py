@@ -144,9 +144,9 @@ def test_aggregate_usage_shapes_facets():
         out = repo.aggregate_usage(since, until)
     pipeline = col.aggregate.call_args[0][0]
     assert pipeline[0] == {"$match": {"created_at": {"$gte": since, "$lt": until}}}
-    assert out["totals"] == {"solicitudes": 4, "tokens": 9000, "estimated_cost": 0.5}
-    assert out["by_day"] == [{"day": "2026-11-18", "solicitudes": 4, "tokens": 9000, "estimated_cost": 0.5}]
-    assert out["top_stores"] == [{"group_id": "g1", "solicitudes": 4, "tokens": 9000, "estimated_cost": 0.5}]
+    assert out["totals"] == {"solicitudes": 4, "tokens": 9000, "estimated_cost": 0.5, "audio_seconds": 0.0, "audio_cost": 0.0}
+    assert out["by_day"] == [{"day": "2026-11-18", "solicitudes": 4, "tokens": 9000, "estimated_cost": 0.5, "audio_seconds": 0.0, "audio_cost": 0.0}]
+    assert out["top_stores"] == [{"group_id": "g1", "solicitudes": 4, "tokens": 9000, "estimated_cost": 0.5, "audio_seconds": 0.0, "audio_cost": 0.0}]
 
 
 def test_aggregate_usage_empty_returns_zero_totals():
@@ -154,7 +154,11 @@ def test_aggregate_usage_empty_returns_zero_totals():
     col.aggregate.return_value = [{"totals": [], "by_day": [], "top_stores": []}]
     with patch.object(repo, "_events", return_value=col):
         out = repo.aggregate_usage(NOW - timedelta(days=1), NOW)
-    assert out == {"totals": {"solicitudes": 0, "tokens": 0, "estimated_cost": 0.0}, "by_day": [], "top_stores": []}
+    assert out == {
+        "totals": {"solicitudes": 0, "tokens": 0, "estimated_cost": 0.0, "audio_seconds": 0.0, "audio_cost": 0.0},
+        "by_day": [],
+        "top_stores": [],
+    }
 
 
 def test_iter_events_streams_range_in_order():
@@ -179,9 +183,9 @@ def test_by_seller_merges_counter_and_event_tokens():
     match = events_col.aggregate.call_args[0][0][0]["$match"]
     assert match == {"group_id": "g1", "created_at": {"$gte": WS}}
     assert out == [
-        {"uid": "u1", "solicitudes": 3, "tokens": 5000},
-        {"uid": "u2", "solicitudes": 1, "tokens": 0},
-        {"uid": "u4", "solicitudes": 0, "tokens": 700},
+        {"uid": "u1", "solicitudes": 3, "tokens": 5000, "audio_seconds": 0.0, "audio_cost": 0.0},
+        {"uid": "u2", "solicitudes": 1, "tokens": 0, "audio_seconds": 0.0, "audio_cost": 0.0},
+        {"uid": "u4", "solicitudes": 0, "tokens": 700, "audio_seconds": 0.0, "audio_cost": 0.0},
     ]
 
 
