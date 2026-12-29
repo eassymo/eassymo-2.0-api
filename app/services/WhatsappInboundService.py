@@ -197,6 +197,7 @@ class WhatsappInboundService:
         return {
             "message_sid": message_id,
             "account_sid": account_id,
+            "message_type": mtype,
             "from_number": from_number,
             "to_number": to_number,
             "body": self._message_body(message),

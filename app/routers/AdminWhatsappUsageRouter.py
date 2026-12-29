@@ -6,21 +6,24 @@ import logging
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
-from typing import Iterator, Literal, Optional
+from typing import Iterator, List, Literal, Optional
 
 from bson import ObjectId
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from pymongo.errors import DuplicateKeyError
 
 from app.dependencies.super_admin import require_super_admin
 from app.repositories import GroupRepository as groupRepository
+from app.repositories import WhatsappModerationRepository as mod_repo
 from app.repositories import WhatsappUsageRepository as usage_repo
-from app.schemas.WhatsappUsage import GrantIn, SettingsPatch, TierIn
+from app.schemas.WhatsappUsage import BotConfigPatch, GrantIn, SettingsPatch, StoreBotConfigPut, TierIn
+from app.services import WhatsappBotConfig as bot_config_service
 from app.services.WhatsappUsageNotifier import WhatsappUsageNotifier
 from app.services.WhatsappUsageService import WhatsappUsageService
+from app.utils.phone_normalize import normalize_phone_e164
 from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_response
 
 logger = logging.getLogger(__name__)
@@ -37,7 +40,8 @@ notifier = WhatsappUsageNotifier()
 DEFAULT_RANGE_DAYS = 30
 CSV_COLUMNS = [
     "created_at", "group_id", "uid", "burst_id", "tier_id", "kind", "counted", "status",
-    "prompt_tokens", "completion_tokens", "model", "estimated_cost", "enforcement_mode", "usage_missing",
+    "prompt_tokens", "completion_tokens", "audio_seconds", "provider", "model", "estimated_cost",
+    "enforcement_mode", "usage_missing",
 ]
 
 
@@ -258,11 +262,15 @@ def usage(since: Optional[str] = Query(None), until: Optional[str] = Query(None)
         return _err(e)
 
 
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_PREFIXES = ("\n", "=", "+", "-", "@", "\t", "\r")
+_CSV_FORMULA_CHARS = ("=", "+", "-", "@")
 
 
 def _csv_safe(value):
-    if isinstance(value, str) and value.startswith(_CSV_FORMULA_PREFIXES):
+    if isinstance(value, str) and value and (
+        value.startswith(_CSV_FORMULA_PREFIXES)
+        or value.lstrip(" \t\r\n").startswith(_CSV_FORMULA_CHARS)
+    ):
         return "'" + value
     return value
 
@@ -303,6 +311,9 @@ def export_usage(since: Optional[str] = Query(None), until: Optional[str] = Quer
 
 # --- Settings ---------------------------------------------------------------
 
+_NULLABLE_SETTINGS_FIELDS = frozenset({"daily_audio_seconds_cap", "daily_audio_cost_cap"})
+
+
 @adminWhatsappUsageRouter.get("/settings")
 def get_settings():
     try:
@@ -315,7 +326,8 @@ def get_settings():
 def patch_settings(body: SettingsPatch, user: dict = Depends(require_super_admin)):
     try:
         # Only SettingsPatch fields: callers can never overwrite meter_errors.
-        fields = body.model_dump(exclude_unset=True, exclude_none=True)
+        raw = body.model_dump(exclude_unset=True)
+        fields = {k: v for k, v in raw.items() if v is not None or k in _NULLABLE_SETTINGS_FIELDS}
         before = usage_repo.get_settings()
         after = usage_repo.update_settings(fields) if fields else before
         if fields:
@@ -367,6 +379,164 @@ def resolve_credit_request(request_id: str, body: ResolveIn, user: dict = Depend
         )
         _notify_requester(resolved, body.status, body.amount if body.status == "granted" else None)
         return _ok({"request": resolved, "grant": grant})
+    except Exception as e:
+        return _err(e)
+
+
+# --- Bot config -------------------------------------------------------------
+
+@adminWhatsappUsageRouter.get("/bot-config")
+def get_bot_config():
+    try:
+        return _ok(bot_config_service.get_global_bot_config_view())
+    except Exception as e:
+        return _err(e)
+
+
+@adminWhatsappUsageRouter.patch("/bot-config")
+def patch_bot_config(body: BotConfigPatch, user: dict = Depends(require_super_admin)):
+    try:
+        fields = body.model_dump(exclude_unset=True, exclude_none=True)
+        if not fields:
+            return _ok(bot_config_service.get_global_bot_config_view())
+        return _ok(bot_config_service.set_global_bot_config(fields, user.get("uid")))
+    except Exception as e:
+        return _err(e)
+
+
+@adminWhatsappUsageRouter.get("/stores/{group_id}/bot-config")
+def get_store_bot_config(group_id: str):
+    try:
+        return _ok(bot_config_service.get_group_bot_config_view(group_id))
+    except Exception as e:
+        return _err(e)
+
+
+@adminWhatsappUsageRouter.put("/stores/{group_id}/bot-config")
+def put_store_bot_config(group_id: str, body: StoreBotConfigPut, user: dict = Depends(require_super_admin)):
+    try:
+        fields = body.model_dump(exclude_unset=True)
+        return _ok(bot_config_service.set_group_bot_config(group_id, fields, user.get("uid")))
+    except Exception as e:
+        return _err(e)
+
+
+# --- Moderation -------------------------------------------------------------
+
+class PhoneModerationActionIn(BaseModel):
+    action: Literal["unmute", "mute_audio", "block", "unblock"]
+    seconds: Optional[int] = Field(default=None, ge=60, le=604800)
+    group_id: Optional[str] = None
+
+
+class ModerationRulesPatch(BaseModel):
+    severe_terms: Optional[List[str]] = None
+    casual_terms: Optional[List[str]] = None
+    non_lexical_tokens: Optional[List[str]] = None
+
+
+def _validate_phone_e164(raw: str) -> str:
+    normalized = normalize_phone_e164(raw)
+    digits = "".join(ch for ch in normalized if ch.isdigit())
+    if not normalized.startswith("+") or not (7 <= len(digits) <= 15):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid phone_e164",
+        )
+    return normalized
+
+
+@adminWhatsappUsageRouter.get("/moderation/events")
+def list_moderation_events(
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=200),
+    group_id: Optional[str] = Query(None),
+    category: Optional[str] = Query(None),
+):
+    try:
+        return _ok(
+            mod_repo.list_events(
+                page=page,
+                page_size=page_size,
+                group_id=group_id,
+                category=category,
+            )
+        )
+    except Exception as e:
+        return _err(e)
+
+
+@adminWhatsappUsageRouter.get("/moderation/mutes")
+def list_moderation_mutes(group_id: Optional[str] = Query(None)):
+    try:
+        return _ok(mod_repo.list_active_mutes(group_id=group_id))
+    except Exception as e:
+        return _err(e)
+
+
+@adminWhatsappUsageRouter.put("/moderation/phones/{phone_e164}")
+def update_phone_moderation(
+    phone_e164: str,
+    body: PhoneModerationActionIn,
+    user: dict = Depends(require_super_admin),
+):
+    try:
+        normalized = _validate_phone_e164(phone_e164)
+        actor = user.get("uid") or ""
+        now = datetime.now(timezone.utc)
+        if body.action == "unmute":
+            updated = mod_repo.set_phone_mute(
+                normalized,
+                clear_mute=True,
+                clear_strikes=True,
+                group_id=body.group_id,
+                actor_uid=actor,
+            )
+        elif body.action == "mute_audio":
+            duration = body.seconds if body.seconds is not None else 1800
+            updated = mod_repo.set_phone_mute(
+                normalized,
+                muted_until=now + timedelta(seconds=duration),
+                group_id=body.group_id,
+                actor_uid=actor,
+            )
+        elif body.action == "block":
+            updated = mod_repo.set_phone_mute(
+                normalized,
+                bot_blocked=True,
+                group_id=body.group_id,
+                actor_uid=actor,
+            )
+        else:
+            updated = mod_repo.set_phone_mute(
+                normalized,
+                bot_blocked=False,
+                group_id=body.group_id,
+                actor_uid=actor,
+            )
+        return _ok(updated)
+    except Exception as e:
+        return _err(e)
+
+
+@adminWhatsappUsageRouter.get("/moderation/rules")
+def get_moderation_rules():
+    try:
+        return _ok(mod_repo.get_rules())
+    except Exception as e:
+        return _err(e)
+
+
+@adminWhatsappUsageRouter.patch("/moderation/rules")
+def patch_moderation_rules(
+    body: ModerationRulesPatch,
+    user: dict = Depends(require_super_admin),
+):
+    try:
+        fields = body.model_dump(exclude_unset=True, exclude_none=True)
+        if not fields:
+            return _ok(mod_repo.get_rules())
+        return _ok(mod_repo.set_rules(fields, user.get("uid") or ""))
     except Exception as e:
         return _err(e)
 

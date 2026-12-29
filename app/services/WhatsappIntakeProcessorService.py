@@ -1,10 +1,11 @@
 import contextvars
 import hashlib
+import json
 import logging
 import os
 import re
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
 from uuid import uuid4
@@ -13,9 +14,12 @@ from fastapi import HTTPException
 
 from app.config.database import MySQLSessionLocal
 from app.repositories import GroupRepository as groupRepository
+from app.repositories import WhatsappAudioTranscriptCacheRepository as cache_repo
 from app.repositories import WhatsappInboundRepository as inbound_repo
 from app.repositories import WhatsappIntakeSessionRepository as session_repo
+from app.repositories import WhatsappModerationRepository as mod_repo
 from app.repositories import WhatsappPendingAssociationRepository as pending_repo
+from app.repositories import WhatsappTranscriptShadowRepository as shadow_repo
 from app.repositories.WhatsappIntakeSessionRepository import (
     STATUS_COLLECTING,
     STATUS_FLUSHING,
@@ -51,7 +55,25 @@ from app.services.WhatsappSellerIdentityService import (
     NO_ACCESS_MESSAGE,
     WhatsappSellerIdentityService,
 )
-from app.services.WhatsappService import WhatsappService
+from app.services.WhatsappBotConfig import bot_config, set_global_bot_config
+from app.services.WhatsappModerationService import WhatsappModerationService
+from app.services.WhatsappService import MediaDownloadError, WhatsappService
+from app.services.WhatsappVoiceMessages import (
+    AUDIO_ABUSE_REJECTED,
+    AUDIO_BOT_BLOCKED,
+    AUDIO_FAILURE,
+    AUDIO_LIMIT_REACHED,
+    AUDIO_MUTED,
+    AUDIO_NON_SPEECH,
+    audio_burst_cap_notice,
+    heard_lines,
+)
+from app.services.transcription import (
+    Transcriber,
+    TranscriptResult,
+    TranscriptionError,
+    get_transcriber,
+)
 from app.services.WhatsappUsageMessages import (
     GUARD_NOTICE,
     block_message,
@@ -87,8 +109,54 @@ _usage_ctx_var: contextvars.ContextVar[Optional[UsageContext]] = contextvars.Con
     "whatsapp_usage_ctx",
     default=None,
 )
+_flush_heard_state: contextvars.ContextVar[Optional[dict]] = contextvars.ContextVar(
+    "whatsapp_flush_heard",
+    default=None,
+)
 USAGE_PAGE_PATH = "/user-configuration/whatsapp-pos"
 _DEFAULT_NOTICE_COOLDOWN_SECONDS = 1800
+_BOT_BLOCK_NOTIFY_SECONDS = 3600
+
+
+def _mask_phone_local(phone: str) -> str:
+    digits = "".join(ch for ch in (phone or "") if ch.isdigit())
+    if len(digits) >= 4:
+        return f"***{digits[-4:]}"
+    return "***"
+
+
+def _audio_metadata_of(message: dict) -> Tuple[str, Optional[bool]]:
+    meta = (message or {}).get("channel_metadata")
+    if isinstance(meta, str) and meta.strip():
+        try:
+            meta = json.loads(meta)
+        except ValueError:
+            meta = None
+    if not isinstance(meta, dict):
+        return "", None
+    audio = meta.get("audio")
+    if not isinstance(audio, dict):
+        return "", None
+    sha256 = str(audio.get("sha256") or "").strip()
+    voice = audio.get("voice") if isinstance(audio.get("voice"), bool) else None
+    return sha256, voice
+
+
+def _format_duration_label(seconds: int) -> str:
+    secs = max(1, int(seconds))
+    if secs >= 3600 and secs % 3600 == 0:
+        return f"{secs // 3600} h"
+    if secs >= 60:
+        return f"{max(1, round(secs / 60))} min"
+    return f"{secs} s"
+
+
+def _aware_utc(value: Any) -> Optional[datetime]:
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value
 
 
 def _usage_burst_id(session: dict) -> Optional[str]:
@@ -229,11 +297,13 @@ def _cache_bust_version(value: Optional[str]) -> Optional[str]:
 
 
 class WhatsappIntakeProcessorService:
-    def __init__(self) -> None:
+    def __init__(self, *, transcriber: Optional[Transcriber] = None) -> None:
         self.identity_service = WhatsappSellerIdentityService()
         self.llm_service = LlmExtractionService()
         self.catalog_mapper = WhatsappCatalogMapper()
         self.whatsapp_service = WhatsappService()
+        self.transcriber: Transcriber = transcriber or get_transcriber()
+        self.moderation_service = WhatsappModerationService()
         self.usage = WhatsappUsageService()
         self.usage_notifier = WhatsappUsageNotifier()
         self.client_base_url = folio_service._resolve_client_base_url()
@@ -840,6 +910,16 @@ class WhatsappIntakeProcessorService:
             if not self._flush_still_owned(from_number, str(state["token"])):
                 raise _FlushSuperseded()
         resolved_kind = kind or self._outbound_kind(body)
+        heard_state = _flush_heard_state.get()
+        if (
+            heard_state is not None
+            and heard_state.get("block")
+            and not heard_state.get("sent")
+            and body != AUDIO_FAILURE
+            and resolved_kind not in ("bot_ack", "bot_notice")
+        ):
+            body = f"{heard_state['block']}\n\n{body}"
+            heard_state["sent"] = True
         send_started = time.perf_counter()
         try:
             result = self.whatsapp_service.send_text_message(
@@ -888,6 +968,11 @@ class WhatsappIntakeProcessorService:
                 processing_status=processing_status,
                 extraction_proposal=proposal_payload,
             )
+        if burst_id and folio_id:
+            try:
+                shadow_repo.attach_folio(burst_id, folio_id)
+            except Exception:
+                logger.exception("Failed to attach folio to WhatsApp shadow transcripts")
         update_fields: Dict[str, Any] = {
             "folio_id": folio_id,
             "share_token": share_token,
@@ -2444,6 +2529,25 @@ class WhatsappIntakeProcessorService:
             burst_id=burst_id,
         )
 
+    @staticmethod
+    def _message_type_of(message: dict) -> str:
+        raw = str((message or {}).get("message_type") or "").strip().lower()
+        if raw:
+            return raw
+        meta = (message or {}).get("channel_metadata")
+        if isinstance(meta, str) and meta.strip():
+            try:
+                meta = json.loads(meta)
+            except ValueError:
+                meta = None
+        if isinstance(meta, dict):
+            return str(meta.get("type") or "").strip().lower()
+        return ""
+
+    @classmethod
+    def _is_audio_message(cls, message: dict) -> bool:
+        return cls._message_type_of(message) == "audio"
+
     def _buffer_message(self, payload: Dict[str, Any]) -> Dict[str, Any]:
         return {
             "message_sid": payload.get("message_sid"),
@@ -2455,7 +2559,636 @@ class WhatsappIntakeProcessorService:
                 "original_replied_message_sid"
             ),
             "channel_metadata": payload.get("channel_metadata"),
+            "message_type": self._message_type_of(payload),
+            "media_urls": list(payload.get("media_urls") or []),
         }
+
+    def _log_moderation_event(
+        self,
+        *,
+        phone_e164: str,
+        group_id: str,
+        uid: str,
+        burst_id: str,
+        message_sid: str,
+        category: str,
+        action: str,
+        snippet: str,
+        mode: str,
+        now: datetime,
+    ) -> None:
+        mod_repo.log_event(
+            {
+                "created_at": now,
+                "phone_masked": _mask_phone_local(phone_e164),
+                "phone_e164": phone_e164,
+                "group_id": group_id,
+                "uid": uid,
+                "burst_id": burst_id,
+                "message_sid": message_sid,
+                "category": category,
+                "action": action,
+                "snippet": (snippet or "")[:160],
+                "mode": mode,
+            }
+        )
+
+    def _record_moderation_strike(
+        self,
+        *,
+        phone: str,
+        phone_e164: str,
+        group_id: str,
+        store_name: str,
+        uid: str,
+        burst_id: str,
+        message_sid: str,
+        category: str,
+        snippet: str,
+        cfg: Any,
+        now: datetime,
+    ) -> bool:
+        if not phone_e164 or cfg.moderation_mode == "off":
+            return False
+        if cfg.moderation_mode == "shadow":
+            self._log_moderation_event(
+                phone_e164=phone_e164,
+                group_id=group_id,
+                uid=uid,
+                burst_id=burst_id,
+                message_sid=message_sid,
+                category=category,
+                action="would_mute",
+                snippet=snippet,
+                mode="shadow",
+                now=now,
+            )
+            return False
+
+        res = mod_repo.record_strike(
+            phone_e164,
+            group_id=group_id,
+            uid=uid,
+            reason=category,
+            threshold=cfg.mute_strike_threshold,
+            mute_first_seconds=cfg.mute_first_seconds,
+            mute_repeat_seconds=cfg.mute_repeat_seconds,
+            now=now,
+        )
+        action = str((res or {}).get("action") or "strike")
+        muted_now = action in ("muted_30m", "muted_24h")
+        should_notify = bool((res or {}).get("should_notify"))
+        muted_until = _aware_utc((res or {}).get("muted_until"))
+        self._log_moderation_event(
+            phone_e164=phone_e164,
+            group_id=group_id,
+            uid=uid,
+            burst_id=burst_id,
+            message_sid=message_sid,
+            category=category,
+            action=action if muted_now else "rejected",
+            snippet=snippet,
+            mode="enforce",
+            now=now,
+        )
+        if not should_notify:
+            return muted_now
+        resolved_store = store_name
+        if not resolved_store and group_id:
+            try:
+                resolved_store = self._group_name(group_id)
+            except Exception:
+                resolved_store = "Tienda"
+        masked = _mask_phone_local(phone_e164)
+        try:
+            self.usage_notifier.push_admins_moderation(
+                group_id, resolved_store or "Tienda", masked, category, action
+            )
+        except Exception:
+            logger.warning("whatsapp_moderation: push_admins_moderation failed", exc_info=True)
+        if action == "muted_24h":
+            try:
+                self.usage_notifier.push_managers_audio_mute(
+                    group_id,
+                    resolved_store or "Tienda",
+                    masked,
+                    _format_duration_label(cfg.mute_repeat_seconds),
+                )
+            except Exception:
+                logger.warning("whatsapp_moderation: push_managers_audio_mute failed", exc_info=True)
+        if muted_until is not None and mod_repo.mark_mute_notified(phone_e164, muted_until):
+            self._send_bot_message(
+                phone or phone_e164,
+                AUDIO_MUTED,
+                burst_id=burst_id,
+                kind="bot_notice",
+            )
+        return muted_now
+
+    def _transcribe_burst(
+        self,
+        session: dict,
+        *,
+        group_id: Optional[str],
+        burst_id: str,
+        usage_ctx: Optional[UsageContext],
+        from_number: str = "",
+        original_replied_message_sid: Optional[str] = None,
+    ) -> Tuple[List[str], str, bool, bool]:
+        messages = session.get("messages") or []
+        if not any(self._is_audio_message(msg) for msg in messages):
+            return self._session_bodies(session), "", False, False
+
+        cfg = bot_config(group_id)
+        audio_started = time.perf_counter()
+        bodies: List[str] = []
+        quotes: List[Tuple[str, bool]] = []
+        needs_audio_failure = False
+        had_audio = False
+        phone = from_number or str(session.get("from_number") or "")
+        phone_e164 = normalize_phone_e164(phone) if phone else ""
+        uid = str((usage_ctx.uid if usage_ctx else session.get("creator_uid")) or "")
+        group_key = str(group_id or "")
+        store_name = str(session.get("group_name") or "")
+        heard_state = _flush_heard_state.get()
+        sent_notices: set[str] = set()
+
+        def _mark_audio_handled() -> None:
+            if heard_state is not None:
+                heard_state["audio_handled"] = True
+
+        def _mark_silent_drop() -> None:
+            reply_state = _flush_reply_state.get()
+            if reply_state is not None:
+                reply_state["replied"] = True
+
+        def _send_notice_once(key: str, text: str) -> None:
+            if key in sent_notices:
+                return
+            sent_notices.add(key)
+            if phone:
+                self._send_bot_message(phone, text, burst_id=burst_id, kind="bot_notice")
+            else:
+                _mark_silent_drop()
+
+        text_bodies_only = [
+            body
+            for body in (
+                (m.get("body") or "").strip()
+                for m in messages
+                if not self._is_audio_message(m)
+            )
+            if body and classify_body(body) == "content"
+        ]
+
+        try:
+            rules: dict = {}
+            non_lexical_tokens = None
+            now = datetime.now(timezone.utc)
+
+            if cfg.transcription_mode in ("shadow", "on"):
+                rules = mod_repo.get_rules() or {}
+                non_lexical_tokens = rules.get("non_lexical_tokens")
+
+                # 1. Active per-phone audio mute (before download/Whisper).
+                if phone_e164 and cfg.moderation_mode == "enforce":
+                    phone_state = mod_repo.get_phone_state(phone_e164) or {}
+                    muted_until = _aware_utc(phone_state.get("audio_muted_until"))
+                    if muted_until is not None and muted_until > now:
+                        if cfg.transcription_mode == "on":
+                            _mark_audio_handled()
+                            if mod_repo.mark_mute_notified(phone_e164, muted_until):
+                                _send_notice_once("muted", AUDIO_MUTED)
+                            elif not text_bodies_only:
+                                _mark_silent_drop()
+                        return text_bodies_only, "", False, True
+
+                # 2. Global circuit breaker & store quota pre-flight.
+                is_follow_up = self._may_be_follow_up(
+                    group_key,
+                    uid or None,
+                    original_replied_message_sid,
+                )
+                preflight = self._meter(
+                    "can_process_audio",
+                    self.usage.can_process_audio,
+                    group_key,
+                    is_follow_up=is_follow_up,
+                    now=now,
+                )
+                if isinstance(preflight, tuple) and len(preflight) == 2:
+                    allowed, pf_reason = preflight
+                    if not allowed:
+                        if pf_reason == "circuit_breaker":
+                            if mod_repo.mark_mute_notified(
+                                "system:circuit_breaker",
+                                now + timedelta(seconds=3600),
+                            ):
+                                try:
+                                    if bot_config(None).transcription_mode != "off":
+                                        set_global_bot_config(
+                                            {"transcription_mode": "off"},
+                                            "system:circuit_breaker",
+                                        )
+                                except Exception:
+                                    logger.warning(
+                                        "Failed to auto-trip transcription_mode on circuit breaker",
+                                        exc_info=True,
+                                    )
+                                try:
+                                    self.usage_notifier.push_admins_circuit_breaker(pf_reason)
+                                except Exception:
+                                    logger.warning(
+                                        "Failed to notify admins on circuit breaker",
+                                        exc_info=True,
+                                    )
+                                self._log_moderation_event(
+                                    phone_e164=phone_e164,
+                                    group_id=group_key,
+                                    uid=uid,
+                                    burst_id=burst_id,
+                                    message_sid="",
+                                    category="circuit_breaker",
+                                    action="blocked",
+                                    snippet="",
+                                    mode="enforce",
+                                    now=now,
+                                )
+                            return text_bodies_only, "", (cfg.transcription_mode == "on"), True
+                        if pf_reason == "quota_audio":
+                            self._log_moderation_event(
+                                phone_e164=phone_e164,
+                                group_id=group_key,
+                                uid=uid,
+                                burst_id=burst_id,
+                                message_sid="",
+                                category=pf_reason,
+                                action="rejected",
+                                snippet=pf_reason,
+                                mode="enforce",
+                                now=now,
+                            )
+                            if cfg.transcription_mode == "on":
+                                _mark_audio_handled()
+                                _send_notice_once("limit", AUDIO_LIMIT_REACHED)
+                            return text_bodies_only, "", False, True
+                        if pf_reason == "quota_store":
+                            self._log_moderation_event(
+                                phone_e164=phone_e164,
+                                group_id=group_key,
+                                uid=uid,
+                                burst_id=burst_id,
+                                message_sid="",
+                                category=pf_reason,
+                                action="rejected",
+                                snippet=pf_reason,
+                                mode="enforce",
+                                now=now,
+                            )
+                            if cfg.transcription_mode == "on":
+                                if text_bodies_only:
+                                    return text_bodies_only, "", False, True
+                                snap = (
+                                    self._meter(
+                                        "snapshot",
+                                        self.usage.snapshot,
+                                        group_key,
+                                        uid=uid or None,
+                                        now=now,
+                                    )
+                                    if usage_ctx is not None
+                                    else None
+                                )
+                                if snap is not None and usage_ctx is not None:
+                                    self._send_usage_block(
+                                        phone,
+                                        usage_ctx,
+                                        UsageLimitReached("quota", snap),
+                                        burst_id,
+                                        store_name or None,
+                                    )
+                                _mark_silent_drop()
+                                _mark_audio_handled()
+                            return text_bodies_only, "", False, True
+
+                # 3. Rolling per-phone limits (10 min & 24 h).
+                if phone_e164 and cfg.moderation_mode != "off":
+                    hits_10m = int(mod_repo.count_audio_in_window(phone_e164, 600, now) or 0)
+                    hits_24h = int(mod_repo.count_audio_in_window(phone_e164, 86400, now) or 0)
+                    if hits_10m >= cfg.max_audio_per_10min or hits_24h >= cfg.max_audio_per_day:
+                        self._log_moderation_event(
+                            phone_e164=phone_e164,
+                            group_id=group_key,
+                            uid=uid,
+                            burst_id=burst_id,
+                            message_sid="",
+                            category="audio_flood",
+                            action="rejected" if cfg.moderation_mode == "enforce" else "would_block",
+                            snippet="",
+                            mode=cfg.moderation_mode,
+                            now=now,
+                        )
+                        if cfg.moderation_mode == "enforce":
+                            if cfg.transcription_mode == "on":
+                                _mark_audio_handled()
+                                _send_notice_once("limit", AUDIO_LIMIT_REACHED)
+                            return text_bodies_only, "", False, True
+
+            audio_processed = 0
+            burst_cap_hit = False
+            muted_mid_burst = False
+
+            for message in messages:
+                if self._is_audio_message(message):
+                    had_audio = True
+                    sid = message.get("message_sid")
+                    media_ids = message.get("media_ids") or message.get("media_urls") or []
+                    media_id = str(media_ids[0]).strip() if media_ids else ""
+
+                    if cfg.transcription_mode == "off":
+                        needs_audio_failure = True
+                        continue
+
+                    if muted_mid_burst:
+                        continue
+
+                    if audio_processed >= cfg.max_audio_per_burst:
+                        burst_cap_hit = True
+                        continue
+
+                    audio_sha256, audio_voice = _audio_metadata_of(message)
+                    if cfg.reject_non_voice_audio and audio_voice is False:
+                        if cfg.transcription_mode == "on":
+                            if sid:
+                                inbound_repo.update_fields(
+                                    sid,
+                                    {
+                                        "message_type": "audio",
+                                        "transcription_status": "failed:non_speech",
+                                    },
+                                )
+                            _mark_audio_handled()
+                            _send_notice_once("non_speech", AUDIO_NON_SPEECH)
+                        continue
+
+                    if not media_id:
+                        if cfg.transcription_mode == "on":
+                            if sid:
+                                inbound_repo.update_fields(
+                                    sid,
+                                    {
+                                        "message_type": "audio",
+                                        "transcription_status": "failed:missing_media",
+                                    },
+                                )
+                            needs_audio_failure = True
+                        else:
+                            logger.warning(
+                                "WhatsApp shadow audio missing media_id sid=%s burst_id=%s",
+                                sid,
+                                burst_id,
+                            )
+                        continue
+
+                    cached = (
+                        cache_repo.get(group_key, audio_sha256)
+                        if (audio_sha256 and group_key)
+                        else None
+                    )
+                    cache_hit = False
+                    if isinstance(cached, dict) and isinstance(cached.get("text"), str):
+                        cache_hit = True
+                        audio_processed += 1
+                        result = TranscriptResult(
+                            text=cached["text"],
+                            seconds=float(cached.get("seconds") or 0.0),
+                            cut=bool(cached.get("cut")),
+                            provider=str(cached.get("provider") or ""),
+                            model=str(cached.get("model") or ""),
+                        )
+                    else:
+                        try:
+                            audio_bytes, mime = self.whatsapp_service.download_media(
+                                media_id, max_bytes=cfg.audio_max_bytes
+                            )
+                            audio_processed += 1
+                            if phone_e164:
+                                mod_repo.record_audio_hit(phone_e164, now)
+                            result = self.transcriber.transcribe(
+                                audio_bytes,
+                                mime,
+                                max_seconds=cfg.audio_max_seconds,
+                                non_lexical_tokens=non_lexical_tokens,
+                            )
+                        except (MediaDownloadError, TranscriptionError) as exc:
+                            reason = exc.reason
+                            logger.warning(
+                                "WhatsApp audio transcription failed mode=%s sid=%s reason=%s",
+                                cfg.transcription_mode,
+                                sid,
+                                reason,
+                            )
+                            if cfg.transcription_mode == "on":
+                                if sid:
+                                    inbound_repo.update_fields(
+                                        sid,
+                                        {
+                                            "message_type": "audio",
+                                            "transcription_status": f"failed:{reason}",
+                                        },
+                                    )
+                                if reason == "non_speech":
+                                    _mark_audio_handled()
+                                    _send_notice_once("non_speech", AUDIO_NON_SPEECH)
+                                else:
+                                    needs_audio_failure = True
+                            if reason == "non_speech":
+                                if self._record_moderation_strike(
+                                    phone=phone,
+                                    phone_e164=phone_e164,
+                                    group_id=group_key,
+                                    store_name=store_name,
+                                    uid=uid,
+                                    burst_id=burst_id,
+                                    message_sid=str(sid or ""),
+                                    category="non_speech",
+                                    snippet="",
+                                    cfg=cfg,
+                                    now=now,
+                                ):
+                                    muted_mid_burst = True
+                            continue
+                        except Exception as exc:
+                            logger.warning(
+                                "WhatsApp audio transcription error mode=%s sid=%s err=%s",
+                                cfg.transcription_mode,
+                                sid,
+                                exc,
+                            )
+                            if cfg.transcription_mode == "on":
+                                if sid:
+                                    inbound_repo.update_fields(
+                                        sid,
+                                        {
+                                            "message_type": "audio",
+                                            "transcription_status": "failed:error",
+                                        },
+                                    )
+                                needs_audio_failure = True
+                            continue
+
+                    if not cache_hit and usage_ctx is not None:
+                        self._meter(
+                            "record_audio",
+                            self.usage.record_audio,
+                            usage_ctx,
+                            media_id,
+                            result.seconds,
+                            status="ok",
+                            provider=result.provider,
+                            model=result.model,
+                        )
+
+                    if cfg.transcription_mode == "shadow":
+                        try:
+                            shadow_repo.insert(
+                                {
+                                    "message_sid": sid,
+                                    "group_id": group_key,
+                                    "burst_id": burst_id,
+                                    "text": result.text,
+                                    "seconds": result.seconds,
+                                    "cut": result.cut,
+                                    "provider": result.provider,
+                                    "model": result.model,
+                                    "created_at": datetime.now(timezone.utc),
+                                }
+                            )
+                        except Exception:
+                            logger.exception(
+                                "Failed to persist WhatsApp shadow transcript"
+                            )
+                        continue
+
+                    final_text = result.text
+                    if cfg.moderation_mode != "off":
+                        decision = self.moderation_service.check_text(
+                            result.text, rules=rules
+                        )
+                        if decision.action in ("block_severe", "block_abuse_only"):
+                            category = decision.category or (
+                                "abuse_severe"
+                                if decision.action == "block_severe"
+                                else "abuse_only"
+                            )
+                            if cfg.moderation_mode == "enforce":
+                                if sid:
+                                    inbound_repo.update_fields(
+                                        sid,
+                                        {
+                                            "message_type": "audio",
+                                            "transcription_status": f"blocked:{category}",
+                                        },
+                                    )
+                                _mark_audio_handled()
+                                _send_notice_once("abuse", AUDIO_ABUSE_REJECTED)
+                                if self._record_moderation_strike(
+                                    phone=phone,
+                                    phone_e164=phone_e164,
+                                    group_id=group_key,
+                                    store_name=store_name,
+                                    uid=uid,
+                                    burst_id=burst_id,
+                                    message_sid=str(sid or ""),
+                                    category=category,
+                                    snippet=result.text[:160],
+                                    cfg=cfg,
+                                    now=now,
+                                ):
+                                    muted_mid_burst = True
+                                continue
+                            self._log_moderation_event(
+                                phone_e164=phone_e164,
+                                group_id=group_key,
+                                uid=uid,
+                                burst_id=burst_id,
+                                message_sid=str(sid or ""),
+                                category=category,
+                                action="would_block",
+                                snippet=result.text[:160],
+                                mode="shadow",
+                                now=now,
+                            )
+                        elif decision.action == "mask":
+                            if cfg.moderation_mode == "enforce":
+                                self._log_moderation_event(
+                                    phone_e164=phone_e164,
+                                    group_id=group_key,
+                                    uid=uid,
+                                    burst_id=burst_id,
+                                    message_sid=str(sid or ""),
+                                    category="profanity_masked",
+                                    action="masked",
+                                    snippet=result.text[:160],
+                                    mode="enforce",
+                                    now=now,
+                                )
+                                final_text = decision.cleaned_text
+                            else:
+                                self._log_moderation_event(
+                                    phone_e164=phone_e164,
+                                    group_id=group_key,
+                                    uid=uid,
+                                    burst_id=burst_id,
+                                    message_sid=str(sid or ""),
+                                    category="profanity_masked",
+                                    action="would_mask",
+                                    snippet=result.text[:160],
+                                    mode="shadow",
+                                    now=now,
+                                )
+
+                    if not cache_hit and audio_sha256 and group_key:
+                        cache_repo.put(
+                            group_key,
+                            audio_sha256,
+                            {
+                                "text": final_text,
+                                "seconds": result.seconds,
+                                "cut": bool(result.cut),
+                                "provider": result.provider,
+                                "model": result.model,
+                            },
+                        )
+
+                    if sid:
+                        inbound_repo.update_fields(
+                            sid,
+                            {
+                                "message_type": "audio",
+                                "transcript_text": final_text,
+                                "audio_seconds": result.seconds,
+                                "audio_cut": result.cut,
+                                "transcription_status": "ok",
+                            },
+                        )
+                    bodies.append(final_text)
+                    quotes.append((final_text, bool(result.cut)))
+                else:
+                    body = (message.get("body") or "").strip()
+                    if body and classify_body(body) == "content":
+                        bodies.append(body)
+
+            if burst_cap_hit and cfg.transcription_mode == "on":
+                _send_notice_once(
+                    "burst_cap",
+                    audio_burst_cap_notice(cfg.max_audio_per_burst),
+                )
+        finally:
+            _record_stage("audio_ms", audio_started)
+
+        heard_block = heard_lines(quotes, max_seconds=cfg.audio_max_seconds)
+        return bodies, heard_block, needs_audio_failure, had_audio
 
     def _session_bodies(self, session: dict) -> List[str]:
         bodies: List[str] = []
@@ -2463,7 +3196,7 @@ class WhatsappIntakeProcessorService:
             body = (message.get("body") or "").strip()
             if not body:
                 continue
-            if classify_body(body) in FLUSH_COMMANDS | START_BURST_COMMANDS | CANCEL_COMMANDS:
+            if classify_body(body) != "content":
                 continue
             bodies.append(body)
         return bodies
@@ -2780,6 +3513,7 @@ class WhatsappIntakeProcessorService:
         state = {"replied": False, "token": token}
         timing = {
             "collect_ms": _collect_wait_ms(session),
+            "audio_ms": 0,
             "model_ms": 0,
             "catalog_ms": 0,
             "send_ms": 0,
@@ -2798,9 +3532,10 @@ class WhatsappIntakeProcessorService:
                 self._finish_flush_if_owned(from_number, token, state)
             finally:
                 logger.info(
-                    "WhatsApp draft timing from=%s collect_ms=%s model_ms=%s catalog_ms=%s send_ms=%s",
+                    "WhatsApp draft timing from=%s collect_ms=%s audio_ms=%s model_ms=%s catalog_ms=%s send_ms=%s",
                     from_number,
                     timing["collect_ms"],
+                    timing["audio_ms"],
                     timing["model_ms"],
                     timing["catalog_ms"],
                     timing["send_ms"],
@@ -2819,6 +3554,7 @@ class WhatsappIntakeProcessorService:
             if group_id
             else None
         )
+        heard_token = _flush_heard_state.set({"block": "", "sent": False, "audio_handled": False})
         usage_token = _usage_ctx_var.set(usage_ctx)
         try:
             created_draft = self._flush_burst(from_number, session, burst_id, usage_ctx)
@@ -2838,6 +3574,7 @@ class WhatsappIntakeProcessorService:
             raise
         finally:
             _usage_ctx_var.reset(usage_token)
+            _flush_heard_state.reset(heard_token)
         if usage_ctx is None:
             return
         if usage_ctx.reserved and not created_draft:
@@ -2890,7 +3627,54 @@ class WhatsappIntakeProcessorService:
         if self._replay_linked_draft(from_number, message_sids, burst_id):
             return
 
+        phone_e164 = normalize_phone_e164(from_number)
+        phone_state = mod_repo.get_phone_state(phone_e164) or {}
+        if phone_state.get("bot_blocked"):
+            cfg = bot_config(group_id)
+            if cfg.moderation_mode == "enforce":
+                now = datetime.now(timezone.utc)
+                notified_until = _aware_utc(phone_state.get("bot_block_notified_until"))
+                should_notify = notified_until is None or notified_until <= now
+                if should_notify and mod_repo.mark_bot_block_notified(
+                    phone_e164,
+                    now + timedelta(seconds=_BOT_BLOCK_NOTIFY_SECONDS),
+                ):
+                    self._send_bot_message(
+                        from_number,
+                        AUDIO_BOT_BLOCKED,
+                        burst_id=burst_id,
+                        kind="bot_notice",
+                    )
+                else:
+                    reply_state = _flush_reply_state.get()
+                    if reply_state is not None:
+                        reply_state["replied"] = True
+                return False
+
+        bodies, heard_block, needs_audio_failure, had_audio = self._transcribe_burst(
+            session,
+            group_id=group_id,
+            burst_id=burst_id,
+            usage_ctx=usage_ctx,
+            from_number=from_number,
+            original_replied_message_sid=original_replied_message_sid,
+        )
+        heard_state = _flush_heard_state.get()
+        if heard_state is not None:
+            heard_state["block"] = heard_block
+        if needs_audio_failure:
+            self._send_bot_message(
+                from_number,
+                AUDIO_FAILURE,
+                burst_id=burst_id,
+                kind="bot_error",
+            )
+
         if not bodies:
+            if had_audio and (
+                needs_audio_failure or (heard_state and heard_state.get("audio_handled"))
+            ):
+                return False
             self._send_bot_message(
                 from_number,
                 "No recibimos mensajes para interpretar. "
@@ -3173,6 +3957,30 @@ class WhatsappIntakeProcessorService:
         if acquired:
             self._flush_session(from_number, acquired)
 
+    def _should_suppress_processing_ack(
+        self, group_id: str, from_number: str, payload: Dict[str, Any]
+    ) -> bool:
+        try:
+            if bot_config(group_id).moderation_mode != "enforce":
+                return False
+            phone_e164 = normalize_phone_e164(from_number)
+            if not phone_e164:
+                return False
+            phone_state = mod_repo.get_phone_state(phone_e164) or {}
+            if phone_state.get("bot_blocked"):
+                return True
+            if self._is_audio_message(payload):
+                muted_until = _aware_utc(phone_state.get("audio_muted_until"))
+                if muted_until is not None and muted_until > datetime.now(timezone.utc):
+                    return True
+            return False
+        except Exception:
+            logger.warning(
+                "whatsapp_moderation: ack suppression check failed (fail-open)",
+                exc_info=True,
+            )
+            return False
+
     def _append_and_maybe_flush(
         self,
         *,
@@ -3207,7 +4015,9 @@ class WhatsappIntakeProcessorService:
                 group_name=group_name,
             )
 
-        if is_new_burst and group_id:
+        if is_new_burst and group_id and not self._should_suppress_processing_ack(
+            group_id, from_number, payload
+        ):
             self._send_bot_message(
                 from_number,
                 _processing_ack_message(),
