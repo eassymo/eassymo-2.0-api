@@ -168,7 +168,7 @@ class TestCallCenterRouterAuthz:
         with patch.object(group_auth, "user_belongs_to_group", return_value=True):
             assert own_client.get("/callCenter?managementListIds=bad-id").status_code == 400
 
-        # 200 super_admin with valid groupSelected; 400 without
+        # Non-member super_admin gets 403 on tenant /callCenter feed (zero ambient bypass)
         admin_bad = _client(CallCenterRouter.callCenterRouter, user_state={"uid": "admin", "super_admin": True})
         assert admin_bad.get("/callCenter").status_code == 400
 
@@ -177,8 +177,9 @@ class TestCallCenterRouterAuthz:
             user_state={"uid": "admin", "super_admin": True},
             group_selected=CC_1,
         )
-        with patch.object(CallCenterService, "find", return_value={"part_requests": [], "filter_data": {}}):
-            assert admin_ok.get("/callCenter").status_code == 200
+        with patch.object(group_auth, "user_belongs_to_group", return_value=False), \
+             patch.object(CallCenterService, "find", return_value={"part_requests": [], "filter_data": {}}):
+            assert admin_ok.get("/callCenter").status_code == 403
 
     def test_get_related_groups_authz(self, monkeypatch):
         monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "enforce")
@@ -199,8 +200,9 @@ class TestCallCenterRouterAuthz:
             assert res.json()["body"] == [{"_id": STORE_1}]
 
         admin = _client(CallCenterRouter.callCenterRouter, user_state={"uid": "a1", "super_admin": True})
-        with patch.object(CallCenterService, "get_related_groups", return_value=[]):
-            assert admin.get(f"/callCenter/get-related-groups/{CC_FOREIGN}").status_code == 200
+        with patch.object(group_auth, "user_belongs_to_group", return_value=False), \
+             patch.object(CallCenterService, "get_related_groups", return_value=[]):
+            assert admin.get(f"/callCenter/get-related-groups/{CC_FOREIGN}").status_code == 403
 
     def test_get_users_of_callcenters_from_group_ids_authz_and_mixed_denied(self, monkeypatch):
         monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "enforce")
@@ -250,13 +252,14 @@ class TestCallCenterRouterAuthz:
             assert len(ok.json()["body"]) == 1
 
         admin = _client(CallCenterRouter.callCenterRouter, user_state={"uid": "a1", "super_admin": True})
-        with patch.object(CallCenterService, "get_users_of_callcenters_from_group_ids", return_value=[]):
+        with patch.object(group_auth, "user_belongs_to_group", return_value=False), \
+             patch.object(CallCenterService, "get_users_of_callcenters_from_group_ids", return_value=[]):
             assert (
                 admin.post(
                     "/callCenter/get_users_of_callcenters_from_group_ids",
                     json={"group_ids": [STORE_1, STORE_FOREIGN]},
                 ).status_code
-                == 200
+                == 403
             )
 
 
@@ -310,13 +313,14 @@ class TestCallCenterConnectionRouterAndService:
             assert ok.status_code == 200
             assert ok.json()["body"] == own_records
 
-        # 200 super_admin
+        # Non-member super_admin gets 403 (zero ambient bypass)
         admin = _client(
             CallCenterConnectionRouter.callCenterConnectionRouter,
             user_state={"uid": "a1", "super_admin": True},
         )
-        with patch.object(CallCenterConnectionService, "find", return_value=mixed_records):
-            assert admin.get(f"/callCenterConnection?group_id={STORE_FOREIGN}").status_code == 200
+        with patch.object(group_auth, "user_belongs_to_group", return_value=False), \
+             patch.object(CallCenterConnectionService, "find", return_value=mixed_records):
+            assert admin.get(f"/callCenterConnection?group_id={STORE_FOREIGN}").status_code == 403
 
     def test_post_connection_authz_grant_and_validation(self, monkeypatch):
         monkeypatch.setenv("ASSOC_GRANT_MODE", "enforce")
@@ -498,14 +502,14 @@ class TestCallCenterManagementListCRUDAndAuthz:
                 for clause in flt_default["$or"]
             )
 
-        # Super admin omitting user_uid sees all lists of callcenter_id (no $or user filter)
+        # Non-member super_admin gets 403 (zero ambient bypass)
         admin = _client(
             CallCenterManagementListRouter.callCenterManagementListRouter,
             user_state={"uid": "admin", "super_admin": True},
         )
-        with patch.object(CallCenterManagementListService, "find", return_value=[]) as svc_find:
-            assert admin.get(f"/callCenterManagementList?callcenter_id={CC_1}").status_code == 200
-            assert "$or" not in svc_find.call_args[0][0]
+        with patch.object(group_auth, "user_belongs_to_group", return_value=False), \
+             patch.object(CallCenterManagementListService, "find", return_value=[]):
+            assert admin.get(f"/callCenterManagementList?callcenter_id={CC_1}").status_code == 403
 
     def test_get_list_by_id_authz(self, monkeypatch):
         monkeypatch.setenv("AUTHZ_READ_SCOPE_MODE", "enforce")

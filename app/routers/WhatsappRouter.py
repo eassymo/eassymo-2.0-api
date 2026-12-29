@@ -1,7 +1,6 @@
 from fastapi.responses import JSONResponse, Response
-from fastapi import APIRouter, Depends, Query, status, HTTPException, Path, Request
-from app.dependencies.super_admin import require_super_admin
-from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_response
+from fastapi import APIRouter, Query, status, HTTPException, Request
+from app.utils.ResponseUtils import get_unsuccessful_response
 from app.services import WhatsappService as whatsAppService
 from app.services.WhatsappInboundService import WhatsappInboundService
 import logging
@@ -41,23 +40,3 @@ async def inbound_whatsapp(request: Request):
         inbound_service.maybe_send_ack(payload, created)
         inbound_service.process_intake(payload, created)
     return JSONResponse(content={}, status_code=status.HTTP_200_OK)
-
-
-@whatsAppRouter.get("/status/{message_sid}", tags=["WhatsApp"])
-def check_message_status(
-    message_sid: str = Path(..., description="The SID of the message to check"),
-    _admin: dict = Depends(require_super_admin),
-):
-
-    try:
-        response = whatsapp_service.check_message_status(message_sid)
-        return JSONResponse(
-            status_code=status.HTTP_200_OK,
-            content=get_successful_response(response)
-        )
-    except HTTPException as e:
-        logger.error(f"Error checking message status: {str(e)}")
-        return JSONResponse(
-            status_code=e.status_code,
-            content=get_unsuccessful_response(e)
-        )

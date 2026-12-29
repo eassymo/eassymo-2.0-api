@@ -247,11 +247,11 @@ def test_group_config_read_and_write_authz():
         assert c_b.request("PUT", f"/group-config/{OID_A}/armadoras", json=arm_payload).status_code == 403
         assert c_b.request("PUT", f"/group-config/{OID_A}/sistemas", json=sis_payload).status_code == 403
 
-        # 200 owner + super_admin
+        # 200 owner; non-member super_admin gets 403 (zero ambient bypass)
         assert c_a.get(f"/group-config/{OID_A}").status_code == 200
         assert c_a.request("PUT", f"/group-config/{OID_A}/armadoras", json=arm_payload).status_code == 200
         assert c_a.request("PUT", f"/group-config/{OID_A}/sistemas", json=sis_payload).status_code == 200
-        assert c_super.request("PUT", f"/group-config/{OID_A}/armadoras", json=arm_payload).status_code == 200
+        assert c_super.request("PUT", f"/group-config/{OID_A}/armadoras", json=arm_payload).status_code == 403
 
     # Member without owner or store.edit_profile -> 403; with store.edit_profile -> 200
     c_member = _client(GroupConfigRouter.groupConfigRouter, user_state={"uid": "member-a"})
@@ -481,14 +481,22 @@ def test_chat_post_and_to_be_read_authz():
 
 
 def test_whatsapp_status_requires_super_admin():
-    c_unauth = _client(WhatsappRouter.whatsAppRouter)
-    c_user = _client(WhatsappRouter.whatsAppRouter, user_state={"uid": USER_A})
-    c_super = _client(WhatsappRouter.whatsAppRouter, user_state={"uid": USER_SUPER, "super_admin": True})
+    from app.routers import AdminRouter
 
-    with patch.object(WhatsappRouter.whatsapp_service, "check_message_status", return_value={"status": "delivered"}):
-        assert c_unauth.get("/whatsAppMessage/status/SM123").status_code == 401
-        assert c_user.get("/whatsAppMessage/status/SM123").status_code == 403
-        assert c_super.get("/whatsAppMessage/status/SM123").status_code == 200
+    # Public WhatsappRouter no longer mounts /whatsAppMessage/status/{sid}
+    c_public = _client(WhatsappRouter.whatsAppRouter, user_state={"uid": USER_SUPER, "super_admin": True})
+    assert c_public.get("/whatsAppMessage/status/SM123").status_code == 404
+
+    # Moved to AdminRouter as /admin/whatsapp/status/{sid}
+    c_unauth = _client(AdminRouter.adminRouter)
+    c_user = _client(AdminRouter.adminRouter, user_state={"uid": USER_A})
+    c_super = _client(AdminRouter.adminRouter, user_state={"uid": USER_SUPER, "super_admin": True})
+
+    with patch("app.dependencies.super_admin._is_user_disabled", return_value=False), \
+         patch("app.services.WhatsappService.WhatsappService.check_message_status", return_value={"status": "delivered"}):
+        assert c_unauth.get("/admin/whatsapp/status/SM123").status_code == 401
+        assert c_user.get("/admin/whatsapp/status/SM123").status_code == 403
+        assert c_super.get("/admin/whatsapp/status/SM123").status_code == 200
 
 
 # ---------------------------------------------------------------------------
@@ -607,7 +615,7 @@ def test_request_status_by_group_get_enforces_tenant_scope():
         assert c_a.get(f"/requestStatusByGroup?group_id={OID_A}&request_id={OID_REQ}").status_code == 200
         assert c_a.get(f"/requestStatusByGroup?request_id={OID_REQ}").status_code == 200
         assert c_comm.get(f"/requestStatusByGroup?request_id={OID_REQ}").status_code == 200
-        assert c_super.get("/requestStatusByGroup").status_code == 200
+        assert c_super.get("/requestStatusByGroup").status_code == 403
 
 
 def test_chat_entity_validation_send_read_and_to_be_read_filtering():
@@ -724,4 +732,4 @@ def test_preloaded_filters_get_rejects_bare_query():
         assert c_a.get("/preloadedFilters").status_code == 403
         assert c_a.get(f"/preloadedFilters?group_id={OID_A}").status_code == 200
         assert c_a.get(f"/preloadedFilters?user_uid={USER_A}").status_code == 200
-        assert c_super.get("/preloadedFilters").status_code == 200
+        assert c_super.get("/preloadedFilters").status_code == 403

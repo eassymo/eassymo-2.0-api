@@ -285,9 +285,10 @@ def test_route_passes_the_caller_and_the_body():
 
 
 def test_route_marks_super_admins_as_support():
+    # Public OrderRouter never honors super_admin claim as support; support uses /admin/orders/{id}/resolve-issue.
     with _client({"uid": SUPPORT, "super_admin": True}), patch.object(svc, "resolve_issue", return_value={}) as go:
         AsgiClient(main.app).post(f"/order/{OID}/resolve-issue", json={"action": "cancel"})
-    assert go.call_args.kwargs["is_support"] is True
+    assert go.call_args.kwargs["is_support"] is False
 
 
 def test_route_unknown_action_is_422():

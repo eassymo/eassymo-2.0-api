@@ -1209,8 +1209,6 @@ def _caller_belongs_to_group(uid: str, group_id: Optional[str]) -> bool:
 def _is_entitled_for_redirect_share_token(doc: dict, claims: Optional[dict]) -> bool:
     if not isinstance(claims, dict):
         return False
-    if claims.get("super_admin") is True:
-        return True
     uid = str(claims.get("uid") or "").strip()
     if not uid:
         return False
@@ -1290,9 +1288,8 @@ def assert_folio_claimable_by_caller(
     if not _is_entitled_for_redirect_share_token(doc, effective_claims):
         raise HTTPException(status_code=403, detail="No tienes acceso a este folio.")
 
-    is_super_admin = effective_claims.get("super_admin") is True
     in_origin_group = _caller_belongs_to_group(caller_uid, doc.get("origin_group_id"))
-    if not (is_super_admin or in_origin_group):
+    if not in_origin_group:
         customer = doc.get("customer") or {}
         is_guest_customer = isinstance(customer, dict) and customer.get("type") == "guest"
         existing_uid = (

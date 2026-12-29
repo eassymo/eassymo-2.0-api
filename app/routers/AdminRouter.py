@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Body, Depends, File, Query, Request, UploadFile, status
+from fastapi import APIRouter, Body, Depends, File, HTTPException, Path, Query, Request, UploadFile, status
 from bson import ObjectId
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
@@ -8,12 +8,15 @@ from sqlalchemy.orm import Session
 
 from app.config.database import get_mysql_db
 from app.dependencies.super_admin import require_super_admin
+from app.routers.OrderRouter import ResolveIssueBody
+from app.schemas.VehiculoPartesSearch import SearchPartesPaginatorRequest
 from app.services import AccessAdminService
 from app.services import FrameAdminService
 from app.services.AdminMetricsService import AdminMetricsService
 from app.services.AdminPartCatalogService import AdminPartCatalogService
 from app.services.AdminWriteService import AdminWriteService
 from app.services.AdminWhatsappInboundService import AdminWhatsappInboundService
+from app.services.VehiculoPartesService import search_partes_paginator
 from app.utils.ResponseUtils import get_successful_response, get_unsuccessful_response
 
 adminRouter = APIRouter(
@@ -422,17 +425,97 @@ def delete_user_role(request: Request, assignment_id: str):
         return _err(e)
 
 
-@adminRouter.post("/users/{uid}/super-admin")
-def manage_super_admin_claim(request: Request, uid: str, data: dict = Body(...)):
+@adminRouter.post("/orders/{order_id}/resolve-issue")
+def resolve_order_issue_admin(
+    request: Request,
+    order_id: str,
+    data: ResolveIssueBody,
+):
     try:
-        admin_uid = request.state.user.get("uid")
-        result = AdminWriteService.manage_super_admin_claim(
-            admin_uid=admin_uid,
-            target_uid=uid,
-            grant=data.get("grant", False),
+        from app.services import IssueResolutionService
+
+        admin_uid = _admin_uid(request)
+        result = IssueResolutionService.resolve_issue(
+            order_id,
+            data.action,
+            admin_uid,
+            is_support=True,
+            note=data.note,
+            new_time=data.new_time,
+            new_rider=data.new_rider,
+            contact=data.contact,
+        )
+        AdminWriteService._log_action(
+            admin_uid,
+            "resolve_delivery_issue",
+            "order",
+            order_id,
+            {"action": data.action, "note": data.note},
         )
         return _ok(result)
     except Exception as e:
+        return _err(e)
+
+
+@adminRouter.post("/part-catalog/search-partes")
+def search_part_catalog_partes(
+    payload: SearchPartesPaginatorRequest,
+    mysql_db: Session = Depends(get_mysql_db),
+):
+    try:
+        if not payload.historicoBusqueda:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="INVALID_REQUEST"
+            )
+        if not (payload.historicoBusqueda.criterio or payload.historicoBusqueda.usuario):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="INVALID_REQUEST"
+            )
+        return _ok(search_partes_paginator(mysql_db, payload))
+    except Exception as e:
+        return _err(e)
+
+
+@adminRouter.post("/groups/find-bulk")
+def find_groups_bulk_admin(payload: dict = Body(...)):
+    try:
+        from app.services import GroupService as groupService
+
+        groups_ids = payload.get("groups_ids")
+        if not isinstance(groups_ids, list):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="groups_ids must be a list",
+            )
+        if len(groups_ids) > 200:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="groups_ids exceeds max batch size (200)",
+            )
+        validated_ids = []
+        for gid in groups_ids:
+            if not isinstance(gid, str) or not ObjectId.is_valid(gid.strip()):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail="Invalid group id in groups_ids",
+                )
+            validated_ids.append(gid.strip())
+        return _ok(groupService.find_bulk(validated_ids))
+    except Exception as e:
+        return _err(e)
+
+
+@adminRouter.get("/whatsapp/status/{message_sid}")
+def check_whatsapp_message_status(
+    message_sid: str = Path(..., description="The SID of the message to check"),
+):
+    try:
+        from app.services.WhatsappService import WhatsappService
+
+        response = WhatsappService().check_message_status(message_sid)
+        return _ok(response)
+    except Exception as e:
+        logger.error("Error checking message status: %s", e)
         return _err(e)
 
 

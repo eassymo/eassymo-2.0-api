@@ -144,7 +144,7 @@ def test_get_folio_access_matrix(env):
     assert c.get(f"/mostrador/{FOLIO_ID}", headers={"x-test-uid": "part-a-uid"}).status_code == 200
     assert c.get(f"/mostrador/{FOLIO_ID}", headers={"x-test-uid": "cust-group-uid"}).status_code == 200
     assert c.get(f"/mostrador/{FOLIO_ID}", headers={"x-test-uid": "cust-uid"}).status_code == 200
-    assert c.get(f"/mostrador/{FOLIO_ID}", headers={"x-test-uid": "sa", "x-test-admin": "1"}).status_code == 200
+    assert c.get(f"/mostrador/{FOLIO_ID}", headers={"x-test-uid": "sa", "x-test-admin": "1"}).status_code == 403
 
 
 def test_get_folio_denies_guest_customer_uid_and_non_eassymo_participant(env, monkeypatch):
@@ -248,7 +248,7 @@ def test_by_folio_part_request_group_does_not_union_mixed_tenants(env, monkeypat
     c = env["client"]
     assert c.get("/mostrador/by-folio/batch-1", headers={"x-test-uid": "cust-group-uid"}).status_code == 403
     assert c.get("/mostrador/by-folio/batch-1", headers={"x-test-uid": "foreign-uid"}).status_code == 403
-    assert c.get("/mostrador/by-folio/batch-1", headers={"x-test-uid": "sa", "x-test-admin": "1"}).status_code == 200
+    assert c.get("/mostrador/by-folio/batch-1", headers={"x-test-uid": "sa", "x-test-admin": "1"}).status_code == 403
 
 
 # ---------------------------------------------------------------------------
@@ -353,12 +353,12 @@ def test_options_rejects_spoofed_shop_id_and_allows_own_or_origin(env):
         json={"piece_id": "p1", "shop_id": PARTICIPANT_B_GID, "options": []},
         headers={"x-test-uid": "origin-uid", "groupselected": ORIGIN_GID},
     ).status_code == 200
-    # Super admin -> 200
+    # Non-member super_admin gets 403 (zero ambient bypass)
     assert c.post(
         path,
         json={"piece_id": "p1", "shop_id": PARTICIPANT_B_GID, "options": []},
         headers={"x-test-uid": "sa", "x-test-admin": "1"},
-    ).status_code == 200
+    ).status_code == 403
 
 
 # ---------------------------------------------------------------------------
@@ -468,14 +468,13 @@ def test_create_folio_tenant_guard(env, monkeypatch):
     assert r2.status_code == 201
     assert calls[-1] == {"origin_group_id": ORIGIN_GID, "uid": "origin-uid", "group_id": ORIGIN_GID}
 
-    # Super admin -> 201
+    # Non-member super_admin gets 403 (zero ambient bypass)
     r3 = c.post(
         "/mostrador",
         json={"origin_group_id": FOREIGN_GID},
         headers={"x-test-uid": "sa", "x-test-admin": "1"},
     )
-    assert r3.status_code == 201
-    assert calls[-1] == {"origin_group_id": FOREIGN_GID, "uid": "sa", "group_id": FOREIGN_GID}
+    assert r3.status_code == 403
 
 
 def test_options_rejects_whitespace_and_omitted_shop_id(env, monkeypatch):

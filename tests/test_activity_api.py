@@ -866,10 +866,10 @@ def test_kill_switch_off_returns_404_actividad_disabled_for_member_and_super_adm
     assert res.status_code == 404
     assert res.json()["detail"]["code"] == "actividad_disabled"
 
+    # Non-member super_admin is denied with 403 (no ambient bypass on tenant /actividad)
     admin = AsgiClient(_build_app(user_state={"uid": UID_ADMIN, "super_admin": True}, group_selected=GID_STORE))
     res_admin = admin.get("/actividad/status")
-    assert res_admin.status_code == 404
-    assert res_admin.json()["detail"]["code"] == "actividad_disabled"
+    assert res_admin.status_code == 403
 
     # Per-store override turns it ON for pilot store even when global is False
     db[repo.SETTINGS_OVERRIDES].insert_one({"_id": GID_STORE, "group_id": GID_STORE, "enabled": True})

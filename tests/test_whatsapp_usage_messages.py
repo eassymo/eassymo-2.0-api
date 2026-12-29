@@ -105,15 +105,24 @@ def test_push_managers_counts_only_delivered():
         assert n.push_managers("g1", "T", snap, "limit", NOW) == 2
 
 
-def test_push_admins_reads_super_admins_from_user_roles():
+def test_push_admins_reads_super_admins_from_user_roles(monkeypatch):
     n = WhatsappUsageNotifier()
+    monkeypatch.delenv("ADMIN_WEB_PUSH_ENABLED", raising=False)
+    with patch.object(notifier_mod.userRolesRepository, "distinct_active_uids", return_value=["a1", "a2", "a3"]) as q, \
+         patch.object(notifier_mod.push_service, "send_push_to_uid", return_value=1) as send:
+        assert n.push_admins_credit_request("g1", "Mi Tienda", "u9") == 0
+    q.assert_not_called()
+    send.assert_not_called()
+
+    monkeypatch.setenv("ADMIN_WEB_PUSH_ENABLED", "true")
+    monkeypatch.setenv("ADMIN_APP_ORIGIN", "https://ops.eassymo.mx")
     with patch.object(notifier_mod.userRolesRepository, "distinct_active_uids", return_value=["a1", "a2", "a3"]) as q, \
          patch.object(notifier_mod.push_service, "send_push_to_uid", return_value=1) as send:
         assert n.push_admins_credit_request("g1", "Mi Tienda", "u9") == 3
     q.assert_called_once_with("super_admin")
     assert [c.args[0] for c in send.call_args_list] == ["a1", "a2", "a3"]
     assert send.call_args_list[0].kwargs["data"] == {
-        "navigateToUrl": "/super-admin/whatsapp/credit-requests",
+        "navigateToUrl": "https://ops.eassymo.mx/whatsapp/credit-requests",
         "group_id": "g1",
         "requested_by": "u9",
     }

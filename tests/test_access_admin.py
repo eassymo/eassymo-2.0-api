@@ -205,7 +205,7 @@ def test_super_admin_role_lists_all_grants_and_cannot_be_edited(db):
     assert roles["super_admin"]["grants_count"] == 5  # every active grant in the fixture catalog
     with pytest.raises(HTTPException) as exc:
         svc.update_role("admin", "super_admin", {"grants": ["chat.private"]})
-    assert exc.value.status_code == 400
+    assert exc.value.status_code == 403
 
 
 def test_access_check_names_super_admin_and_owner_as_sources(db):

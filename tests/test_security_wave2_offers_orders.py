@@ -555,13 +555,20 @@ class TestOrderStatusTransitionAndDeliveryTime:
                 assert res.status_code == 403
             mut.assert_not_called()
 
-            for allowed_uid, is_admin in [("seller-u", False), ("rider-u", False), ("admin-u", True)]:
+            for allowed_uid, is_admin in [("seller-u", False), ("rider-u", False)]:
                 app = _build_app(OrderRouter.orderRouter, user_state={"uid": allowed_uid, "super_admin": is_admin})
                 res = AsgiClient(app).post(
                     "/order/change-delivery-time",
                     json={"order_id": ORDER_ID, "new_delivery_time": "2026-12-27T18:00:00Z", "is_delayed": True},
                 )
                 assert res.status_code == 200
+
+            app_admin = _build_app(OrderRouter.orderRouter, user_state={"uid": "admin-u", "super_admin": True})
+            res_admin = AsgiClient(app_admin).post(
+                "/order/change-delivery-time",
+                json={"order_id": ORDER_ID, "new_delivery_time": "2026-12-27T18:00:00Z", "is_delayed": True},
+            )
+            assert res_admin.status_code == 403
 
 
 class TestOrderGuestTokenRedaction:
@@ -597,8 +604,7 @@ class TestOrderGuestTokenRedaction:
 
             app_admin = _build_app(OrderRouter.orderRouter, user_state={"uid": "admin-u", "super_admin": True})
             http_admin = AsgiClient(app_admin).get(f"/order/{ORDER_ID}")
-            assert http_admin.status_code == 200
-            assert http_admin.json()["body"]["delivery_assignment"]["guest_token"] == GUEST_TOKEN
+            assert http_admin.status_code == 403
 
     def test_find_list_redacts_guest_token_for_buyer_keeps_for_seller_and_super_admin(self):
         doc = _order_doc(guest_token=GUEST_TOKEN)
@@ -619,8 +625,7 @@ class TestOrderGuestTokenRedaction:
 
             app_admin = _build_app(OrderRouter.orderRouter, user_state={"uid": "admin-u", "super_admin": True})
             r_admin = AsgiClient(app_admin).get(f"/order?group_id={BUYER_G}&current_role=1")
-            assert r_admin.status_code == 200
-            assert r_admin.json()["body"]["orders"][0]["delivery_assignment"]["guest_token"] == GUEST_TOKEN
+            assert r_admin.status_code == 403
 
 
 class TestWave2FixWaveARegressions:
@@ -1019,15 +1024,15 @@ class TestWave2FixWaveARegressions:
         app_seller = _build_app(OfferRouter.offerRouter, user_state={"uid": "seller-u", "super_admin": False})
         assert AsgiClient(app_seller).get("/offer/build-filters?prop_name=group").status_code == 403
 
+        # Zero ambient bypass on public OfferRouter even with super_admin claim
         app_admin = _build_app(OfferRouter.offerRouter, user_state={"uid": "admin-u", "super_admin": True})
-        assert AsgiClient(app_admin).get("/offer/build-filters?prop_name=secret").status_code == 400
-        with patch.object(OfferService, "build_filters", return_value=[SELLER_G]):
-            res = AsgiClient(app_admin).get("/offer/build-filters?prop_name=group")
-        assert res.status_code == 200
-        assert res.json()["body"] == [SELLER_G]
+        assert AsgiClient(app_admin).get("/offer/build-filters?prop_name=secret").status_code == 403
+        assert AsgiClient(app_admin).get("/offer/build-filters?prop_name=group").status_code == 403
 
-    # --- P1 #7: group_scope exempts super_admin ---
+    # --- P1 #7: group_scope no longer exempts super_admin on tenant routes ---
     def test_group_scope_allows_super_admin(self, monkeypatch):
+        from fastapi import HTTPException
+
         monkeypatch.setenv("GROUP_SCOPE_MODE", "enforce")
         req = MagicMock()
         req.state = MagicMock()
@@ -1037,8 +1042,11 @@ class TestWave2FixWaveARegressions:
 
         with (
             patch.object(group_scope, "user_belongs_to_group", return_value=False),
-            patch.object(group_scope.partRequestRepository, "find_one_by_id") as pr_mock,
+            patch.object(group_scope.partRequestRepository, "find_one_by_id", return_value={"creatorGroup": OTHER_G}),
         ):
-            group_scope.check_group_scope(req, OTHER_G)
-            group_scope.check_request_offers_scope(req, REQ_ID)
-            pr_mock.assert_not_called()
+            with pytest.raises(HTTPException) as exc1:
+                group_scope.check_group_scope(req, OTHER_G)
+            assert exc1.value.status_code == 403
+            with pytest.raises(HTTPException) as exc2:
+                group_scope.check_request_offers_scope(req, REQ_ID)
+            assert exc2.value.status_code == 403

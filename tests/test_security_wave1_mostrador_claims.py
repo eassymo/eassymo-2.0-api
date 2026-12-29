@@ -176,7 +176,7 @@ def test_redirect_info_unrelated_authenticated_user_gets_none_without_mint(monke
 @pytest.mark.parametrize(
     "case,claims,member_gids,shop_eassymo,customer_override,expect_token",
     [
-        ("super_admin", {"uid": "sa", "super_admin": True}, set(), True, {}, True),
+        ("super_admin_no_ambient_bypass", {"uid": "sa", "super_admin": True}, set(), True, {}, False),
         ("origin_member", {"uid": "seller"}, {ORIGIN_GID}, True, {}, True),
         ("participant_eassymo", {"uid": "part"}, {PARTICIPANT_GID}, True, {}, False),
         ("participant_non_eassymo", {"uid": "part"}, {PARTICIPANT_GID}, False, {}, False),

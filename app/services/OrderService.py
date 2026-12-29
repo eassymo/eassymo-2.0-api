@@ -557,6 +557,7 @@ def assign_delivery(
     guest_name: Optional[str] = None,
     guest_phone: Optional[str] = None,
     guest_token: Optional[str] = None,
+    is_super_admin: bool = False,
 ) -> dict:
     """
     Assigns a delivery person (account or guest) to an order. Allowed while it is being prepared
@@ -606,7 +607,8 @@ def assign_delivery(
 
         offer_group_id = str(offer_group_id)
 
-        DeliveryService._assert_user_in_group(requesting_user_uid, offer_group_id)
+        if not is_super_admin:
+            DeliveryService._assert_user_in_group(requesting_user_uid, offer_group_id)
 
         assignment = DeliveryService.build_delivery_assignment(
             assignment_type=assignment_type,

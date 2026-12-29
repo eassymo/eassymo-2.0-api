@@ -123,12 +123,13 @@ def test_route_passes_the_day_window():
 
     @app.middleware("http")
     async def auth_state(request, call_next):
-        request.state.user = {"uid": "u1", "super_admin": True}
+        request.state.user = {"uid": "u1"}
         return await call_next(request)
 
     app.include_router(partRequestRouter)
     client = AsgiClient(app)
-    with patch.object(svc, "find_grouped_by_parent_request_uid", return_value=[]) as find:
+    with patch("app.dependencies.group_auth.user_belongs_to_group", return_value=True), \
+         patch.object(svc, "find_grouped_by_parent_request_uid", return_value=[]) as find:
         resp = client.get(
             "/partRequest/group/group-by-parent"
             "?seller_group_id=seller-1&part_request_status=Created"

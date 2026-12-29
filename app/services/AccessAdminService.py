@@ -242,8 +242,11 @@ def create_role(admin_uid: str, data: Dict[str, Any]) -> dict:
 
 def update_role(admin_uid: str, value: str, data: Dict[str, Any]) -> dict:
     current = _role_or_404(value)
-    if current.get("all_grants") and "grants" in data:
-        raise HTTPException(status_code=400, detail="El rol Super Admin siempre tiene todos los permisos")
+    if current.get("all_grants") or str(current.get("value") or "").strip() == "super_admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="El rol super_admin solo se gestiona por CLI (scripts.manage_super_admin)",
+        )
     fields = _validate_role(data, current)
     _db()["Roles"].update_one({"_id": current["_id"]}, {"$set": {**fields, "updated_at": _now(), "updated_by": admin_uid}})
     authz.invalidate_caches()
